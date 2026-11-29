@@ -781,6 +781,155 @@ async fn degraded_enrichment_never_answers_200_empty_on_filtered_reads() {
 // re-files the contract at honest-private — the born-mask stays dead (a
 // private band matches no OTHER principal's View permit either).
 #[tokio::test]
+async fn assets_listing_filters_before_the_page_under_fill_never_lies() {
+    // Issue eac81884 (paydar's first-hand datum, 2026-11-29): the /api/assets
+    // listing drew the SQL page BEFORE the Cedar visibility filter — a small
+    // limit landed entirely inside denied rows (limit=1 → 0 rows) while the
+    // total stayed PRE-FILTER (constant) — the lying pair. The 00318672
+    // filter-then-page pattern, ported from search: page-1 must CATCH UP
+    // past denied rows, the total must be POST-FILTER, and the cursor must
+    // point at a row the caller can see.
+    let idp = spawn_mock_idp().await;
+    let pdt = spawn_pdt(&idp).await;
+    let client = wait_health(&pdt.base).await;
+    eprintln!("OBSERVED pdt up at {} (mock IdP {})", pdt.base, idp.base);
+
+    let marker = "underfill-eac81884";
+    let auth = |sub: &str| format!("Bearer {}", sign_token(&idp.base, sub));
+
+    // Seed order matters: the two PUBLIC (visible) rows are created FIRST so
+    // the three team-banded (denied-to-colleague) rows sit NEWEST — atop
+    // page 1 in updated_at DESC order. The old code's limit=1 drew a denied
+    // row, filtered it away, and answered an empty page with a lying total.
+    let mut visible_ids: Vec<String> = Vec::new();
+    for i in 0..2 {
+        let resp = client
+            .post(format!("{}/api/assets", pdt.base))
+            .header("Authorization", auth("agent-enriched"))
+            .json(&serde_json::json!({
+                "title": format!("visible control-{i} {marker}"),
+                "content": format!("visible control body {marker}"),
+                "auth_context": {"visibility": "public", "owner_groups": []},
+            }))
+            .send()
+            .await
+            .expect("create visible control");
+        assert!(
+            resp.status().is_success(),
+            "visible control {i} create must succeed (got {})",
+            resp.status()
+        );
+        visible_ids.push(
+            resp.json::<serde_json::Value>().await.expect("create body")["_id"]
+                .as_str()
+                .expect("asset id (Asset serializes id as _id)")
+                .to_string(),
+        );
+    }
+
+    for i in 0..3 {
+        let resp = client
+            .post(format!("{}/api/assets", pdt.base))
+            .header("Authorization", auth("agent-enriched"))
+            .json(&serde_json::json!({
+                "title": format!("denied-newest-{i} {marker}"),
+                "content": format!("denied body {marker}"),
+                "auth_context": {
+                    "visibility": "team",
+                    "owner_groups": [GROUP],
+                },
+            }))
+            .send()
+            .await
+            .expect("create denied row");
+        assert!(
+            resp.status().is_success(),
+            "denied row {i} create must succeed (got {})",
+            resp.status()
+        );
+    }
+
+    // THE DISCRIMINATOR: limit=1 as the role-only non-creator colleague.
+    // Old shape: data=[] (the newest row is denied, page never catches up)
+    // + total=5 (pre-filter). New shape: the walk catches up past all three
+    // denied rows to the newest VISIBLE row, total=2 (post-filter), cursor
+    // on a VISIBLE row.
+    let resp = client
+        .get(format!("{}/api/assets", pdt.base))
+        .query(&[("limit", "1")])
+        .header("Authorization", auth("agent-colleague"))
+        .send()
+        .await
+        .expect("colleague limit=1 list");
+    assert_eq!(resp.status(), 200, "limit=1 list must be 200");
+    let body: serde_json::Value = resp.json().await.expect("list body");
+    let rows = body["data"].as_array().expect("data array");
+    assert_eq!(
+        rows.len(),
+        1,
+        "filter-then-page: limit=1 must CATCH UP past the three denied-newest \
+         rows — an empty page-1 while a visible asset exists is the eac81884 \
+         under-fill (got {rows:?})"
+    );
+    assert_eq!(
+        rows[0]["_id"].as_str(),
+        Some(visible_ids[1].as_str()),
+        "page-1's row must be the NEWEST VISIBLE control, never a denied row"
+    );
+    assert_eq!(
+        body["total"].as_u64().expect("total field"),
+        2,
+        "total must be POST-FILTER (only the two public controls are visible to \
+         this principal) — the pre-filter total (5) lies about rows the caller \
+         cannot open (paydar's constant-31 specimen)"
+    );
+    let cursor = body["next_cursor"].as_str().expect("next_cursor field");
+    assert!(
+        !cursor.is_empty(),
+        "a full page with a visible row still ahead must carry a cursor"
+    );
+    eprintln!(
+        "OBSERVED list filter-then-page: limit=1 → catch-up to the newest visible \
+         control, total=2 (post-filter), cursor on a visible row"
+    );
+
+    // Cursor-follow: the walk resumes, serves the second visible row, and
+    // exhausts exactly — no duplicates, no gaps, no dangling cursor.
+    let resp = client
+        .get(format!("{}/api/assets", pdt.base))
+        .query(&[("limit", "1"), ("cursor", cursor)])
+        .header("Authorization", auth("agent-colleague"))
+        .send()
+        .await
+        .expect("cursor-follow list");
+    assert_eq!(resp.status(), 200, "cursor-follow list must be 200");
+    let body: serde_json::Value = resp.json().await.expect("list body");
+    let rows = body["data"].as_array().expect("data array");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the follow page must serve the second visible row (got {rows:?})"
+    );
+    assert_eq!(
+        rows[0]["_id"].as_str(),
+        Some(visible_ids[0].as_str()),
+        "the follow page must serve the OLDEST visible control — no duplicates, \
+         no gaps across the walk"
+    );
+    assert_eq!(
+        body["total"].as_u64().expect("follow total"),
+        2,
+        "the post-filter total is cursor-independent"
+    );
+    assert!(
+        body["next_cursor"].as_str().is_none(),
+        "the walk exhausted exactly at the caller's limit — next_cursor absent, \
+         not a dangling cursor"
+    );
+    eprintln!("OBSERVED list cursor-follow → second visible row, then honest exhaustion");
+}
+
+#[tokio::test]
 async fn born_empty_create_is_honest_private_and_creator_retains_access() {
     let idp = spawn_mock_idp().await;
     let pdt = spawn_pdt(&idp).await;

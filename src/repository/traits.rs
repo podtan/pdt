@@ -116,6 +116,17 @@ pub trait AssetRepository: Send + Sync {
     /// Cursor-independent, pre-visibility — same semantics as count_search.
     async fn count_list(&self, asset_type_tag: Option<&str>) -> Result<u64>;
 
+    /// Full match set for the /api/assets listing's POST-FILTER total (issue
+    /// eac81884 — the 00318672 pattern ported from search to the assets
+    /// listing): every live asset matching the list filter (asset_type tag),
+    /// in list order, NO limit, NO cursor, compact projection (no content —
+    /// the total pass never renders bodies), tags loaded batched where the
+    /// backend stores them out-of-line. The caller batch-Cedar-filters the
+    /// result; the visible count is the honest, caller-scoped total. WHERE
+    /// shape kept in lockstep with `list` — the conformance drift guard
+    /// asserts id-set equality.
+    async fn list_authz_rows(&self, asset_type_tag: Option<&str>) -> Result<Vec<Asset>>;
+
     /// Batch content fetch for a set of asset ids (compact-path second
     /// phase). Absent and soft-deleted ids are simply missing from the map.
     async fn get_contents(&self, ids: &[String]) -> Result<HashMap<String, String>>;

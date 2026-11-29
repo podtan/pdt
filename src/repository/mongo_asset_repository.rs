@@ -593,6 +593,40 @@ impl AssetRepository for MongoAssetRepository {
         Ok(count)
     }
 
+    /// Full match set for the /api/assets listing's POST-FILTER total (issue
+    /// eac81884 — the 00318672 pattern ported from search) — mongo twin of
+    /// the sqlite implementation. Same filter shape as `list` (asset_type
+    /// $elemMatch), no cursor, no limit. Mongo documents embed tags inline,
+    /// so no second fetch is needed. Sort mirrors `list`'s default
+    /// (updated_at desc, _id desc); ordering is irrelevant to the count
+    /// contract but keeps the method's "in list order" shape honest.
+    async fn list_authz_rows(&self, asset_type_tag: Option<&str>) -> Result<Vec<Asset>> {
+        let mut filter = doc! { "deleted_at": { "$exists": false } };
+
+        if let Some(at) = asset_type_tag {
+            filter.insert(
+                "tags",
+                doc! {
+                    "$elemMatch": {
+                        "category": "asset_type",
+                        "value": at
+                    }
+                },
+            );
+        }
+
+        let options = mongodb::options::FindOptions::builder()
+            .sort(doc! { "updated_at": -1, "_id": -1 })
+            .build();
+
+        let mut cursor = self.db.assets().find(filter).with_options(options).await?;
+        let mut assets = Vec::new();
+        while let Some(asset) = cursor.try_next().await? {
+            assets.push(asset);
+        }
+        Ok(assets)
+    }
+
     async fn add_tag(&self, asset_id: &str, request: AddTagRequest, user_id: &str) -> Result<Tag> {
         // Verify asset exists
         self.get_by_id(asset_id).await?;

@@ -865,6 +865,38 @@ impl AssetRepository for SqliteAssetRepository {
         Ok(count.max(0) as u64)
     }
 
+    /// Full match set for the /api/assets listing's POST-FILTER total (issue
+    /// eac81884 — the 00318672 pattern ported from search). Same WHERE shape
+    /// as `list` (deleted_at IS NULL + asset_type EXISTS), no cursor, no
+    /// LIMIT, compact projection (no content — the total pass never renders
+    /// bodies) with batched tag loading. Ordering mirrors `list`'s default
+    /// (updated_at DESC, id DESC); ordering is irrelevant to the count
+    /// contract but keeps the method's "in list order" shape honest.
+    async fn list_authz_rows(&self, asset_type_tag: Option<&str>) -> Result<Vec<Asset>> {
+        let mut query_str = String::from(
+            "SELECT a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
+             FROM assets a
+             WHERE a.deleted_at IS NULL",
+        );
+
+        if asset_type_tag.is_some() {
+            query_str.push_str(
+                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = 'asset_type' AND t.value = ?)",
+            );
+        }
+
+        query_str.push_str(" ORDER BY a.updated_at DESC, a.id DESC");
+
+        let mut q = sqlx::query_as::<_, AssetCompactRow>(&query_str);
+
+        if let Some(at) = asset_type_tag {
+            q = q.bind(at);
+        }
+
+        let rows = q.fetch_all(&self.pool).await?;
+        self.hydrate_compact_assets_batched(rows).await
+    }
+
     /// Batch content fetch for the compact-path second phase: one query for
     /// the visible page's bodies instead of one per matched row. Absent and
     /// soft-deleted ids are simply missing from the map.

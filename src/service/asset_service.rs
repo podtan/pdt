@@ -488,6 +488,20 @@ impl AssetService {
         services.assets().count_list(asset_type_tag).await
     }
 
+    /// Full match set for the /api/assets listing's POST-FILTER total (issue
+    /// eac81884 — the 00318672 pattern ported from search to the assets
+    /// listing). The caller batch-Cedar-filters the result; the visible
+    /// count is the honest, caller-scoped total. SUPERSEDES `count_list` as
+    /// the listing's total source (a pre-visibility total lies under any
+    /// narrowed seat); `count_list` retained as a repository primitive
+    /// (conformance-covered).
+    pub async fn list_authz_rows(
+        services: &Services,
+        asset_type_tag: Option<&str>,
+    ) -> Result<Vec<Asset>> {
+        services.assets().list_authz_rows(asset_type_tag).await
+    }
+
     /// Add a tag to an asset
     pub async fn add_tag(
         services: &Services,

@@ -951,6 +951,12 @@ async fn sqlite_asset_count_list_matches_filter() {
     common::asset_count_list_matches_filter(&assets).await;
 }
 
+#[tokio::test]
+async fn sqlite_list_authz_rows_matches_list_idset() {
+    let (assets, _, _, _, _) = setup_repos().await;
+    common::list_authz_rows_matches_list_idset(&assets).await;
+}
+
 // ============================================================================
 // CASCADE AUDIT TEST (issue 40df9c5c — F15)
 // ============================================================================
