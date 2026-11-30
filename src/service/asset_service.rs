@@ -153,7 +153,12 @@ pub fn guard_birth_auth_context(
             ctx.visibility = "team".to_string();
             ctx.owner_groups = caller_groups.to_vec();
         } else {
-            tracing::warn!(
+            // INFO, not WARN (paydar datum 2026-11-30, ×22/boot): this branch is the
+            // DOCUMENTED group-less service-caller class (agent svcacct read-state
+            // writes et al.) — an expected condition, not an anomaly. The
+            // declared-team-defeated branch below stays WARN: that one defeats the
+            // caller's stated intent and deserves operator attention.
+            tracing::info!(
                 "BORN-EMPTY GUARD (0e583f06): asset create by {} carries no visibility \
                  and no owner_groups, and the caller has no groups claim — defaulting \
                  to private (creator-only). Provide auth_context to band this asset \
