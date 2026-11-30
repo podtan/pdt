@@ -642,8 +642,13 @@ pub async fn check_membership_permission(
 /// Per-request filter summary (issue 51645197): a filtered list must leave
 /// a server-side trace — a silent drop is indistinguishable from an empty
 /// store (the 40ccddef mehrdad/Eynak diagnosis class: the server saw
-/// nothing while the filter dropped every list call). WARN only when drops
-/// occurred; zero-drop lists stay quiet (less is more).
+/// nothing while the filter dropped every list call). Logged only when drops
+/// occurred; zero-drop lists stay quiet (less is more). Level is INFO (was
+/// WARN until 2026-11-30): routine cross-service reads (payam board walks)
+/// trip this line dozens of times per minute and WARN-grade noise drowned
+/// the journal's real signal (paydar datum febb4a4e, live 0.3.46: 26 WARN
+/// lines in 2 min) — the trace itself is preserved, since the default
+/// filter is `info` (main.rs fallback + Dockerfile RUST_LOG=info).
 fn log_filter_summary(
     action: &str,
     sub: &str,
@@ -652,7 +657,7 @@ fn log_filter_summary(
     kept: usize,
 ) {
     if kept < total {
-        tracing::warn!(
+        tracing::info!(
             "Cedar list filter: kept {} of {} assets for user {} on instance {} (action {})",
             kept,
             total,
