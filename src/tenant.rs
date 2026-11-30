@@ -339,6 +339,12 @@ impl TenantPoolManager {
             .execute(&pool)
             .await
             .context("Failed to run instance groups migrations (002_groups)")?;
+        let listing_sort_sql =
+            include_str!("../migrations/sqlite/003_assets_listing_sort_index.sql");
+        sqlx::raw_sql(listing_sort_sql)
+            .execute(&pool)
+            .await
+            .context("Failed to run instance listing-sort index migration (003)")?;
 
         // Rebuild FTS index
         sqlx::raw_sql("INSERT INTO assets_fts(assets_fts) VALUES('rebuild');")

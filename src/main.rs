@@ -104,6 +104,12 @@ async fn main() -> anyhow::Result<()> {
                 .execute(&pool)
                 .await
                 .context("Failed to run groups migrations (002_groups)")?;
+            let listing_sort_sql =
+                include_str!("../migrations/sqlite/003_assets_listing_sort_index.sql");
+            sqlx::raw_sql(listing_sort_sql)
+                .execute(&pool)
+                .await
+                .context("Failed to run listing-sort index migration (003)")?;
             tracing::info!("SQLite migrations applied");
 
             // Rebuild FTS index for any pre-existing data (e.g. from migration script)
