@@ -323,7 +323,11 @@ impl TenantPoolManager {
                     .filename(db_path)
                     .create_if_missing(create_if_missing)
                     .foreign_keys(true)
-                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                    // Explicit sizing of the write-lock wait — see main.rs
+                    // (sqlx default 5s pinned; the non-waitable snapshot-
+                    // upgrade class is fixed at the tx layer: BEGIN IMMEDIATE).
+                    .busy_timeout(std::time::Duration::from_secs(5)),
             )
             .await
             .context("Failed to connect to instance SQLite")?;

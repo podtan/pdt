@@ -338,7 +338,18 @@ impl AssetRepository for SqliteAssetRepository {
         // and silently reverts it — the lost-update class the Eynak leaf
         // heartbeats hit). The transaction serializes writers and commits
         // or rolls the whole update back together.
-        let mut tx = self.pool.begin().await?;
+        //
+        // BEGIN IMMEDIATE (SQLx db-locked class, paydar's 3-event datum
+        // 2026-11-30): a deferred BEGIN whose first statement is a write can
+        // fail with an IMMEDIATE, non-waitable SQLITE_BUSY (the WAL
+        // snapshot-upgrade conflict — sqlite3_busy_timeout() never applies,
+        // hence the 2–3 ms fast-fail 500s). IMMEDIATE acquires the write
+        // lock at BEGIN under the busy handler, so contention waits instead
+        // of fast-failing. All three write txs in this repo are write-first
+        // with their pre-check reads OUTSIDE the tx, so the flip is
+        // semantics-preserving: same serialization, strictly earlier lock
+        // acquisition, no read snapshot to invalidate.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         // Update title
         if let Some(ref title) = request.title {
@@ -422,7 +433,10 @@ impl AssetRepository for SqliteAssetRepository {
         // Verify exists and not deleted (get_by_id errors on absence)
         self.get_by_id(id).await?;
 
-        let mut tx = self.pool.begin().await?;
+        // BEGIN IMMEDIATE — see update() for the db-locked rationale
+        // (write-first tx, pre-checks outside; waits under the busy handler
+        // instead of fast-failing the snapshot upgrade).
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         for (key, value) in metadata {
             let value_json = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
@@ -1039,7 +1053,9 @@ impl AssetRepository for SqliteAssetRepository {
             .or_else(|| Some(AuthContext::default()));
 
         // ONE transaction: asset + tags + metadata + audit entry.
-        let mut tx = self.pool.begin().await?;
+        // BEGIN IMMEDIATE — see update() for the db-locked rationale
+        // (write-first tx, pre-checks outside).
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let insert = sqlx::query(
             "INSERT INTO assets (id, title, content, created_at, updated_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups)

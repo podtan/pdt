@@ -88,7 +88,18 @@ async fn main() -> anyhow::Result<()> {
                         .filename(db_path)
                         .create_if_missing(true)
                         .foreign_keys(true)
-                        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+                        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                        // Explicit sizing of the write-lock wait (paydar's
+                        // db-locked datum 2026-11-30): sqlx's default is 5s —
+                        // pinned here so the next sizing look starts from
+                        // evidence, not an implicit default. The 2–3 ms
+                        // fast-fail events are the NON-waitable snapshot-
+                        // upgrade class (fixed at the tx layer: BEGIN
+                        // IMMEDIATE); only genuine >5s lock-holders expire
+                        // this. Reopen bar: post-rider events with ≥5s
+                        // signatures at ≥2/day → revisit sizing with the
+                        // verbatim statement captures.
+                        .busy_timeout(std::time::Duration::from_secs(5)),
                 )
                 .await
                 .context("Failed to connect to SQLite")?;
