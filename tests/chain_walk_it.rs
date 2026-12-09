@@ -1,0 +1,836 @@
+//! LEG 2 IT GATES — chain-resolved memberships + the conservative
+//! visibility prefilter + the staleness probe (workstream da08eead,
+//! issue 787505b7, payam contract §C.2 rider).
+//!
+//! Field classes being closed:
+//! - THE WORKSPACE-SEAT GAP (semantic 4c63ee70): the visibility evaluator
+//!   read only the caller's token + THIS instance's group tables — a
+//!   workspace-seat holder (a Team member in the workspace store) saw
+//!   nothing in the leaf stores under that workspace (Eynak: Tarrah saw
+//!   1 of 3 projects, by creator-owns accident). The chain-walk
+//!   aggregates ancestor memberships (leaf → workspace → root over the
+//!   EXISTING has_instance relation in the ROOT store).
+//! - THE O(store) READ PATH (787505b7): the total pass fetched the FULL
+//!   match set per listing call before the batch-Cedar filter. The
+//!   conservative prefilter narrows the SQL fetch to a SUPERSET of the
+//!   caller's Cedar-visible rows — Cedar stays the authority.
+//! - THE STALENESS RIDER (payam contract §C.2, word b0ef60fb): one
+//!   indexed aggregate (max updated_at + count) over the caller-visible
+//!   superset — the freshen-gate second input, no walk.
+//!
+//! Run: cargo test --features sqlite-backend --test chain_walk_it -- --nocapture
+#![cfg(feature = "sqlite-backend")]
+
+use std::collections::HashMap;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::SqlitePool;
+
+use pdt::cedar::enforcement::{
+    resolve_instance_authz_chained, visibility_prefilter, ResolvedAuthz, TenantState,
+};
+use pdt::models::{
+    AddTagRequest, AdoptAssetRequest, AuthContext, CreateAssetRequest, CreateRelationRequest,
+    RelationType,
+};
+use pdt::repository::traits::{AssetRepository, GroupRepository, RelationRepository};
+use pdt::repository::{
+    SqliteAssetRepository, SqliteAuditRepository, SqliteCollectionRepository,
+    SqliteGroupRepository, SqliteRelationRepository,
+};
+use pdt::service::{AssetService, GroupService, RelationService, Services};
+use pdt::tenant::TenantPoolManager;
+
+const SUB: &str = "11111111-2222-3333-4444-555555555555";
+const OTHER_SUB: &str = "99999999-8888-7777-6666-555555555555";
+
+/// A unique scratch instances-dir under the OS temp root — removed at the
+/// end of each test (no stray state, ever; the 0182ee44 teardown law).
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "pdt-chainwalk-{}-{}",
+            tag,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        ScratchDir(dir)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for ScratchDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Fresh in-memory SQLite with migrations (the conformance setup shape).
+async fn setup_sqlite() -> SqlitePool {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(":memory:")
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("failed to connect to in-memory SQLite");
+
+    let migration_sql = include_str!("../migrations/sqlite/001_initial.sql");
+    sqlx::raw_sql(migration_sql)
+        .execute(&pool)
+        .await
+        .expect("failed to run migrations");
+    let groups_sql = include_str!("../migrations/sqlite/002_groups.sql");
+    sqlx::raw_sql(groups_sql)
+        .execute(&pool)
+        .await
+        .expect("failed to run groups migrations");
+
+    pool
+}
+
+/// All five repositories over one in-memory store, wrapped in Services.
+async fn setup_services() -> Services {
+    let pool = setup_sqlite().await;
+    Services::from_repositories(
+        SqliteAssetRepository::new(pool.clone()),
+        SqliteRelationRepository::new(pool.clone()),
+        SqliteCollectionRepository::new(pool.clone()),
+        SqliteAuditRepository::new(pool.clone()),
+        SqliteGroupRepository::new(pool.clone()),
+    )
+}
+
+fn make_claims(sub: &str) -> pep::oidc::types::JwtClaims {
+    let mut extra = HashMap::new();
+    extra.insert(
+        "groups".to_string(),
+        serde_json::Value::Array(vec![serde_json::Value::String("plt-agents".to_string())]),
+    );
+    pep::oidc::types::JwtClaims {
+        sub: sub.to_string(),
+        iss: "https://idp.tanbal.ir".to_string(),
+        aud: None,
+        exp: 9999999999,
+        iat: None,
+        email: Some(format!("{}@example.com", sub)),
+        name: None,
+        preferred_username: None,
+        extra,
+    }
+}
+
+fn asset_req(title: &str, band: Option<AuthContext>) -> CreateAssetRequest {
+    CreateAssetRequest {
+        title: title.to_string(),
+        content: Some(format!("body of {title}")),
+        tags: vec![AddTagRequest {
+            category: "asset_type".to_string(),
+            value: "document".to_string(),
+        }],
+        metadata: HashMap::new(),
+        auth_context: band,
+    }
+}
+
+// ───────────────────────── chain-walk gates ─────────────────────────
+
+/// THE ACCEPTANCE SHAPE: a workspace-store Team member resolves the
+/// workspace group in a LEAF store's evaluation — the Eynak gap closed
+/// (Tarrah's seat on the workspace reaches the Tarrah leaf).
+#[tokio::test]
+async fn chain_walk_aggregates_workspace_store_memberships_into_leaf_evaluation() {
+    let temp = ScratchDir::new("ws");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    // The instance ASSETS in the root store (the has_instance FK requires
+    // the rows to exist) — workspace 8d6a8fc4-shape + leaf 432e4e56-shape.
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    let leaf_id = uuid::Uuid::new_v4().to_string();
+    for id in [&ws_id, &leaf_id] {
+        AssetService::adopt(
+            &global,
+            id,
+            AdoptAssetRequest {
+                title: format!("instance {id}"),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "asset_type".to_string(),
+                    value: "instance".to_string(),
+                }],
+                metadata: Default::default(),
+                auth_context: None,
+                provenance: "chain_walk_it fixture — the instance asset the parent edge FKs to"
+                    .to_string(),
+            },
+            "system",
+        )
+        .await
+        .expect("instance asset in root store (adopt — the SPECIFIED id)");
+    }
+
+    // The parent edge: leaf → workspace, has_instance, in the ROOT store
+    // (auto-written at every leaf creation in prod; written explicitly
+    // here — the relation IS the design's parent link).
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: leaf_id.clone(),
+            to_asset_id: ws_id.clone(),
+            relation_type: RelationType::HasInstance,
+            metadata: HashMap::new(),
+        },
+        "system",
+    )
+    .await
+    .expect("parent edge");
+
+    // Provision both stores; the WORKSPACE store carries the Team.
+    pool.provision_instance(&ws_id, None)
+        .await
+        .expect("ws store");
+    pool.provision_instance(&leaf_id, Some(&ws_id))
+        .await
+        .expect("leaf store");
+    let ws = pool.get_services(Some(&ws_id)).await.expect("ws services");
+    let group = GroupService::create(&ws, "tarrah-team", "the proving team", "system")
+        .await
+        .expect("workspace group");
+    GroupService::add_member(&ws, &group.id, SUB, "system")
+        .await
+        .expect("member add");
+
+    // The LEAF evaluation resolves the workspace-store membership.
+    let leaf = pool
+        .get_services(Some(&leaf_id))
+        .await
+        .expect("leaf services");
+    let tx = TenantState {
+        services: leaf,
+        authorizer: None,
+        instance_id: Some(leaf_id.clone()),
+        pool: pool.clone(),
+    };
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        resolved.effective_groups.iter().any(|g| g == "tarrah-team"),
+        "chain-walk must aggregate the workspace-store group into the leaf evaluation; got {:?}",
+        resolved.effective_groups
+    );
+    // The token groups claim survives AGGREGATION (nothing retires).
+    assert!(
+        resolved.effective_groups.iter().any(|g| g == "plt-agents"),
+        "token groups are never retired by the chain-walk"
+    );
+}
+
+/// THE NO-WIDENING CONTROL: a sub with NO workspace-store seat resolves
+/// nothing from the chain — the walk grants only what memberships carry.
+#[tokio::test]
+async fn chain_walk_grants_nothing_without_a_workspace_store_seat() {
+    let temp = ScratchDir::new("ws");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    let leaf_id = uuid::Uuid::new_v4().to_string();
+    for id in [&ws_id, &leaf_id] {
+        AssetService::adopt(
+            &global,
+            id,
+            AdoptAssetRequest {
+                title: format!("instance {id}"),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "asset_type".to_string(),
+                    value: "instance".to_string(),
+                }],
+                metadata: Default::default(),
+                auth_context: None,
+                provenance: "chain_walk_it fixture — the instance asset the parent edge FKs to"
+                    .to_string(),
+            },
+            "system",
+        )
+        .await
+        .expect("instance asset (adopt — the SPECIFIED id)");
+    }
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: leaf_id.clone(),
+            to_asset_id: ws_id.clone(),
+            relation_type: RelationType::HasInstance,
+            metadata: HashMap::new(),
+        },
+        "system",
+    )
+    .await
+    .expect("parent edge");
+
+    pool.provision_instance(&ws_id, None)
+        .await
+        .expect("ws store");
+    pool.provision_instance(&leaf_id, Some(&ws_id))
+        .await
+        .expect("leaf store");
+    let ws = pool.get_services(Some(&ws_id)).await.expect("ws services");
+    let group = GroupService::create(&ws, "tarrah-team", "the proving team", "system")
+        .await
+        .expect("workspace group");
+    // The OTHER principal is the member — SUB is not.
+    GroupService::add_member(&ws, &group.id, OTHER_SUB, "system")
+        .await
+        .expect("member add");
+
+    let leaf = pool
+        .get_services(Some(&leaf_id))
+        .await
+        .expect("leaf services");
+    let tx = TenantState {
+        services: leaf,
+        authorizer: None,
+        instance_id: Some(leaf_id.clone()),
+        pool: pool.clone(),
+    };
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        !resolved.effective_groups.iter().any(|g| g == "tarrah-team"),
+        "no seat → no chain grant (the no-widening control); got {:?}",
+        resolved.effective_groups
+    );
+}
+
+/// THE FAIL-LOUD RIDER: a leaf with NO resolvable parent edge degrades to
+/// leaf-local visibility — the leaf's own memberships still resolve, the
+/// walk does not panic, and the degradation is loud (the WARN journal is
+/// the loud half; this gate pins the behavioral half).
+#[tokio::test]
+async fn chain_walk_degrades_to_leaf_local_when_the_parent_edge_is_missing() {
+    let temp = ScratchDir::new("ws");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let leaf_id = uuid::Uuid::new_v4().to_string();
+    pool.provision_instance(&leaf_id, None)
+        .await
+        .expect("leaf store");
+    let leaf = pool
+        .get_services(Some(&leaf_id))
+        .await
+        .expect("leaf services");
+    // The LEAF's own group — leaf-local membership must survive the walk.
+    let group = GroupService::create(&leaf, "leaf-local-team", "leaf store", "system")
+        .await
+        .expect("leaf group");
+    GroupService::add_member(&leaf, &group.id, SUB, "system")
+        .await
+        .expect("member add");
+
+    let tx = TenantState {
+        services: leaf,
+        authorizer: None,
+        instance_id: Some(leaf_id.clone()),
+        pool: pool.clone(),
+    };
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        resolved
+            .effective_groups
+            .iter()
+            .any(|g| g == "leaf-local-team"),
+        "leaf-local memberships survive a parentless walk; got {:?}",
+        resolved.effective_groups
+    );
+    // The only OTHER group the leaf store can carry is the
+    // migration-seeded instance-admins (002_groups) — and only if a
+    // member row for SUB exists (it does not here: the seed list is
+    // empty). Assert the chain contributed NOTHING beyond leaf-local
+    // material: no workspace-store group names appear.
+    assert!(
+        !resolved.effective_groups.iter().any(|g| g == "tarrah-team"),
+        "the parentless walk contributed zero chain groups"
+    );
+}
+
+/// THE CACHE (per (sub, workspace), short TTL): a repeat call inside the
+/// TTL serves the CACHED result — an ancestor-membership change landing
+/// after the first call is invisible until the entry expires (the
+/// designed staleness bound, 30s).
+#[tokio::test]
+async fn chain_walk_cache_serves_the_ttl_window() {
+    let temp = ScratchDir::new("ws");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    let leaf_id = uuid::Uuid::new_v4().to_string();
+    for id in [&ws_id, &leaf_id] {
+        AssetService::adopt(
+            &global,
+            id,
+            AdoptAssetRequest {
+                title: format!("instance {id}"),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "asset_type".to_string(),
+                    value: "instance".to_string(),
+                }],
+                metadata: Default::default(),
+                auth_context: None,
+                provenance: "chain_walk_it fixture — the instance asset the parent edge FKs to"
+                    .to_string(),
+            },
+            "system",
+        )
+        .await
+        .expect("instance asset (adopt — the SPECIFIED id)");
+    }
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: leaf_id.clone(),
+            to_asset_id: ws_id.clone(),
+            relation_type: RelationType::HasInstance,
+            metadata: HashMap::new(),
+        },
+        "system",
+    )
+    .await
+    .expect("parent edge");
+
+    pool.provision_instance(&ws_id, None)
+        .await
+        .expect("ws store");
+    pool.provision_instance(&leaf_id, Some(&ws_id))
+        .await
+        .expect("leaf store");
+    let ws = pool.get_services(Some(&ws_id)).await.expect("ws services");
+    let leaf = pool
+        .get_services(Some(&leaf_id))
+        .await
+        .expect("leaf services");
+    let tx = TenantState {
+        services: leaf,
+        authorizer: None,
+        instance_id: Some(leaf_id.clone()),
+        pool: pool.clone(),
+    };
+
+    // Call 1 — no group yet: the empty chain is cached.
+    let first = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(!first.effective_groups.iter().any(|g| g == "tarrah-team"));
+
+    // The membership lands AFTER the first call.
+    let group = GroupService::create(&ws, "tarrah-team", "the proving team", "system")
+        .await
+        .expect("workspace group");
+    GroupService::add_member(&ws, &group.id, SUB, "system")
+        .await
+        .expect("member add");
+
+    // Call 2 INSIDE the TTL — the cached (stale) result serves. The
+    // designed staleness bound: the change lands within 30s, never later.
+    let second = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        !second.effective_groups.iter().any(|g| g == "tarrah-team"),
+        "inside the TTL the cache serves — the designed staleness bound"
+    );
+}
+
+// ───────────────────── conservative prefilter gates ─────────────────────
+
+/// The prefilter draws a CONSERVATIVE superset of the caller's
+/// Cedar-visible rows: another principal's private rows never leave the
+/// store; the caller's own rows, public rows, and team rows with an
+/// overlapping key do; a PRIVATE row with an overlapping owner_groups is
+/// KEPT (Cedar denies it downstream — the prefilter may keep extra rows,
+/// never drop a visible one).
+#[tokio::test]
+async fn prefilter_draws_the_conservative_superset_of_cedar_visible_rows() {
+    let services = setup_services().await;
+
+    // OTHER_SUB's private row — must NEVER reach the caller's candidate set.
+    AssetService::create(
+        &services,
+        asset_req(
+            "others-private",
+            Some(AuthContext {
+                visibility: "private".into(),
+                owner_groups: vec![],
+                confidentiality: "".into(),
+            }),
+        ),
+        OTHER_SUB,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("others private row");
+
+    // SUB's private row — the creator arm.
+    AssetService::create(
+        &services,
+        asset_req(
+            "my-private",
+            Some(AuthContext {
+                visibility: "private".into(),
+                owner_groups: vec![],
+                confidentiality: "".into(),
+            }),
+        ),
+        SUB,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("my private row");
+
+    // A team row keyed to team-x — SUB carries the key.
+    AssetService::create(
+        &services,
+        asset_req(
+            "team-row",
+            Some(AuthContext {
+                visibility: "team".into(),
+                owner_groups: vec!["team-x".into()],
+                confidentiality: "".into(),
+            }),
+        ),
+        OTHER_SUB,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("team row");
+
+    // A PUBLIC row — visible to everyone.
+    AssetService::create(
+        &services,
+        asset_req(
+            "public-row",
+            Some(AuthContext {
+                visibility: "public".into(),
+                owner_groups: vec![],
+                confidentiality: "".into(),
+            }),
+        ),
+        OTHER_SUB,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("public row");
+
+    // THE CONSERVATIVE EDGE: a PRIVATE row with an overlapping
+    // owner_groups — the prefilter KEEPS it (Cedar's private policy has
+    // no team arm and denies it downstream).
+    AssetService::create(
+        &services,
+        asset_req(
+            "private-with-overlap",
+            Some(AuthContext {
+                visibility: "private".into(),
+                owner_groups: vec!["team-x".into()],
+                confidentiality: "".into(),
+            }),
+        ),
+        OTHER_SUB,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("private with overlap");
+
+    let pf = visibility_prefilter(
+        &make_claims(SUB),
+        &ResolvedAuthz {
+            effective_groups: vec!["team-x".into()],
+            admin_bypass: false,
+        },
+    )
+    .expect("non-admin caller gets a prefilter");
+    assert_eq!(pf.sub, SUB);
+    assert!(pf.keys.contains(&"team-x".to_string()));
+    assert!(
+        pf.keys.iter().any(|k| k == SUB),
+        "the sub rides the keys (the team sub-arm)"
+    );
+
+    let rows = services
+        .assets()
+        .list_authz_rows_prefiltered(None, Some(&pf))
+        .await
+        .expect("prefiltered rows");
+    let titles: Vec<&str> = rows.iter().map(|a| a.title.as_str()).collect();
+
+    assert!(
+        !titles.contains(&"others-private"),
+        "another principal's private row never leaves the store"
+    );
+    assert!(
+        titles.contains(&"my-private"),
+        "the creator arm keeps the caller's private row"
+    );
+    assert!(
+        titles.contains(&"team-row"),
+        "the team arm keeps the overlapping-key row"
+    );
+    assert!(titles.contains(&"public-row"), "public rows always survive");
+    assert!(
+        titles.contains(&"private-with-overlap"),
+        "CONSERVATIVE: the prefilter keeps rows Cedar will deny — never drops a visible one"
+    );
+
+    // The unfiltered form (admin arms) sees everything — including the
+    // row the prefiltered form excluded.
+    let all = services
+        .assets()
+        .list_authz_rows_prefiltered(None, None)
+        .await
+        .expect("unfiltered rows");
+    assert!(all.iter().any(|a| a.title == "others-private"));
+}
+
+/// The admin arms get NO prefilter: admin_bypass and the role==admin
+/// claim both disable the narrowing (Cedar's first permit allows
+/// everything — a SQL narrowing would under-fetch and lie by absence).
+#[tokio::test]
+async fn prefilter_is_withdrawn_for_the_admin_arms() {
+    let resolved = ResolvedAuthz {
+        effective_groups: vec![],
+        admin_bypass: true,
+    };
+    assert!(
+        visibility_prefilter(&make_claims(SUB), &resolved).is_none(),
+        "admin_bypass withdraws the prefilter"
+    );
+
+    let mut claims = make_claims(SUB);
+    claims.extra.insert(
+        "role".to_string(),
+        serde_json::Value::String("admin".to_string()),
+    );
+    let resolved = ResolvedAuthz {
+        effective_groups: vec![],
+        admin_bypass: false,
+    };
+    assert!(
+        visibility_prefilter(&claims, &resolved).is_none(),
+        "the role==admin claim arm withdraws the prefilter"
+    );
+}
+
+// ───────────────────── staleness-probe gates ─────────────────────
+
+/// The probe answers MAX(updated_at) + COUNT over the caller-visible
+/// conservative superset — one aggregate, honest empty on an empty scope,
+/// scoped by the tag filters.
+#[tokio::test]
+async fn staleness_probe_answers_over_the_caller_visible_superset() {
+    let services = setup_services().await;
+
+    let mine = AssetService::create(
+        &services,
+        asset_req(
+            "probe-visible",
+            Some(AuthContext {
+                visibility: "private".into(),
+                owner_groups: vec![],
+                confidentiality: "".into(),
+            }),
+        ),
+        SUB,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("visible row");
+    let _team = AssetService::create(
+        &services,
+        asset_req(
+            "probe-team",
+            Some(AuthContext {
+                visibility: "team".into(),
+                owner_groups: vec!["team-x".into()],
+                confidentiality: "".into(),
+            }),
+        ),
+        OTHER_SUB,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("team row");
+    let _hidden = AssetService::create(
+        &services,
+        asset_req(
+            "probe-hidden",
+            Some(AuthContext {
+                visibility: "private".into(),
+                owner_groups: vec![],
+                confidentiality: "".into(),
+            }),
+        ),
+        OTHER_SUB,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("hidden row");
+
+    let pf = visibility_prefilter(
+        &make_claims(SUB),
+        &ResolvedAuthz {
+            effective_groups: vec!["team-x".into()],
+            admin_bypass: false,
+        },
+    )
+    .expect("prefilter");
+
+    let probe = services
+        .assets()
+        .staleness_probe(None, &[], Some(&pf))
+        .await
+        .expect("probe");
+    assert_eq!(
+        probe.count, 2,
+        "the hidden private row is not the caller's business"
+    );
+    // The newest VISIBLE row: `team` was created after `mine` and is
+    // visible via team-x — the max is ITS updated_at, not the first row's.
+    let expected_max = mine.updated_at.max(_team.updated_at).to_rfc3339();
+    assert_eq!(
+        probe.max_updated_at.as_deref(),
+        Some(expected_max.as_str()),
+        "max(updated_at) over the visible superset"
+    );
+
+    // Scoped by a tag filter — the same grammar as /api/search.
+    let probe = services
+        .assets()
+        .staleness_probe(
+            None,
+            &[("asset_type".to_string(), "absent".to_string())],
+            Some(&pf),
+        )
+        .await
+        .expect("scoped probe");
+    assert_eq!(probe.count, 0, "the scoped empty is the HONEST empty");
+    assert_eq!(
+        probe.max_updated_at, None,
+        "an empty scope answers null, never a lie"
+    );
+
+    // The unfiltered form (admin arms) answers over the whole store.
+    let probe = services
+        .assets()
+        .staleness_probe(None, &[], None)
+        .await
+        .expect("admin probe");
+    assert_eq!(
+        probe.count, 3,
+        "no prefilter → the raw store is the answer set"
+    );
+}
+
+// ───────────────────── wire-shape regression guards ─────────────────────
+
+/// The prefiltered and unfiltered authz-rows passes agree on the rows
+/// BOTH must return (the conformance drift-guard shape): the prefilter
+/// never reorders or reshapes — it only removes rows no View permit arm
+/// could allow.
+#[tokio::test]
+async fn prefiltered_pass_is_a_subset_in_list_order() {
+    let services = setup_services().await;
+    for (title, band, creator) in [
+        (
+            "a-public",
+            Some(AuthContext {
+                visibility: "public".into(),
+                owner_groups: vec![],
+                confidentiality: "".into(),
+            }),
+            OTHER_SUB,
+        ),
+        (
+            "b-team",
+            Some(AuthContext {
+                visibility: "team".into(),
+                owner_groups: vec!["team-x".into()],
+                confidentiality: "".into(),
+            }),
+            OTHER_SUB,
+        ),
+        (
+            "c-mine",
+            Some(AuthContext {
+                visibility: "private".into(),
+                owner_groups: vec![],
+                confidentiality: "".into(),
+            }),
+            SUB,
+        ),
+    ] {
+        AssetService::create(&services, asset_req(title, band), creator, &[], None, None)
+            .await
+            .expect("row");
+    }
+
+    let pf = visibility_prefilter(
+        &make_claims(SUB),
+        &ResolvedAuthz {
+            effective_groups: vec!["team-x".into()],
+            admin_bypass: false,
+        },
+    )
+    .expect("prefilter");
+
+    let unfiltered = services
+        .assets()
+        .list_authz_rows(None)
+        .await
+        .expect("unfiltered");
+    let filtered = services
+        .assets()
+        .list_authz_rows_prefiltered(None, Some(&pf))
+        .await
+        .expect("filtered");
+
+    // Same order (updated_at DESC, id DESC), filtered is a subsequence.
+    let mut it = filtered.iter();
+    let mut matched = 0;
+    for u in &unfiltered {
+        if let Some(f) = it.next() {
+            if f.id == u.id {
+                matched += 1;
+            }
+        }
+    }
+    assert_eq!(
+        matched,
+        filtered.len(),
+        "the filtered set preserves the unfiltered order"
+    );
+    assert_eq!(filtered.len(), 3, "all three rows survive for this caller");
+}

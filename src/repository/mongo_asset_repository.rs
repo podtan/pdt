@@ -571,6 +571,106 @@ impl AssetRepository for MongoAssetRepository {
         Ok(count)
     }
 
+    /// One-query staleness aggregate (LEG 2 rider — payam contract §C.2).
+    /// Mongo twin: one aggregation ($match → $group) over the caller-
+    /// visible conservative superset. The prefilter narrows the $match to
+    /// the same superset the sqlite clause draws (NULL visibility /
+    /// public / org / creator / owner_groups-overlap); the prefiltered
+    /// authz-rows passes ride the trait defaults (fetch-then-filter —
+    /// mongo keeps the honest unoptimized form).
+    async fn staleness_probe(
+        &self,
+        query: Option<&str>,
+        tag_filters: &[(String, String)],
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+    ) -> Result<crate::models::StalenessProbe> {
+        let mut filter = doc! { "deleted_at": { "$exists": false } };
+
+        if let Some(q) = query {
+            if !q.is_empty() {
+                let search_query = if q.contains(' ') && !q.starts_with('"') {
+                    q.split_whitespace()
+                        .map(|w| {
+                            if w.starts_with('+') || w.starts_with('-') {
+                                w.to_string()
+                            } else {
+                                format!("+{}", w)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    q.to_string()
+                };
+                filter.insert("$text", doc! { "$search": search_query });
+            }
+        }
+
+        if !tag_filters.is_empty() {
+            let mut tag_conditions = Vec::new();
+            for (category, value) in tag_filters {
+                tag_conditions.push(doc! {
+                    "tags": {
+                        "$elemMatch": {
+                            "category": category,
+                            "value": value
+                        }
+                    }
+                });
+            }
+            filter.insert("$and", tag_conditions);
+        }
+
+        if let Some(pf) = prefilter {
+            // Mongo docs ALWAYS carry auth_context (create defaults it) —
+            // the grandfathered arm is the EMPTY visibility string here
+            // (sqlite's NULL). The prefilter may keep extra rows, never
+            // drop a Cedar-visible one.
+            let mut arms = vec![
+                doc! { "auth_context.visibility": { "$in": ["", "public", "org"] } },
+                doc! { "created_by": &pf.sub },
+            ];
+            if !pf.keys.is_empty() {
+                arms.push(doc! {
+                    "auth_context.visibility": "team",
+                    "auth_context.owner_groups": { "$in": pf.keys.clone() }
+                });
+            }
+            filter.insert("$or", arms);
+        }
+
+        let pipeline = vec![
+            doc! { "$match": filter },
+            doc! {
+                "$group": {
+                    "_id": null,
+                    "count": { "$sum": 1 },
+                    "max_updated_at": { "$max": "$updated_at" }
+                }
+            },
+        ];
+        let mut cursor = self.db.assets().aggregate(pipeline).await?;
+        if let Some(doc) = cursor.try_next().await? {
+            let count = doc.get_i64("count").unwrap_or(0).max(0) as u64;
+            // updated_at serializes as a BSON datetime — $max returns it
+            // verbatim; normalize to RFC3339 (the sqlite twin's string form).
+            let max = doc.get("max_updated_at").and_then(|v| {
+                v.as_datetime()
+                    .map(|dt| dt.to_chrono().to_rfc3339())
+                    .or_else(|| v.as_str().map(|s| s.to_string()))
+            });
+            Ok(crate::models::StalenessProbe {
+                count,
+                max_updated_at: max,
+            })
+        } else {
+            Ok(crate::models::StalenessProbe {
+                count: 0,
+                max_updated_at: None,
+            })
+        }
+    }
+
     /// Count assets matching the list filter — the true total for
     /// /api/assets PaginatedResponse (issue b040d645). Same filter shape as
     /// `list` (asset_type $elemMatch), cursor-independent.

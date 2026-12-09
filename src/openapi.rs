@@ -47,6 +47,7 @@ use utoipa::OpenApi;
         crate::handlers::collections::remove_asset,
         // Search routes
         crate::handlers::search::search,
+        crate::handlers::search::staleness,
         // Role model (1552c098) + directory name-map (4474a038) + maintenance
         crate::handlers::roles::get_roles,
         crate::handlers::directory::get_directory_entry,
@@ -92,6 +93,7 @@ use utoipa::OpenApi;
         crate::models::Tag,
         crate::models::AddTagRequest,
         crate::models::SearchResult,
+        crate::models::StalenessProbe,
         crate::models::TagSummary,
         crate::models::Relation,
         crate::models::RelationType,

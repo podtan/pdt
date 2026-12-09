@@ -7,7 +7,9 @@ use utoipa::IntoParams;
 use crate::auth::{AuthenticatedUser, Enrichment};
 use crate::cedar::enforcement::TenantState;
 use crate::error::{ApiError, Result};
-use crate::models::{generate_snippet, PaginatedResponse, SearchResult, TagSummary};
+use crate::models::{
+    generate_snippet, PaginatedResponse, SearchResult, StalenessProbe, TagSummary,
+};
 use crate::service::SearchService;
 
 fn default_limit() -> i64 {
@@ -24,9 +26,10 @@ fn default_snippet() -> bool {
 #[into_params(parameter_in = Query)]
 pub struct SearchParams {
     /// Page size — server-side default: 20 (page 1 = the 20 newest by
-    /// updated_at DESC; follow next_cursor for more). Caller-controlled:
-    /// no server-side maximum. Documented in the spec (issue b040d645 (d):
-    /// the default was integrator-invisible).
+    /// updated_at DESC; follow next_cursor for more). Server-side maximum:
+    /// 200 (MAX_PAGE_LIMIT — larger values clamp; LEG 2 bounded pages,
+    /// issue 787505b7). Documented in the spec (issue b040d645 (d): the
+    /// default was integrator-invisible).
     #[param(default = 20)]
     #[serde(default = "default_limit")]
     pub limit: i64,
@@ -117,10 +120,12 @@ where
     deserializer.deserialize_any(TagsVisitor)
 }
 
-/// Internal helper to build the common tag_filters from params
-fn parse_tag_filters(params: &SearchParams) -> Vec<(String, String)> {
-    let mut all_tags = params.tags.clone();
-    if let Some(tag) = &params.tag {
+/// Internal helper to build the common tag_filters from the wire tag
+/// forms (the `tag` scalar + the `tags` multi-form). Shared by /api/search
+/// and the staleness probe (same filter grammar, LEG 2).
+fn parse_tag_filters_from(tag: &Option<String>, tags: &[String]) -> Vec<(String, String)> {
+    let mut all_tags = tags.to_vec();
+    if let Some(tag) = tag {
         all_tags.push(tag.clone());
     }
 
@@ -136,6 +141,10 @@ fn parse_tag_filters(params: &SearchParams) -> Vec<(String, String)> {
             }
         })
         .collect()
+}
+
+fn parse_tag_filters(params: &SearchParams) -> Vec<(String, String)> {
+    parse_tag_filters_from(&params.tag, &params.tags)
 }
 
 /// Search assets — returns compact SearchResult by default, full Asset when full_content=true
@@ -156,8 +165,14 @@ pub async fn search(
     tx: TenantState,
     user: AuthenticatedUser,
     Enrichment(enrichment): Enrichment,
-    Query(params): Query<SearchParams>,
+    Query(mut params): Query<SearchParams>,
 ) -> Result<Json<serde_json::Value>> {
+    // ── BOUNDED PAGES (LEG 2, 787505b7): the server-side page ceiling —
+    // same contract as /api/assets (MAX_PAGE_LIMIT; the default 20 is
+    // untouched; larger values clamp).
+    params.limit = params
+        .limit
+        .clamp(1, crate::handlers::assets::MAX_PAGE_LIMIT);
     // 365be03f: a degraded principal carries no TOKEN authorization material;
     // the Cedar visibility filter would drop every row and answer
     // 200-with-empty — indistinguishable from genuine absence. Refuse
@@ -166,7 +181,7 @@ pub async fn search(
     // memberships, so Degraded only refuses when BOTH sources are empty
     // (zero = zero, honestly).
     let claims = crate::cedar::enforcement::extract_claims_for_cedar(&user);
-    let resolved = crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
     if enrichment == crate::auth::AuthEnrichment::Degraded && resolved.effective_groups.is_empty() {
         return Err(ApiError::AuthDegraded);
     }
@@ -226,9 +241,13 @@ pub async fn search(
     //    position (the SQL window end — following it continues the walk
     //    without gaps or duplicates; a denied-row stretch longer than the
     //    cap simply spans requests).
-    let all_matched =
-        SearchService::search_authz_rows(tx.services(), params.q.as_deref(), tag_filters.clone())
-            .await?;
+    let all_matched = SearchService::search_authz_rows_prefiltered(
+        tx.services(),
+        params.q.as_deref(),
+        tag_filters.clone(),
+        crate::cedar::enforcement::visibility_prefilter(&claims, &resolved).as_ref(),
+    )
+    .await?;
     let total = filter_visible(&tx, &claims, &resolved, all_matched)
         .await?
         .len() as u64;
@@ -351,6 +370,66 @@ pub async fn search(
             total: Some(total),
         })?))
     }
+}
+
+/// Query parameters for the staleness probe (LEG 2 rider — payam
+/// store-access contract v1 §C.2). Same filter forms as /api/search
+/// (q + the tag wire forms) minus pagination — the probe is ONE aggregate
+/// over the whole match set by design ("one query, no walk").
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct StalenessParams {
+    pub q: Option<String>,
+    /// Single tag filter (comma-separated for multiple: "type:document,status:draft")
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Multiple tag filters — the same three wire forms as /api/search.
+    #[serde(default, deserialize_with = "deserialize_tags")]
+    pub tags: Vec<String>,
+}
+
+/// Staleness probe — ONE indexed aggregate: MAX(updated_at) + COUNT over
+/// the caller-visible conservative superset matching the filter (LEG 2
+/// rider, payam store-access contract v1 §C.2, word b0ef60fb
+/// 2026-12-08). The freshen-gate second input + step-1 cross-check: an
+/// index compares its high-water mark against the store's
+/// max(updated_at) without walking the set — the block-350 specimen (a
+/// word landing AFTER the index reconcile, invisible to both sweep and
+/// serve) is caught by exactly this comparison. Same visibility contract
+/// as the read planes: the probe answers over what the CALLER could see
+/// (the conservative prefilter — never the raw store), Degraded+empty
+/// refuses 503 (the 365be03f contract), and an empty match set is the
+/// HONEST empty (count 0, max null) — never a lying absence.
+#[utoipa::path(
+    get,
+    path = "/api/search/staleness",
+    params(StalenessParams),
+    responses(
+        (status = 200, description = "Staleness aggregate over the caller-visible match set", body = StalenessProbe),
+        (status = 503, description = "Auth degraded — token claims could not be verified; body {error: auth_degraded, retryable: true}. Retry after re-authentication."),
+    ),
+    tag = "search",
+)]
+pub async fn staleness(
+    tx: TenantState,
+    user: AuthenticatedUser,
+    Enrichment(enrichment): Enrichment,
+    Query(params): Query<StalenessParams>,
+) -> Result<Json<StalenessProbe>> {
+    let claims = crate::cedar::enforcement::extract_claims_for_cedar(&user);
+    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+    if enrichment == crate::auth::AuthEnrichment::Degraded && resolved.effective_groups.is_empty() {
+        return Err(ApiError::AuthDegraded);
+    }
+    let tag_filters = parse_tag_filters_from(&params.tag, &params.tags);
+    let probe = SearchService::staleness_probe(
+        tx.services(),
+        params.q.as_deref(),
+        &tag_filters,
+        crate::cedar::enforcement::visibility_prefilter(&claims, &resolved).as_ref(),
+    )
+    .await?;
+    Ok(Json(probe))
 }
 
 #[cfg(test)]

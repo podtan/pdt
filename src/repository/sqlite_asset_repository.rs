@@ -22,6 +22,35 @@ impl SqliteAssetRepository {
         Self { pool }
     }
 
+    /// The conservative visibility prefilter clause (LEG 2, 787505b7) —
+    /// shared by the two prefiltered authz-rows passes. A row survives the
+    /// prefilter iff it COULD match a Cedar View permit arm:
+    ///   1. `visibility IS NULL` — grandfathered (no auth_context): the
+    ///      no-visibility-attr permit allows every authenticated caller;
+    ///   2. `visibility IN ('public','org')` — the public/org permits;
+    ///   3. `created_by = :sub` — the ownership permit has NO visibility
+    ///      condition (the creator sees the row under every visibility);
+    ///   4. `owner_groups` overlaps the caller's team-match keys — the
+    ///      team permit (groups ∪ sub ∪ spn keys, entity.rs).
+    /// The clause is CONSERVATIVE by construction: it can keep rows Cedar
+    /// denies (e.g. a private row with an overlapping owner_groups), never
+    /// drop a row Cedar allows — the batch-Cedar filter downstream stays
+    /// the authority. `json_valid` guards the aggregate against a
+    /// malformed owner_groups blob (hydrate treats those as empty; the
+    /// prefilter neither crashes nor widens on them). Bindings, in clause
+    /// order: sub, keys-JSON.
+    fn push_visibility_prefilter(
+        query_str: &mut String,
+        _prefilter: &crate::repository::traits::VisibilityPrefilter,
+    ) {
+        query_str.push_str(
+            " AND (a.visibility IS NULL OR a.visibility IN ('public','org') OR a.created_by = ? \
+             OR (a.owner_groups IS NOT NULL AND json_valid(a.owner_groups) \
+             AND EXISTS (SELECT 1 FROM json_each(a.owner_groups) je \
+             WHERE je.value IN (SELECT value FROM json_each(?)))))",
+        );
+    }
+
     /// Read-only handle to the backing pool — the reconcile tests simulate
     /// trigger-bypassing drift (the exact class the reconcile contract
     /// catches), which needs direct SQL alongside the repository calls.
@@ -812,6 +841,58 @@ impl AssetRepository for SqliteAssetRepository {
         self.hydrate_compact_assets_batched(rows).await
     }
 
+    async fn search_authz_rows_prefiltered(
+        &self,
+        query: Option<&str>,
+        tag_filters: Vec<(String, String)>,
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+    ) -> Result<Vec<Asset>> {
+        let Some(pf) = prefilter else {
+            return self.search_authz_rows(query, tag_filters).await;
+        };
+        let mut query_str = String::from(
+            "SELECT a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
+             FROM assets a
+             WHERE a.deleted_at IS NULL",
+        );
+
+        // Same quoted-phrase FTS5 reduction as `search` (build_fts_match_query
+        // — the Sep 7-8 expression-injection class).
+        let fts_query: Option<String> = query
+            .filter(|q| !q.is_empty())
+            .map(build_fts_match_query)
+            .filter(|q| !q.is_empty());
+        if fts_query.is_some() {
+            query_str.push_str(
+                " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
+            );
+        }
+
+        for _ in &tag_filters {
+            query_str.push_str(
+                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = ? AND t.value = ?)",
+            );
+        }
+
+        Self::push_visibility_prefilter(&mut query_str, pf);
+
+        query_str.push_str(" ORDER BY a.updated_at DESC, a.id DESC");
+
+        let keys_json = serde_json::to_string(&pf.keys)
+            .map_err(|e| crate::error::ApiError::Internal(format!("prefilter keys: {e}")))?;
+        let mut q = sqlx::query_as::<_, AssetCompactRow>(&query_str);
+        if let Some(q_text) = &fts_query {
+            q = q.bind(q_text);
+        }
+        for (category, value) in &tag_filters {
+            q = q.bind(category).bind(value);
+        }
+        q = q.bind(&pf.sub).bind(&keys_json);
+
+        let rows = q.fetch_all(&self.pool).await?;
+        self.hydrate_compact_assets_batched(rows).await
+    }
+
     /// Count assets matching the search filter — the true total for
     /// PaginatedResponse (issue b040d645). Same WHERE shape as `search`
     /// (FTS subquery + tag EXISTS), cursor-independent, no LIMIT.
@@ -909,6 +990,97 @@ impl AssetRepository for SqliteAssetRepository {
 
         let rows = q.fetch_all(&self.pool).await?;
         self.hydrate_compact_assets_batched(rows).await
+    }
+
+    async fn list_authz_rows_prefiltered(
+        &self,
+        asset_type_tag: Option<&str>,
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+    ) -> Result<Vec<Asset>> {
+        let Some(pf) = prefilter else {
+            return self.list_authz_rows(asset_type_tag).await;
+        };
+        let mut query_str = String::from(
+            "SELECT a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
+             FROM assets a
+             WHERE a.deleted_at IS NULL",
+        );
+
+        if asset_type_tag.is_some() {
+            query_str.push_str(
+                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = 'asset_type' AND t.value = ?)",
+            );
+        }
+        Self::push_visibility_prefilter(&mut query_str, pf);
+        query_str.push_str(" ORDER BY a.updated_at DESC, a.id DESC");
+
+        let keys_json = serde_json::to_string(&pf.keys)
+            .map_err(|e| crate::error::ApiError::Internal(format!("prefilter keys: {e}")))?;
+        let mut q = sqlx::query_as::<_, AssetCompactRow>(&query_str);
+        if let Some(at) = asset_type_tag {
+            q = q.bind(at);
+        }
+        q = q.bind(&pf.sub).bind(&keys_json);
+        let rows = q.fetch_all(&self.pool).await?;
+        self.hydrate_compact_assets_batched(rows).await
+    }
+
+    async fn staleness_probe(
+        &self,
+        query: Option<&str>,
+        tag_filters: &[(String, String)],
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+    ) -> Result<crate::models::StalenessProbe> {
+        let mut query_str = String::from(
+            "SELECT COUNT(*), MAX(a.updated_at) FROM assets a WHERE a.deleted_at IS NULL",
+        );
+
+        let fts_query: Option<String> = query
+            .filter(|q| !q.is_empty())
+            .map(build_fts_match_query)
+            .filter(|q| !q.is_empty());
+        if fts_query.is_some() {
+            query_str.push_str(
+                " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
+            );
+        }
+
+        for _ in tag_filters.iter() {
+            query_str.push_str(
+                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = ? AND t.value = ?)",
+            );
+        }
+
+        if let Some(pf) = prefilter {
+            Self::push_visibility_prefilter(&mut query_str, pf);
+        }
+
+        // Hoisted so the bound borrow outlives the query (the keys JSON
+        // must live as long as the bound statement).
+        let keys_json: Option<String> =
+            match prefilter {
+                Some(pf) => Some(serde_json::to_string(&pf.keys).map_err(|e| {
+                    crate::error::ApiError::Internal(format!("prefilter keys: {e}"))
+                })?),
+                None => None,
+            };
+
+        let mut q = sqlx::query_as::<_, (i64, Option<String>)>(&query_str);
+        if let Some(q_text) = &fts_query {
+            q = q.bind(q_text);
+        }
+        for (category, value) in tag_filters {
+            q = q.bind(category).bind(value);
+        }
+        if let (Some(pf), Some(keys)) = (prefilter, keys_json.as_deref()) {
+            q = q.bind(&pf.sub).bind(keys);
+        }
+
+        let (count, max_updated_at) = q.fetch_one(&self.pool).await?;
+        Ok(crate::models::StalenessProbe {
+            count: count.max(0) as u64,
+            max_updated_at,
+        })
     }
 
     /// Batch content fetch for the compact-path second phase: one query for

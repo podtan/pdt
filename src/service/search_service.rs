@@ -64,6 +64,38 @@ impl SearchService {
             .await
     }
 
+    /// `search_authz_rows` with the conservative visibility prefilter
+    /// (LEG 2, 787505b7) — the total pass narrows in SQL to a superset of
+    /// the caller's Cedar-visible rows before the batch-Cedar filter.
+    /// `prefilter: None` = byte-identical to `search_authz_rows`.
+    pub async fn search_authz_rows_prefiltered(
+        services: &Services,
+        query: Option<&str>,
+        tag_filters: Vec<(String, String)>,
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+    ) -> Result<Vec<Asset>> {
+        services
+            .assets()
+            .search_authz_rows_prefiltered(query, tag_filters, prefilter)
+            .await
+    }
+
+    /// One-query staleness aggregate (LEG 2 rider — payam contract §C.2):
+    /// MAX(updated_at) + COUNT over the caller-visible conservative
+    /// superset matching the filter. One aggregate query — no walk, no
+    /// hydration, no content reads.
+    pub async fn staleness_probe(
+        services: &Services,
+        query: Option<&str>,
+        tag_filters: &[(String, String)],
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+    ) -> Result<crate::models::StalenessProbe> {
+        services
+            .assets()
+            .staleness_probe(query, tag_filters, prefilter)
+            .await
+    }
+
     /// Search-index reconcile — the refresh contract for the derived FTS
     /// index (the list-shows/GET-404 family: e410455a, 92b7a94e,
     /// 49fe8037). Dry-run reports the drift; repair=true rebuilds the

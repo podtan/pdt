@@ -154,6 +154,20 @@ pub struct SearchIndexDrift {
     pub repaired: bool,
 }
 
+/// One-query staleness aggregate (LEG 2 rider — payam store-access
+/// contract v1 §C.2): MAX(updated_at) + COUNT over the caller-visible
+/// conservative superset matching the filter. `max_updated_at: None` with
+/// `count: 0` is the HONEST empty (an empty mailbox/probe scope is a real
+/// answer, never a lying absence).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct StalenessProbe {
+    /// Live, caller-visible rows matching the filter.
+    pub count: u64,
+    /// The newest updated_at in the match set (RFC3339), or null when the
+    /// set is empty — the index high-water mark's comparison input.
+    pub max_updated_at: Option<String>,
+}
+
 /// Compact search result — returned by /api/search by default
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SearchResult {

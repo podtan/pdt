@@ -6,11 +6,36 @@
 use crate::error::Result;
 use crate::models::{
     AddTagRequest, Asset, AuditAction, AuditEntry, AuthContext, Collection, CreateAssetRequest,
-    CreateCollectionRequest, CreateRelationRequest, Relation, SearchIndexDrift, UpdateAssetRequest,
-    UpdateCollectionRequest,
+    CreateCollectionRequest, CreateRelationRequest, Relation, SearchIndexDrift, StalenessProbe,
+    UpdateAssetRequest, UpdateCollectionRequest,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
+
+/// Conservative caller-narrowing prefilter for the authz-rows passes
+/// (LEG 2, workstream da08eead / issue 787505b7 — the "conservative band
+/// prefilter into SQL" move the eac81884/00318672 comments name as the
+/// next train).
+///
+/// The SQL fetch narrows to a SUPERSET of the caller's Cedar-visible rows
+/// BEFORE the batch-Cedar filter runs: rows that cannot possibly match any
+/// View permit arm (another principal's private rows; team rows whose
+/// owner_groups share no key with the caller) never leave the store. The
+/// Cedar filter stays the AUTHORITY — the prefilter may only keep extra
+/// rows (never drop a visible one), so correctness is independent of the
+/// SQL form. A backend that cannot narrow simply ignores the prefilter
+/// (the trait defaults delegate to the unfiltered forms).
+#[derive(Debug, Clone)]
+pub struct VisibilityPrefilter {
+    /// The caller's sub — the creator arm (`created_by = sub`) is visible
+    /// under EVERY visibility value (the ownership permit has no
+    /// visibility condition).
+    pub sub: String,
+    /// The team-match keys: effective_groups ∪ {sub, spn} — the SAME key
+    /// set the Cedar team View/Edit permits consult (entity.rs
+    /// user_to_cedar_principal_with_groups: groups ∪ sub ∪ spn).
+    pub keys: Vec<String>,
+}
 
 /// Repository for asset operations.
 #[async_trait]
@@ -96,6 +121,23 @@ pub trait AssetRepository: Send + Sync {
         tag_filters: Vec<(String, String)>,
     ) -> Result<Vec<Asset>>;
 
+    /// `search_authz_rows` with the conservative visibility prefilter
+    /// (LEG 2, 787505b7): the same match set narrowed in SQL to a superset
+    /// of the caller's Cedar-visible rows. `prefilter: None` = no narrowing
+    /// (admin arms) — byte-identical to `search_authz_rows`. Default:
+    /// delegate UNNARROWED (backends without a pushdown keep the honest
+    /// fetch-then-filter behavior; the SQLite override implements the
+    /// narrowing).
+    async fn search_authz_rows_prefiltered(
+        &self,
+        query: Option<&str>,
+        tag_filters: Vec<(String, String)>,
+        prefilter: Option<&VisibilityPrefilter>,
+    ) -> Result<Vec<Asset>> {
+        let _ = prefilter;
+        self.search_authz_rows(query, tag_filters).await
+    }
+
     /// Count assets matching the search filter (text query + tag filters) —
     /// the true total for PaginatedResponse (issue b040d645: the field
     /// existed but was never populated; boards rendered page-local counts
@@ -126,6 +168,37 @@ pub trait AssetRepository: Send + Sync {
     /// shape kept in lockstep with `list` — the conformance drift guard
     /// asserts id-set equality.
     async fn list_authz_rows(&self, asset_type_tag: Option<&str>) -> Result<Vec<Asset>>;
+
+    /// `list_authz_rows` with the conservative visibility prefilter
+    /// (LEG 2, 787505b7) — same contract as
+    /// `search_authz_rows_prefiltered`, list filter shape. Default:
+    /// delegate UNNARROWED.
+    async fn list_authz_rows_prefiltered(
+        &self,
+        asset_type_tag: Option<&str>,
+        prefilter: Option<&VisibilityPrefilter>,
+    ) -> Result<Vec<Asset>> {
+        let _ = prefilter;
+        self.list_authz_rows(asset_type_tag).await
+    }
+
+    /// One-query staleness aggregate (LEG 2 rider — payam store-access
+    /// contract v1 §C.2, word b0ef60fb 2026-12-08): MAX(updated_at) +
+    /// COUNT over the caller-visible conservative superset matching the
+    /// search filter — ONE aggregate query, no walk, no row hydration, no
+    /// content reads. The freshen-gate second input + step-1 cross-check:
+    /// a mailbox/index can compare its high-water mark against the store's
+    /// max(updated_at) without walking the set (the block-350 specimen —
+    /// a word landing AFTER the index reconcile was invisible to both
+    /// sweep and serve). Same prefilter contract as the authz-rows
+    /// passes: the probe answers over what the CALLER could see, never
+    /// the raw store.
+    async fn staleness_probe(
+        &self,
+        query: Option<&str>,
+        tag_filters: &[(String, String)],
+        prefilter: Option<&VisibilityPrefilter>,
+    ) -> Result<StalenessProbe>;
 
     /// Batch content fetch for a set of asset ids (compact-path second
     /// phase). Absent and soft-deleted ids are simply missing from the map.

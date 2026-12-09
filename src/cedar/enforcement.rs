@@ -74,6 +74,10 @@ pub struct TenantState {
     pub services: Services,
     pub authorizer: Option<Arc<CedarAuthorizer>>,
     pub instance_id: Option<String>,
+    /// The pool manager — the chain-walk's transport (LEG 2): the ROOT
+    /// store (parent-edge relations) + ancestor instance stores live
+    /// behind it. Cheap clone (Arc-backed internals).
+    pub pool: crate::tenant::TenantPoolManager,
 }
 
 impl TenantState {
@@ -156,6 +160,7 @@ where
             services,
             authorizer: auth_ref.0,
             instance_id,
+            pool: manager,
         })
     }
 }
@@ -276,6 +281,230 @@ pub async fn resolve_instance_authz(services: &Services, claims: &JwtClaims) -> 
         effective_groups,
         admin_bypass,
     }
+}
+
+/// ─── LEG 2: chain-resolved memberships (workstream da08eead) ───
+///
+/// THE GAP (store-level proof, semantic 4c63ee70): the visibility
+/// evaluator reads only the caller's token + THIS instance's group
+/// tables — a workspace-seat holder (a Team member in the workspace
+/// store) sees nothing in the leaf stores under that workspace. THE
+/// DESIGN (owner-ratified 2026-12-07): at evaluation, caller identity =
+/// sub ∪ token groups (AGGREGATED — plt-agents untouched, nothing
+/// retires) ∪ CHAIN-resolved memberships, walking leaf → workspace →
+/// root. Parent link = the EXISTING has_instance relation in the ROOT
+/// store (auto-written at every leaf creation). Scope: membership tables
+/// only (groups/group_members) — never content. Cache per
+/// (sub, workspace), short TTL. FAIL-LOUD rider: a leaf without a
+/// resolvable parent edge degrades to leaf-local visibility + a LOUD
+/// warning — never silently parentless.
+
+/// The walk's depth cap. The tenancy structure is two levels
+/// (workspace/child); the cap admits deeper trees without admitting an
+/// unbounded crawl (a cycle is separately guarded by the visited set).
+const CHAIN_WALK_MAX_DEPTH: usize = 4;
+
+/// The chain cache TTL (the design's "short TTL"). Bounds the staleness
+/// window of an ancestor-membership change: a membership edit lands in
+/// the walk within this window, never later.
+const CHAIN_CACHE_TTL_SECS: u64 = 30;
+
+/// The chain cache's entry cap. Entries expire in 30s; the cap is the
+/// abuse bound (a store hammered by distinct subs cannot grow the map
+/// unboundedly between expiries).
+const CHAIN_CACHE_MAX_ENTRIES: usize = 4096;
+
+type ChainCacheKey = (String, String);
+
+static CHAIN_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<ChainCacheKey, (std::time::Instant, Vec<String>)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Walk the instance tree UP from `start_instance` (leaf → workspace →
+/// root) over the has_instance relations in the ROOT store, aggregating
+/// the caller's group NAMES from each ancestor's store. Fail-loud: any
+/// unresolvable edge/store WARNs and degrades to what was resolved so
+/// far — the walk never silently pretends a parent doesn't exist.
+async fn chain_memberships(
+    pool: &TenantPoolManager,
+    start_instance: &str,
+    sub: &str,
+) -> Vec<String> {
+    // Cache check — per (sub, workspace), short TTL.
+    let cache_key: ChainCacheKey = (sub.to_string(), start_instance.to_string());
+    if let Ok(cache) = CHAIN_CACHE.lock() {
+        if let Some((born, groups)) = cache.get(&cache_key) {
+            if born.elapsed() < std::time::Duration::from_secs(CHAIN_CACHE_TTL_SECS) {
+                return groups.clone();
+            }
+        }
+    }
+
+    let global = pool.global();
+    let mut aggregated: Vec<String> = Vec::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    visited.insert(start_instance.to_string());
+    let mut frontier: Vec<String> = vec![start_instance.to_string()];
+    let mut depth: usize = 0;
+    let mut degraded = false;
+
+    while !frontier.is_empty() && depth < CHAIN_WALK_MAX_DEPTH {
+        let mut next: Vec<String> = Vec::new();
+        for node in &frontier {
+            // 1. The node's outgoing has_instance edges live in the ROOT
+            //    store (auto-written at every leaf creation).
+            let relations = match global.relations().get_asset_relations(node).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // FAIL-LOUD rider: an unresolvable parent edge is a
+                    // LOUD degradation, never a silent one.
+                    degraded = true;
+                    tracing::warn!(
+                        "chain-walk: parent-edge resolution failed for instance {} (degrading to leaf-local + resolved-so-far — FAIL-LOUD rider, never silently parentless): {}",
+                        node,
+                        e
+                    );
+                    continue;
+                }
+            };
+            let parents: Vec<String> = relations
+                .iter()
+                .filter(|r| {
+                    r.from_asset_id == *node && r.relation_type == RelationType::HasInstance
+                })
+                .map(|r| r.to_asset_id.clone())
+                .filter(|p| !visited.contains(p))
+                .collect();
+
+            // 2. The caller's memberships in EACH ancestor's store.
+            for parent in &parents {
+                visited.insert(parent.clone());
+                next.push(parent.clone());
+                match pool.get_services(Some(parent)).await {
+                    Ok(ancestor) => match ancestor.groups().memberships_for(sub).await {
+                        Ok(names) => aggregated.extend(names),
+                        Err(e) => {
+                            degraded = true;
+                            tracing::warn!(
+                                "chain-walk: ancestor-membership resolution failed in {} for sub {} (degrading — FAIL-LOUD rider): {}",
+                                parent,
+                                sub,
+                                e
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        degraded = true;
+                        tracing::warn!(
+                            "chain-walk: ancestor store {} unopenable for sub {} (degrading — FAIL-LOUD rider): {}",
+                            parent,
+                            sub,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        frontier = next;
+        depth += 1;
+    }
+
+    aggregated.sort();
+    aggregated.dedup();
+
+    // Cache store — bounded: prune expired first, then drop everything if
+    // still over the cap (a 30s cold-restart of the cache is cheaper than
+    // unbounded growth).
+    if let Ok(mut cache) = CHAIN_CACHE.lock() {
+        if cache.len() >= CHAIN_CACHE_MAX_ENTRIES {
+            let ttl = std::time::Duration::from_secs(CHAIN_CACHE_TTL_SECS);
+            cache.retain(|_, (born, _)| born.elapsed() < ttl);
+            if cache.len() >= CHAIN_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(cache_key, (std::time::Instant::now(), aggregated.clone()));
+    }
+
+    if degraded {
+        tracing::debug!(
+            "chain-walk: degraded walk for instance {} (sub {}) — result carries leaf-local + every resolvable ancestor",
+            start_instance,
+            sub
+        );
+    }
+
+    aggregated
+}
+
+/// Resolve the per-request authorization inputs WITH the chain walk
+/// (LEG 2). Leaf-local memberships + admin bypass resolve exactly as
+/// `resolve_instance_authz`; the chain-resolved ancestor memberships are
+/// AGGREGATED in (union semantics — nothing retires, plt-agents
+/// untouched). The admin bypass stays LEAF-LOCAL by design (the
+/// instance-admins audited bypass is not widened up the chain).
+pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims) -> ResolvedAuthz {
+    let mut resolved = resolve_instance_authz(tx.services(), claims).await;
+    if let Some(instance_id) = tx.instance_id() {
+        let chain = chain_memberships(&tx.pool, instance_id, &claims.sub).await;
+        if !chain.is_empty() {
+            resolved.effective_groups.extend(chain);
+            resolved.effective_groups.sort();
+            resolved.effective_groups.dedup();
+        }
+    }
+    resolved
+}
+
+/// The conservative SQL-prefilter inputs for the caller (LEG 2,
+/// 787505b7). `None` = the caller must NOT be narrowed in SQL: the admin
+/// bypass (instance-admins) or the role==admin claim arm — Cedar's first
+/// permit allows everything for those arms, so a SQL narrowing would
+/// under-fetch and lie by absence. Otherwise the keys are the SAME set
+/// the Cedar team permits consult (effective_groups ∪ {sub, spn}).
+pub fn visibility_prefilter(
+    claims: &JwtClaims,
+    resolved: &ResolvedAuthz,
+) -> Option<crate::repository::traits::VisibilityPrefilter> {
+    if resolved.admin_bypass {
+        return None;
+    }
+    // The role claim arm — same extraction as the entity builder
+    // (string or array-of-strings, first string wins).
+    let role_admin = match claims.extra.get("role") {
+        Some(serde_json::Value::String(s)) => s == "admin",
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().filter_map(|v| v.as_str()).any(|s| s == "admin")
+        }
+        _ => false,
+    };
+    if role_admin {
+        return None;
+    }
+
+    let mut keys = resolved.effective_groups.clone();
+    keys.push(claims.sub.clone());
+    // The spn arm — same derivation as entity.rs
+    // user_to_cedar_principal_with_groups (preferred_username@issuer-domain).
+    if let Some(ref username) = claims.preferred_username {
+        let domain = claims
+            .iss
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if !domain.is_empty() {
+            keys.push(format!("{}@{}", username, domain));
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    Some(crate::repository::traits::VisibilityPrefilter {
+        sub: claims.sub.clone(),
+        keys,
+    })
 }
 
 /// Audit an admin-bypass decision (147a17fc: the bypass is audited).

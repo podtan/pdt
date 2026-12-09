@@ -33,6 +33,33 @@ use crate::openapi::ApiDoc;
 use crate::tenant::TenantPoolManager;
 use pep::cedar::CedarAuthorizer;
 
+/// Request-duration logging (LEG 2, issue 787505b7 — the observability
+/// tooth): every request logs method, path, status, and duration_ms.
+/// INFO for the normal band; WARN at ≥1s — the slow-request line that
+/// makes an O(store) read path VISIBLE per request instead of discoverable
+/// by inference (the Cedar-wave datum was reconstructed from load graphs;
+/// the next one names itself in the journal).
+async fn request_duration_logger(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let start = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let elapsed = start.elapsed();
+    let ms = elapsed.as_millis();
+    let status = resp.status().as_u16();
+    if elapsed >= std::time::Duration::from_millis(1000) {
+        tracing::warn!(
+            "{method} {path} → {status} {ms}ms (SLOW — the O(store) read-path tell, 787505b7)"
+        );
+    } else {
+        tracing::info!("{method} {path} → {status} {ms}ms");
+    }
+    resp
+}
+
 /// Build the PDT router: public health route + authenticated-by-default
 /// API surface (ruled contract bbc5b79f).
 pub fn build_router(
@@ -135,6 +162,10 @@ pub fn build_router(
         )
         // Search routes (with Cedar filtering)
         .route("/api/search", get(handlers::search::search))
+        // Staleness probe (LEG 2 rider — payam contract §C.2): ONE
+        // indexed aggregate (max updated_at + count) over the
+        // caller-visible match set. Authenticated like every read plane.
+        .route("/api/search/staleness", get(handlers::search::staleness))
         // Role model (1552c098) — sub-keyed resolution for the PEP authz path
         .route("/api/roles/{sub}", get(handlers::roles::get_roles))
         // Groups (PDT-native per-instance groups, a9f91cfb — the authz
@@ -229,7 +260,8 @@ pub fn build_router(
             "/api/instances/{instance_id}/default-band",
             axum::routing::delete(handlers::instances::delete_instance_default_band),
         )
-        // Middleware (auth + tracing + CORS)
+        // Middleware (auth + tracing + CORS + the duration logger)
+        .layer(axum::middleware::from_fn(request_duration_logger))
         .layer(TraceLayer::new_for_http())
         .layer(auth_layer.clone())
         .layer(
@@ -245,6 +277,7 @@ pub fn build_router(
     // design intent is corrected by ruling.
     let swagger_routes = Router::new()
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
+        .layer(axum::middleware::from_fn(request_duration_logger))
         .layer(TraceLayer::new_for_http())
         .layer(auth_layer)
         .layer(

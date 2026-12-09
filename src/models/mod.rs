@@ -12,7 +12,8 @@ mod tag;
 
 pub use asset::{
     generate_snippet, AdoptAssetRequest, Asset, CreateAssetRequest, MergeMetadataRequest,
-    SearchIndexDrift, SearchResult, TagSummary, UpdateAssetRequest, UpdateAuthContextRequest,
+    SearchIndexDrift, SearchResult, StalenessProbe, TagSummary, UpdateAssetRequest,
+    UpdateAuthContextRequest,
 };
 pub use audit::{AuditAction, AuditEntry};
 pub use auth_context::{AuthContext, WorkspaceDefaultBand};

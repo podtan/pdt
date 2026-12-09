@@ -18,6 +18,13 @@ use crate::models::{
 use crate::service::AssetService;
 use crate::tenant::TenantPoolManager;
 
+/// The server-side page ceiling (LEG 2, 787505b7 — BOUNDED PAGES): the
+/// maximum `limit` any caller may name on the paged read surfaces
+/// (/api/assets, /api/search). Above it the server clamps — a request can
+/// never drag more than this many rows through the page walk per call.
+/// The default (20) is untouched; the spec documents the ceiling.
+pub const MAX_PAGE_LIMIT: i64 = 200;
+
 fn default_limit() -> i64 {
     20
 }
@@ -36,8 +43,9 @@ fn default_order() -> String {
 #[into_params(parameter_in = Query)]
 pub struct ListAssetsParams {
     /// Page size — server-side default: 20 (page 1 = the 20 newest by
-    /// sort order; follow next_cursor for more). Caller-controlled: no
-    /// server-side maximum. Documented in the spec (issue b040d645 (d)).
+    /// sort order; follow next_cursor for more). Server-side maximum:
+    /// 200 (MAX_PAGE_LIMIT — larger values clamp; LEG 2 bounded pages,
+    /// issue 787505b7). Documented in the spec (issue b040d645 (d)).
     #[param(default = 20)]
     #[serde(default = "default_limit")]
     pub limit: i64,
@@ -152,7 +160,7 @@ pub async fn create_asset(
         };
         let claims = extract_claims(&user);
         let resolved =
-            crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+            crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
         crate::cedar::enforcement::check_permission_resolved(
             tx.services(),
             authorizer,
@@ -273,7 +281,7 @@ pub async fn get_asset(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -318,7 +326,7 @@ pub async fn update_asset(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -369,7 +377,7 @@ pub async fn merge_asset_metadata(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -413,7 +421,7 @@ pub async fn delete_asset(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -448,10 +456,16 @@ pub async fn list_assets(
     tx: TenantState,
     user: AuthenticatedUser,
     Enrichment(enrichment): Enrichment,
-    Query(params): Query<ListAssetsParams>,
+    Query(mut params): Query<ListAssetsParams>,
 ) -> Result<Json<PaginatedResponse<Asset>>> {
+    // ── BOUNDED PAGES (LEG 2, 787505b7): the server-side page ceiling ──
+    // The limit was "caller-controlled: no server-side maximum" — a single
+    // request could name limit=1_000_000 and drag the whole store through
+    // the page walk. Clamped to MAX_PAGE_LIMIT; the spec documents the
+    // ceiling. The default (20) is untouched.
+    params.limit = params.limit.clamp(1, MAX_PAGE_LIMIT);
     let claims = extract_claims(&user);
-    let resolved = crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
 
     // 365be03f: refuse lying absence — same contract as search. Phase 1b
     // (147a17fc): the merge makes the transport failure harmless — a
@@ -513,8 +527,12 @@ pub async fn list_assets(
     //    (the SQL window end — following it continues the walk without
     //    gaps or duplicates; a denied-row stretch longer than the cap
     //    simply spans requests).
-    let all_matched =
-        AssetService::list_authz_rows(tx.services(), params.asset_type.as_deref()).await?;
+    let all_matched = AssetService::list_authz_rows_prefiltered(
+        tx.services(),
+        params.asset_type.as_deref(),
+        crate::cedar::enforcement::visibility_prefilter(&claims, &resolved).as_ref(),
+    )
+    .await?;
     let total = filter_visible(&tx, &claims, &resolved, all_matched)
         .await?
         .len() as u64;
@@ -612,7 +630,7 @@ pub async fn add_tag(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -657,7 +675,7 @@ pub async fn remove_tag(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,

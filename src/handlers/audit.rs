@@ -124,7 +124,7 @@ pub async fn list_audit_entries(
     // admin check degrading to false only ever NARROWS (redacts), never
     // widens.
     let claims = extract_claims(&user);
-    let resolved = crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
     let entries = if resolved.admin_bypass {
         entries
     } else {
@@ -170,7 +170,7 @@ pub async fn get_asset_history(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz(tx.services(), &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,

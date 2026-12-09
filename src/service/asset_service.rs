@@ -507,6 +507,21 @@ impl AssetService {
         services.assets().list_authz_rows(asset_type_tag).await
     }
 
+    /// `list_authz_rows` with the conservative visibility prefilter
+    /// (LEG 2, 787505b7) — the total pass narrows in SQL to a superset of
+    /// the caller's Cedar-visible rows before the batch-Cedar filter.
+    /// `prefilter: None` = byte-identical to `list_authz_rows`.
+    pub async fn list_authz_rows_prefiltered(
+        services: &Services,
+        asset_type_tag: Option<&str>,
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+    ) -> Result<Vec<Asset>> {
+        services
+            .assets()
+            .list_authz_rows_prefiltered(asset_type_tag, prefilter)
+            .await
+    }
+
     /// Add a tag to an asset
     pub async fn add_tag(
         services: &Services,
