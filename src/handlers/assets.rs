@@ -715,6 +715,37 @@ pub async fn update_auth_context(
 ) -> Result<Json<Asset>> {
     let user_id = &user.user_id;
 
+    // Cedar enforcement on the current state of the asset (9310c872 — the
+    // dedicated band-write endpoint was the ONE asset write without a
+    // gate: the band IS the authorization surface, so an ungated band
+    // write was a silent-widening hole — any authenticated principal
+    // could re-band any asset). Mirrors update_asset's block verbatim.
+    // The first-stamp vs reband discrimination falls out of
+    // should_enforce_cedar: a BANDLESS (grandfathered) asset — e.g. an
+    // adopted instance/workspace asset before tocpi's born-band
+    // materialization stamps it — skips enforcement, so the born-visible
+    // cure proceeds ungated exactly as on every other path; every REBAND
+    // of a STAMPED asset requires Edit (creator arm / team-edit band arm
+    // / admin bypass).
+    if let Some(authorizer) = tx.authorizer() {
+        let asset = AssetService::get(tx.services(), &id).await?;
+        if crate::cedar::enforcement::should_enforce_cedar(&asset) {
+            let claims = extract_claims(&user);
+            let resolved =
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+            crate::cedar::enforcement::check_permission_resolved(
+                tx.services(),
+                authorizer,
+                &claims,
+                &resolved,
+                tx.instance_id(),
+                "Edit",
+                &asset,
+            )
+            .await?;
+        }
+    }
+
     let asset = AssetService::update_auth_context(tx.services(), &id, request, user_id).await?;
     Ok(Json(asset))
 }

@@ -1361,3 +1361,180 @@ async fn fallback_validated_token_enriches_against_its_own_issuer() {
         idp_b.userinfo_hits.load(Ordering::SeqCst)
     );
 }
+
+// ───────────────────── auth-context endpoint Cedar gate (9310c872) ─────────────────────
+//
+// FOUND during LEG 3 (workstream da08eead, session #562): PUT
+// /api/assets/{id}/auth-context was the ONE asset write without a Cedar
+// gate — the band IS the authorization surface, so an ungated band write
+// let ANY authenticated principal re-band ANY asset (flip visibility,
+// rewrite owner_groups, strip confidentiality — the c45638d9 widening
+// family). The gate mirrors update_asset's block verbatim: a REBAND of a
+// STAMPED asset requires Edit (creator arm / team-edit band arm / admin
+// bypass); a FIRST STAMP on a BANDLESS (grandfathered) asset skips
+// enforcement via should_enforce_cedar — the born-visible cure (tocpi's
+// born-band materialization on adopted instance/workspace assets)
+// proceeds ungated exactly as before.
+#[tokio::test]
+async fn auth_context_reband_requires_edit_creator_allowed_colleague_denied() {
+    let idp = spawn_mock_idp().await;
+    let pdt = spawn_pdt(&idp).await;
+    let client = wait_health(&pdt.base).await;
+    eprintln!("OBSERVED pdt up at {} (mock IdP {})", pdt.base, idp.base);
+
+    let auth = |sub: &str| format!("Bearer {}", sign_token(&idp.base, sub));
+
+    // Creator-alice births a STAMPED asset banded to HER cohort (NOT
+    // plt-agents — the mock userinfo grants every sub plt-agents, so the
+    // band must name a group the colleague is not in for the deny to be
+    // the Cedar verdict and not a band grant).
+    let resp = client
+        .post(format!("{}/api/assets", pdt.base))
+        .header("Authorization", auth("creator-alice"))
+        .json(&serde_json::json!({
+            "title": "reband gate canary 9310c872",
+            "content": "stamped asset — the reband gate's subject",
+            "auth_context": {
+                "visibility": "team",
+                "owner_groups": ["alice-cohort"],
+            },
+        }))
+        .send()
+        .await
+        .expect("create banded asset");
+    assert!(resp.status().is_success(), "create must succeed");
+    let asset_id = resp.json::<serde_json::Value>().await.expect("create body")["_id"]
+        .as_str()
+        .expect("asset id (Asset serializes id as _id)")
+        .to_string();
+
+    // THE HOLE (pre-fix wire shape): a non-creator, non-member colleague
+    // (groups=[plt-agents] via the mock userinfo, no membership rows, no
+    // seat) rebands the asset — visibility flip + band rewrite. The gate
+    // must answer 403 (Cedar Edit deny), and the stored band must be
+    // UNCHANGED (a denied write writes nothing).
+    let resp = client
+        .put(format!("{}/api/assets/{asset_id}/auth-context", pdt.base))
+        .header("Authorization", auth("colleague-bob"))
+        .json(&serde_json::json!({
+            "visibility": "public",
+            "owner_groups": ["plt-agents"],
+        }))
+        .send()
+        .await
+        .expect("colleague reband");
+    assert_eq!(
+        resp.status(),
+        403,
+        "a non-creator non-member reband of a STAMPED asset must be 403 — \
+         the band write is the authorization surface itself (9310c872)"
+    );
+    let after = client
+        .get(format!("{}/api/assets/{asset_id}", pdt.base))
+        .header("Authorization", auth("creator-alice"))
+        .send()
+        .await
+        .expect("post-deny read");
+    assert_eq!(after.status(), 200);
+    let body: serde_json::Value = after.json().await.expect("asset body");
+    assert_eq!(
+        body["auth_context"]["visibility"].as_str(),
+        Some("team"),
+        "the denied reband must write NOTHING — the band is unchanged"
+    );
+    assert_eq!(
+        body["auth_context"]["owner_groups"][0].as_str(),
+        Some("alice-cohort"),
+        "owner_groups unchanged after the denied reband"
+    );
+    eprintln!("OBSERVED colleague reband → 403, band unchanged (the hole closed)");
+
+    // THE CREATOR ARM: the creator rebands their own asset — allowed.
+    let resp = client
+        .put(format!("{}/api/assets/{asset_id}/auth-context", pdt.base))
+        .header("Authorization", auth("creator-alice"))
+        .json(&serde_json::json!({ "visibility": "private" }))
+        .send()
+        .await
+        .expect("creator reband");
+    assert_eq!(
+        resp.status(),
+        200,
+        "the creator arm must allow the creator's own reband"
+    );
+    let body: serde_json::Value = resp.json().await.expect("reband body");
+    assert_eq!(
+        body["auth_context"]["visibility"].as_str(),
+        Some("private"),
+        "the creator's reband took effect"
+    );
+    eprintln!("OBSERVED creator reband → 200 (creator arm)");
+}
+
+#[tokio::test]
+async fn auth_context_reband_admin_bypass_allowed() {
+    let idp = spawn_mock_idp().await;
+    let pdt = spawn_pdt(&idp).await;
+    let client = wait_health(&pdt.base).await;
+
+    let auth = |sub: &str| format!("Bearer {}", sign_token(&idp.base, sub));
+
+    // A stamped asset banded away from everyone (creator is gone from the
+    // picture — the admin is the only legitimate re-bander).
+    let resp = client
+        .post(format!("{}/api/assets", pdt.base))
+        .header("Authorization", auth("creator-alice"))
+        .json(&serde_json::json!({
+            "title": "admin reband canary 9310c872",
+            "content": "stamped asset for the admin-arm probe",
+            "auth_context": {
+                "visibility": "team",
+                "owner_groups": ["alice-cohort"],
+            },
+        }))
+        .send()
+        .await
+        .expect("create banded asset");
+    assert!(resp.status().is_success());
+    let asset_id = resp.json::<serde_json::Value>().await.expect("create body")["_id"]
+        .as_str()
+        .expect("asset id")
+        .to_string();
+
+    // Non-admin control FIRST (member role): 403. DIFFERENT SUB from the
+    // admin probe below — pep's userinfo cache keys on sub (jti fallback),
+    // so a reused sub would merge the CACHED member-role userinfo after
+    // the mode flip (the harness idiom the prune gate test established).
+    let resp = client
+        .put(format!("{}/api/assets/{asset_id}/auth-context", pdt.base))
+        .header("Authorization", auth("member-dave"))
+        .json(&serde_json::json!({ "visibility": "public" }))
+        .send()
+        .await
+        .expect("member-role reband");
+    assert_eq!(resp.status(), 403, "member-role reband stays 403");
+
+    // THE ADMIN ARM: flip the mock IdP to role=admin and a FRESH sub
+    // rebands — the admin permit (principal.role == "admin", rbac.cedar
+    // head policy) allows the Edit.
+    idp.set_mode(UserinfoMode::OkAdmin);
+    let resp = client
+        .put(format!("{}/api/assets/{asset_id}/auth-context", pdt.base))
+        .header("Authorization", auth("admin-carol"))
+        .json(&serde_json::json!({ "visibility": "public" }))
+        .send()
+        .await
+        .expect("admin reband");
+    assert_eq!(
+        resp.status(),
+        200,
+        "the admin arm must allow the reband (token role=admin)"
+    );
+    let body: serde_json::Value = resp.json().await.expect("reband body");
+    assert_eq!(
+        body["auth_context"]["visibility"].as_str(),
+        Some("public"),
+        "the admin's reband took effect"
+    );
+    eprintln!("OBSERVED admin reband → 200 (admin bypass), member-role control 403");
+}
