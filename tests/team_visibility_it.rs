@@ -327,12 +327,13 @@ async fn workspace_seat_holder_views_team_assets_in_the_leaf() {
 /// A TEAM member (group_members in the workspace store) resolves the base
 /// arm in a LEAF evaluation and sees a BANDLESS team asset
 /// (visibility=team, owner_groups empty — the born-empty/band-cleared
-/// state). The state is written at the REPOSITORY layer: the birth guard
-/// deliberately refuses team-without-cohort at CREATE (it predates LEG 3 —
-/// "team-without-cohort grants creator+admin only" was true when the
-/// band was the carrier; retiring that guard is a deletion-list item, not
-/// this leg). The READ-TIME semantics must make the stored state visible
-/// to the member set regardless of how it came to be stored.
+/// state). The state is written at the REPOSITORY layer (storage truth,
+/// however it came to be — the band-carrier-era CREATE refusal was
+/// RETIRED, deletion list 2faa028a: the service layer now keeps a declared
+/// team-bandless AS DECLARED; see
+/// declared_team_bandless_create_is_kept_as_declared). The READ-TIME
+/// semantics must make the stored state visible to the member set
+/// regardless of how it came to be stored.
 #[tokio::test]
 async fn team_member_views_bandless_team_asset_in_the_leaf() {
     let (_temp, pool, ws_id, leaf_id) = setup_chain("team").await;
@@ -378,6 +379,47 @@ async fn team_member_views_bandless_team_asset_in_the_leaf() {
         allowed,
         "the born-empty case: visibility=team + empty owner_groups is visible to the member set"
     );
+}
+
+/// THE RETIREMENT GATE (deletion list 2faa028a): the birth guard no longer
+/// refuses team-without-cohort at CREATE. LEG 3 read-time semantics make a
+/// bandless team asset honestly member-visible (the base arm), and bands
+/// are additive overrides — so a DECLARED team stays team, bandless: no
+/// fill from the caller's groups (an undeclared widening under additive
+/// semantics), no downgrade to private (a silent defeat of stated intent).
+/// The service layer preserves the declaration for BOTH caller shapes
+/// (with and without a groups claim).
+#[tokio::test]
+async fn declared_team_bandless_create_is_kept_as_declared() {
+    let (_temp, pool, _ws_id, leaf_id) = setup_chain("team-keep").await;
+
+    let leaf = pool.get_services(Some(&leaf_id)).await.expect("leaf");
+    for (tag, caller_groups) in [
+        ("with-groups", vec!["plt-agents".to_string()]),
+        ("group-less", vec![]),
+    ] {
+        let project = AssetService::create(
+            &leaf,
+            asset_req(&format!("declared team-bandless {tag}"), team_band(vec![])),
+            OTHER_SUB,
+            &caller_groups,
+            None,
+            None,
+        )
+        .await
+        .expect("declared team-bandless create (service layer)");
+        let ctx = project.auth_context.expect("stored context");
+        assert_eq!(
+            ctx.visibility, "team",
+            "{tag}: a declared team is never downgraded to private (the \
+             band-carrier-era refusal is retired)"
+        );
+        assert!(
+            ctx.owner_groups.is_empty(),
+            "{tag}: no fill from the caller's groups — bands are additive \
+             overrides, the declaration is the whole intent"
+        );
+    }
 }
 
 // ───────────────────────── the no-widening controls ─────────────────────────

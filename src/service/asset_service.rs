@@ -133,11 +133,14 @@ fn asset_type_from_tags(tags: &[AddTagRequest]) -> Option<String> {
 ///   the nghr-proven birth stamp shape, now enforced at the PDT layer for
 ///   every caller)
 /// - both empty, caller has NO groups → "private" (honest creator-only; a
-///   loud WARN replaces the silent black hole — refusing would break live
+///   loud INFO replaces the silent black hole — refusing would break live
 ///   group-less service callers, e.g. agent svcacct read-state writes)
-/// - visibility="team" with empty owner_groups → owner_groups filled from the
-///   caller (team-without-cohort grants creator+admin only — a lie); no
-///   caller cohort → "private" + WARN.
+/// - visibility="team" with empty owner_groups → KEPT AS DECLARED (LEG 3
+///   read-time semantics, deletion list 2faa028a): the Cedar base arm
+///   resolves the workspace member set at read time, so a bandless team
+///   asset is honestly member-visible; bands are additive overrides, so the
+///   band-carrier-era fill-from-caller + downgrade-to-private refusal is
+///   retired — a declared team is never silently rewritten.
 /// Explicit non-empty visibility ("public"/"org"/"private") is untouched, and
 /// caller-provided owner_groups are never overwritten — only filled when empty.
 pub fn guard_birth_auth_context(
@@ -155,9 +158,7 @@ pub fn guard_birth_auth_context(
         } else {
             // INFO, not WARN (paydar datum 2026-11-30, ×22/boot): this branch is the
             // DOCUMENTED group-less service-caller class (agent svcacct read-state
-            // writes et al.) — an expected condition, not an anomaly. The
-            // declared-team-defeated branch below stays WARN: that one defeats the
-            // caller's stated intent and deserves operator attention.
+            // writes et al.) — an expected condition, not an anomaly.
             tracing::info!(
                 "BORN-EMPTY GUARD (0e583f06): asset create by {} carries no visibility \
                  and no owner_groups, and the caller has no groups claim — defaulting \
@@ -167,20 +168,13 @@ pub fn guard_birth_auth_context(
             );
             ctx.visibility = "private".to_string();
         }
-    } else if ctx.visibility == "team" && ctx.owner_groups.is_empty() {
-        if !caller_groups.is_empty() {
-            ctx.owner_groups = caller_groups.to_vec();
-        } else {
-            tracing::warn!(
-                "BORN-EMPTY GUARD (0e583f06): asset create by {} declares \
-                 visibility=team with no owner_groups and the caller has no groups \
-                 claim — defaulting to private (team without a cohort grants \
-                 creator+admin only).",
-                user_id
-            );
-            ctx.visibility = "private".to_string();
-        }
     }
+    // visibility="team" with empty owner_groups is KEPT AS DECLARED (LEG 3
+    // read-time semantics, deletion list 2faa028a): the Cedar base arm
+    // resolves the workspace member set at read time, so a bandless team
+    // asset is honestly member-visible; bands are additive overrides, so the
+    // band-carrier-era fill-from-caller + downgrade-to-private refusal is
+    // retired — a declared team is never silently rewritten.
     ctx
 }
 
@@ -836,8 +830,11 @@ mod born_empty_guard_tests {
     }
 
     #[test]
-    fn team_without_owner_groups_fills_from_caller() {
-        // visibility="team" + empty owner_groups + caller groups → filled
+    fn team_without_owner_groups_is_kept_as_declared() {
+        // LEG 3 read-time semantics (deletion list 2faa028a): a DECLARED
+        // team stays team, bandless — no fill from the caller's groups
+        // (an undeclared widening under additive-band semantics); the
+        // band-carrier-era fill is retired.
         let requested = AuthContext {
             visibility: "team".to_string(),
             owner_groups: vec![],
@@ -845,18 +842,22 @@ mod born_empty_guard_tests {
         };
         let ctx = guard_birth_auth_context(Some(requested), &groups(&["devs"]), "svc");
         assert_eq!(ctx.visibility, "team");
-        assert_eq!(ctx.owner_groups, groups(&["devs"]));
+        assert!(ctx.owner_groups.is_empty());
     }
 
     #[test]
-    fn team_without_owner_groups_and_no_caller_groups_downgrades_to_private() {
+    fn team_without_owner_groups_and_no_caller_groups_is_kept_as_declared() {
+        // LEG 3 read-time semantics (deletion list 2faa028a): the
+        // band-carrier-era downgrade-to-private is retired — a declared
+        // team is honestly member-visible via the base arm, so the guard
+        // never silently rewrites the declaration.
         let requested = AuthContext {
             visibility: "team".to_string(),
             owner_groups: vec![],
             confidentiality: String::new(),
         };
         let ctx = guard_birth_auth_context(Some(requested), &[], "svc");
-        assert_eq!(ctx.visibility, "private");
+        assert_eq!(ctx.visibility, "team");
         assert!(ctx.owner_groups.is_empty());
     }
 
