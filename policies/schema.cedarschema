@@ -14,6 +14,12 @@ entity User = {
     // sub = JWT sub verbatim; spn = <preferred_username>@<issuer-domain>.
     sub?: String,
     spn?: String,
+    // LEG 3 team-visibility base arm (workstream da08eead, owner-ratified
+    // 2026-12-07): the caller holds a membership row in the asset's
+    // instance chain (group_members leaf+chain, or a has_access/has_instance
+    // seat in the ROOT store scoped to the chain) — resolved AT READ TIME
+    // by resolve_instance_authz_chained, never from token claims.
+    workspace_member?: Bool,
 };
 
 entity Asset = {

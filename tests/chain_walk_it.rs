@@ -564,6 +564,7 @@ async fn prefilter_draws_the_conservative_superset_of_cedar_visible_rows() {
         &ResolvedAuthz {
             effective_groups: vec!["team-x".into()],
             admin_bypass: false,
+            workspace_member: false,
         },
     )
     .expect("non-admin caller gets a prefilter");
@@ -617,6 +618,7 @@ async fn prefilter_is_withdrawn_for_the_admin_arms() {
     let resolved = ResolvedAuthz {
         effective_groups: vec![],
         admin_bypass: true,
+        workspace_member: false,
     };
     assert!(
         visibility_prefilter(&make_claims(SUB), &resolved).is_none(),
@@ -631,6 +633,7 @@ async fn prefilter_is_withdrawn_for_the_admin_arms() {
     let resolved = ResolvedAuthz {
         effective_groups: vec![],
         admin_bypass: false,
+        workspace_member: false,
     };
     assert!(
         visibility_prefilter(&claims, &resolved).is_none(),
@@ -704,6 +707,7 @@ async fn staleness_probe_answers_over_the_caller_visible_superset() {
         &ResolvedAuthz {
             effective_groups: vec!["team-x".into()],
             admin_bypass: false,
+            workspace_member: false,
         },
     )
     .expect("prefilter");
@@ -802,6 +806,7 @@ async fn prefiltered_pass_is_a_subset_in_list_order() {
         &ResolvedAuthz {
             effective_groups: vec!["team-x".into()],
             admin_bypass: false,
+            workspace_member: false,
         },
     )
     .expect("prefilter");

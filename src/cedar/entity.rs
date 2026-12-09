@@ -105,6 +105,26 @@ pub fn user_to_cedar_principal(claims: &JwtClaims) -> Entity {
 /// here (the band references the group name; the principal's membership
 /// resolves from the group_members tables, not from a token-claim string).
 pub fn user_to_cedar_principal_with_groups(claims: &JwtClaims, pdt_groups: &[String]) -> Entity {
+    user_to_cedar_principal_with_membership(claims, pdt_groups, false)
+}
+
+/// Build a Cedar principal `Entity` with MERGED effective groups AND the
+/// LEG 3 workspace-member flag (workstream da08eead).
+///
+/// `workspace_member` = the caller holds a membership row in the asset's
+/// instance chain — resolved AT READ TIME by
+/// `resolve_instance_authz_chained` (teams leaf+chain via group_members,
+/// seats via has_access/has_instance in the ROOT store scoped to the
+/// chain). NEVER derived from token claims. The attribute feeds the
+/// team-visibility BASE arm in rbac.cedar: visibility=team means the
+/// workspace member set; bands (owner_groups) are additive overrides.
+/// Fail-closed: resolution failure resolves false and the base arm is
+/// inert — the band arms still apply.
+pub fn user_to_cedar_principal_with_membership(
+    claims: &JwtClaims,
+    pdt_groups: &[String],
+    workspace_member: bool,
+) -> Entity {
     // Start with PEP's base entity builder (email, name, username, roles)
     let base_entity = match build_principal_entity(claims) {
         Ok(e) => e,
@@ -173,6 +193,14 @@ pub fn user_to_cedar_principal_with_groups(claims: &JwtClaims, pdt_groups: &[Str
             RestrictedExpression::new_set(set_exprs),
         );
     }
+
+    // LEG 3: the workspace-member flag — set ALWAYS (deterministic entity
+    // bytes; the batched filter keys on entity inputs). False = the base
+    // team arm is inert; the band arms still apply.
+    attrs.insert(
+        "workspace_member".to_string(),
+        RestrictedExpression::new_bool(workspace_member),
+    );
 
     // Sub/SPN-keyed matching (CPO ruling eda88e15, 2026-10-23): the team
     // View/Edit permits consult a byte-exact principal-sub (or SPN) match

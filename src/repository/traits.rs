@@ -32,9 +32,16 @@ pub struct VisibilityPrefilter {
     /// visibility condition).
     pub sub: String,
     /// The team-match keys: effective_groups ∪ {sub, spn} — the SAME key
-    /// set the Cedar team View/Edit permits consult (entity.rs
+    /// set the Cedar team permits consult (entity.rs
     /// user_to_cedar_principal_with_groups: groups ∪ sub ∪ spn).
     pub keys: Vec<String>,
+    /// LEG 3 (workstream da08eead): the caller is a WORKSPACE MEMBER of
+    /// the asset's instance chain (resolved at read time) — the
+    /// team-visibility BASE arm makes every `visibility='team'` row
+    /// potentially visible, so the SQL pass must keep team rows WITHOUT
+    /// the owner_groups overlap (Cedar stays the authority; the prefilter
+    /// may keep extra rows, never drop a visible one).
+    pub team_pass_all: bool,
 }
 
 /// Repository for asset operations.

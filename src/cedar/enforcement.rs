@@ -220,10 +220,19 @@ pub fn extract_claims_for_cedar(user: &AuthenticatedUser) -> JwtClaims {
 ///   instance-admins group — sees ALL assets within this instance
 ///   (audited). Fail-closed: the bypass is a widening, so its source
 ///   failing means NO bypass (never degrade-open).
+/// - `workspace_member` (LEG 3, workstream da08eead): the principal holds
+///   a membership row in THIS instance's membership surfaces — a team
+///   (group_members) row in this store, or (chained resolver only) any
+///   membership up the instance chain: team rows in ancestor stores, or a
+///   has_access/has_instance SEAT in the ROOT store scoped to the chain.
+///   Feeds the team-visibility BASE arm (visibility=team = the workspace
+///   member set resolved AT READ TIME). Fail-closed: resolution failure
+///   resolves FALSE — the base arm goes inert, the band arms still apply.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedAuthz {
     pub effective_groups: Vec<String>,
     pub admin_bypass: bool,
+    pub workspace_member: bool,
 }
 
 /// Resolve the per-request authorization inputs (Phase 1b).
@@ -273,6 +282,10 @@ pub async fn resolve_instance_authz(services: &Services, claims: &JwtClaims) -> 
             }
         }
     }
+    // Leaf-local half of the LEG 3 base arm, captured BEFORE the move: a
+    // team row in THIS store is workspace membership by definition (the
+    // store IS the instance). The chained resolver ORs in the chain half.
+    let leaf_team_member = !pdt_groups.is_empty();
     effective_groups.extend(pdt_groups);
     effective_groups.sort();
     effective_groups.dedup();
@@ -280,6 +293,7 @@ pub async fn resolve_instance_authz(services: &Services, claims: &JwtClaims) -> 
     ResolvedAuthz {
         effective_groups,
         admin_bypass,
+        workspace_member: leaf_team_member,
     }
 }
 
@@ -317,25 +331,31 @@ const CHAIN_CACHE_MAX_ENTRIES: usize = 4096;
 type ChainCacheKey = (String, String);
 
 static CHAIN_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<ChainCacheKey, (std::time::Instant, Vec<String>)>>,
+    std::sync::Mutex<std::collections::HashMap<ChainCacheKey, (std::time::Instant, ChainWalk)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The chain walk's result (LEG 3): the aggregated group NAMES plus the
+/// VISITED node set (the instance chain) — the nodes scope the seat leg of
+/// the workspace-member resolution (a seat on an UNRELATED workspace must
+/// never widen this chain's team visibility).
+#[derive(Debug, Clone, Default)]
+struct ChainWalk {
+    groups: Vec<String>,
+    nodes: Vec<String>,
+}
 
 /// Walk the instance tree UP from `start_instance` (leaf → workspace →
 /// root) over the has_instance relations in the ROOT store, aggregating
 /// the caller's group NAMES from each ancestor's store. Fail-loud: any
 /// unresolvable edge/store WARNs and degrades to what was resolved so
 /// far — the walk never silently pretends a parent doesn't exist.
-async fn chain_memberships(
-    pool: &TenantPoolManager,
-    start_instance: &str,
-    sub: &str,
-) -> Vec<String> {
+async fn chain_memberships(pool: &TenantPoolManager, start_instance: &str, sub: &str) -> ChainWalk {
     // Cache check — per (sub, workspace), short TTL.
     let cache_key: ChainCacheKey = (sub.to_string(), start_instance.to_string());
     if let Ok(cache) = CHAIN_CACHE.lock() {
-        if let Some((born, groups)) = cache.get(&cache_key) {
+        if let Some((born, walk)) = cache.get(&cache_key) {
             if born.elapsed() < std::time::Duration::from_secs(CHAIN_CACHE_TTL_SECS) {
-                return groups.clone();
+                return walk.clone();
             }
         }
     }
@@ -412,6 +432,11 @@ async fn chain_memberships(
     aggregated.sort();
     aggregated.dedup();
 
+    let walk = ChainWalk {
+        groups: aggregated,
+        nodes: visited.into_iter().collect(),
+    };
+
     // Cache store — bounded: prune expired first, then drop everything if
     // still over the cap (a 30s cold-restart of the cache is cheaper than
     // unbounded growth).
@@ -423,7 +448,7 @@ async fn chain_memberships(
                 cache.clear();
             }
         }
-        cache.insert(cache_key, (std::time::Instant::now(), aggregated.clone()));
+        cache.insert(cache_key, (std::time::Instant::now(), walk.clone()));
     }
 
     if degraded {
@@ -434,23 +459,64 @@ async fn chain_memberships(
         );
     }
 
-    aggregated
+    walk
 }
 
 /// Resolve the per-request authorization inputs WITH the chain walk
-/// (LEG 2). Leaf-local memberships + admin bypass resolve exactly as
-/// `resolve_instance_authz`; the chain-resolved ancestor memberships are
-/// AGGREGATED in (union semantics — nothing retires, plt-agents
-/// untouched). The admin bypass stays LEAF-LOCAL by design (the
-/// instance-admins audited bypass is not widened up the chain).
+/// (LEG 2 + the LEG 3 workspace-member leg). Leaf-local memberships +
+/// admin bypass resolve exactly as `resolve_instance_authz`; the
+/// chain-resolved ancestor memberships are AGGREGATED in (union
+/// semantics — nothing retires, plt-agents untouched). The admin bypass
+/// stays LEAF-LOCAL by design (the instance-admins audited bypass is not
+/// widened up the chain).
+///
+/// LEG 3 workspace-member resolution (the team-visibility base arm):
+/// TRUE when the caller holds ANY membership row in the asset's instance
+/// chain —
+///   (a) a team row in THIS store (leaf-local pdt_groups non-empty),
+///   (b) a team row in an ANCESTOR store (the walk's aggregated groups),
+///   (c) a SEAT (has_access/has_instance) in the ROOT store scoped to the
+///       chain nodes — seat rows live in the ROOT store next to the
+///       workspace assets (tocpi's member management writes them
+///       unscoped; the roles service resolves them sub-keyed).
+/// Fail-closed: the seat lookup failing resolves FALSE (the base arm goes
+/// inert; the band arms still apply) — a widening never degrades open.
 pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims) -> ResolvedAuthz {
     let mut resolved = resolve_instance_authz(tx.services(), claims).await;
     if let Some(instance_id) = tx.instance_id() {
-        let chain = chain_memberships(&tx.pool, instance_id, &claims.sub).await;
-        if !chain.is_empty() {
-            resolved.effective_groups.extend(chain);
+        let walk = chain_memberships(&tx.pool, instance_id, &claims.sub).await;
+        if !walk.groups.is_empty() {
+            resolved
+                .effective_groups
+                .extend(walk.groups.iter().cloned());
             resolved.effective_groups.sort();
             resolved.effective_groups.dedup();
+        }
+        // (b) team rows anywhere up the chain.
+        resolved.workspace_member = resolved.workspace_member || !walk.groups.is_empty();
+
+        // (c) seats in the ROOT store, scoped to the chain nodes.
+        // Seat rows live next to the workspace assets (the ROOT store) —
+        // one sub-keyed roles resolve, membership rows matched against
+        // the visited chain. Fail-closed on any error.
+        let global = tx.pool.global();
+        match crate::service::RolesService::resolve(global, &claims.sub).await {
+            Ok(answer) => {
+                if answer
+                    .membership
+                    .iter()
+                    .any(|m| walk.nodes.iter().any(|n| n == &m.workspace_id))
+                {
+                    resolved.workspace_member = true;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "chain-walk: seat resolution failed for sub {} (failing closed — no workspace-member base arm): {}",
+                    claims.sub,
+                    e
+                );
+            }
         }
     }
     resolved
@@ -504,6 +570,10 @@ pub fn visibility_prefilter(
     Some(crate::repository::traits::VisibilityPrefilter {
         sub: claims.sub.clone(),
         keys,
+        // LEG 3: a workspace member's base arm makes every team row
+        // potentially visible — the SQL pass keeps team rows unconditionally
+        // (Cedar still decides per row).
+        team_pass_all: resolved.workspace_member,
     })
 }
 
@@ -562,11 +632,32 @@ pub fn check_permission(
     action: &str,
     asset: &Asset,
 ) -> Result<(), ApiError> {
+    check_permission_member(authorizer, claims, pdt_groups, false, action, asset)
+}
+
+/// `check_permission` with the LEG 3 workspace-member flag — the resolved
+/// production paths pass `resolved.workspace_member` here; the bare
+/// wrapper above pins the pre-LEG 3 semantics (false) for compat callers.
+pub fn check_permission_member(
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    pdt_groups: &[String],
+    workspace_member: bool,
+    action: &str,
+    asset: &Asset,
+) -> Result<(), ApiError> {
     if !should_enforce_cedar(asset) {
         return Ok(()); // Grandfathered — open access
     }
 
-    let allowed = evaluate_permission(authorizer, claims, pdt_groups, action, asset)?;
+    let allowed = evaluate_permission_member(
+        authorizer,
+        claims,
+        pdt_groups,
+        workspace_member,
+        action,
+        asset,
+    )?;
     if !allowed {
         tracing::warn!(
             "Cedar denied {} on asset {} for user {}",
@@ -611,10 +702,11 @@ pub async fn check_permission_resolved(
         .await?;
         return Ok(());
     }
-    check_permission(
+    check_permission_member(
         authorizer,
         claims,
         &resolved.effective_groups,
+        resolved.workspace_member,
         action,
         asset,
     )
@@ -631,6 +723,20 @@ pub fn evaluate_permission(
     authorizer: &CedarAuthorizer,
     claims: &JwtClaims,
     pdt_groups: &[String],
+    action: &str,
+    asset: &Asset,
+) -> Result<bool, ApiError> {
+    evaluate_permission_member(authorizer, claims, pdt_groups, false, action, asset)
+}
+
+/// `evaluate_permission` with the LEG 3 workspace-member flag — the
+/// resolved production paths pass `resolved.workspace_member`; the bare
+/// wrapper pins the pre-LEG 3 semantics (false).
+pub fn evaluate_permission_member(
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    pdt_groups: &[String],
+    workspace_member: bool,
     action: &str,
     asset: &Asset,
 ) -> Result<bool, ApiError> {
@@ -651,8 +757,11 @@ pub fn evaluate_permission(
 
     // Build entities so Cedar can evaluate attributes
     let asset_entity = crate::cedar::entity::asset_to_cedar_entity(asset);
-    let principal_entity =
-        crate::cedar::entity::user_to_cedar_principal_with_groups(claims, pdt_groups);
+    let principal_entity = crate::cedar::entity::user_to_cedar_principal_with_membership(
+        claims,
+        pdt_groups,
+        workspace_member,
+    );
 
     let entities =
         Entities::from_entities([asset_entity, principal_entity], None).map_err(|e| {
@@ -688,10 +797,11 @@ pub async fn check_asset_permission_by_id(
 ) -> Result<(), ApiError> {
     let asset = services.assets().get_by_id(asset_id).await?;
     let resolved = resolve_instance_authz(services, claims).await;
-    if let Some(authz) = check_permission(
+    if let Some(authz) = check_permission_member(
         authorizer,
         claims,
         &resolved.effective_groups,
+        resolved.workspace_member,
         action,
         &asset,
     )
@@ -910,13 +1020,34 @@ pub fn filter_by_permission(
     action: &str,
     assets: Vec<Asset>,
 ) -> Vec<Asset> {
+    filter_by_permission_member(authorizer, claims, pdt_groups, false, action, assets)
+}
+
+/// `filter_by_permission` with the LEG 3 workspace-member flag — the
+/// resolved production paths pass `resolved.workspace_member`; the bare
+/// wrapper pins the pre-LEG 3 semantics (false).
+pub fn filter_by_permission_member(
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    pdt_groups: &[String],
+    workspace_member: bool,
+    action: &str,
+    assets: Vec<Asset>,
+) -> Vec<Asset> {
     assets
         .into_iter()
         .filter(|asset| {
             if !should_enforce_cedar(asset) {
                 return true; // Grandfathered — always include
             }
-            match evaluate_permission(authorizer, claims, pdt_groups, action, asset) {
+            match evaluate_permission_member(
+                authorizer,
+                claims,
+                pdt_groups,
+                workspace_member,
+                action,
+                asset,
+            ) {
                 Ok(allowed) => {
                     if !allowed {
                         tracing::debug!(
@@ -966,10 +1097,11 @@ pub async fn filter_by_permission_resolved(
         return Ok(assets);
     }
     let total = assets.len();
-    let kept = filter_by_permission(
+    let kept = filter_by_permission_member(
         authorizer,
         claims,
         &resolved.effective_groups,
+        resolved.workspace_member,
         action,
         assets,
     );
@@ -1036,6 +1168,20 @@ pub fn filter_by_permission_batched(
     action: &str,
     assets: Vec<Asset>,
 ) -> Vec<Asset> {
+    filter_by_permission_batched_member(authorizer, claims, pdt_groups, false, action, assets)
+}
+
+/// `filter_by_permission_batched` with the LEG 3 workspace-member flag —
+/// the resolved production paths pass `resolved.workspace_member`; the
+/// bare wrapper pins the pre-LEG 3 semantics (false).
+pub fn filter_by_permission_batched_member(
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    pdt_groups: &[String],
+    workspace_member: bool,
+    action: &str,
+    assets: Vec<Asset>,
+) -> Vec<Asset> {
     use std::collections::HashMap;
 
     // One verdict per distinct band; grandfathered assets skip eval entirely.
@@ -1048,7 +1194,14 @@ pub fn filter_by_permission_batched(
         if verdicts.contains_key(&key) {
             continue;
         }
-        let verdict = match evaluate_permission(authorizer, claims, pdt_groups, action, asset) {
+        let verdict = match evaluate_permission_member(
+            authorizer,
+            claims,
+            pdt_groups,
+            workspace_member,
+            action,
+            asset,
+        ) {
             Ok(allowed) => allowed,
             Err(e) => {
                 tracing::warn!(
@@ -1110,10 +1263,11 @@ pub async fn filter_by_permission_batched_resolved(
         return Ok(assets);
     }
     let total = assets.len();
-    let kept = filter_by_permission_batched(
+    let kept = filter_by_permission_batched_member(
         authorizer,
         claims,
         &resolved.effective_groups,
+        resolved.workspace_member,
         action,
         assets,
     );

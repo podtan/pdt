@@ -85,6 +85,28 @@ permit(
     resource has created_by && principal in resource.created_by
 };
 
+// Team visibility BASE arm (LEG 3, workstream da08eead — owner-ratified
+// 2026-12-07): visibility=team means THE WORKSPACE MEMBER SET resolved AT
+// READ TIME — a caller holding a membership row in the asset's instance
+// chain (teams/groups leaf+chain, or a has_access/has_instance seat in the
+// ROOT store scoped to the chain) VIEWS team-scoped assets regardless of
+// the band entries. The principal.workspace_member attribute is resolved
+// per request by resolve_instance_authz_chained (never from token claims);
+// fail-closed: resolution failure leaves it absent/false and this arm is
+// inert. Bands (owner_groups) become ADDITIVE overrides — the arms below —
+// no longer the membership carrier. VIEW ONLY by design: Edit keeps the
+// band arms + creator ownership (a member-wide Edit arm is a widening the
+// design does not name — a ruling question, not a default).
+permit(
+    principal,
+    action == Action::"View",
+    resource
+) when {
+    resource has visibility && resource.visibility == "team"
+    && principal has workspace_member
+    && principal.workspace_member == true
+};
+
 // Team visibility: users in owner_groups can view team-scoped assets.
 // Sub/SPN-keyed arm (CPO ruling eda88e15, 2026-10-23): a byte-exact
 // principal-sub (or SPN) match in owner_groups grants access independent

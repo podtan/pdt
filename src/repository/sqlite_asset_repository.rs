@@ -31,7 +31,12 @@ impl SqliteAssetRepository {
     ///   3. `created_by = :sub` — the ownership permit has NO visibility
     ///      condition (the creator sees the row under every visibility);
     ///   4. `owner_groups` overlaps the caller's team-match keys — the
-    ///      team permit (groups ∪ sub ∪ spn keys, entity.rs).
+    ///      team permit (groups ∪ sub ∪ spn keys, entity.rs);
+    ///   5. (LEG 3, da08eead) `visibility = 'team'` when the caller is a
+    ///      WORKSPACE MEMBER of the instance chain (`team_pass_all`) — the
+    ///      team-visibility BASE arm (visibility=team = the workspace
+    ///      member set resolved at read time) makes every team row
+    ///      potentially visible without any band overlap.
     /// The clause is CONSERVATIVE by construction: it can keep rows Cedar
     /// denies (e.g. a private row with an overlapping owner_groups), never
     /// drop a row Cedar allows — the batch-Cedar filter downstream stays
@@ -47,8 +52,15 @@ impl SqliteAssetRepository {
             " AND (a.visibility IS NULL OR a.visibility IN ('public','org') OR a.created_by = ? \
              OR (a.owner_groups IS NOT NULL AND json_valid(a.owner_groups) \
              AND EXISTS (SELECT 1 FROM json_each(a.owner_groups) je \
-             WHERE je.value IN (SELECT value FROM json_each(?)))))",
+             WHERE je.value IN (SELECT value FROM json_each(?))))",
         );
+        // LEG 3 base arm: team rows survive the SQL pass for workspace
+        // members (the bindings above are unchanged — this arm binds
+        // nothing).
+        if _prefilter.team_pass_all {
+            query_str.push_str(" OR a.visibility = 'team'");
+        }
+        query_str.push_str(")");
     }
 
     /// Read-only handle to the backing pool — the reconcile tests simulate
