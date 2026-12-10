@@ -27,7 +27,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use pdt::cedar::enforcement::{
-    resolve_instance_authz_chained, visibility_prefilter, ResolvedAuthz, TenantState,
+    resolve_instance_authz_chained, resolve_roles_wire, visibility_prefilter, ResolvedAuthz,
+    TenantState,
 };
 use pdt::models::{
     AddTagRequest, AdoptAssetRequest, AuthContext, CreateAssetRequest, CreateRelationRequest,
@@ -447,6 +448,221 @@ async fn chain_walk_cache_serves_the_ttl_window() {
     assert!(
         !second.effective_groups.iter().any(|g| g == "tarrah-team"),
         "inside the TTL the cache serves — the designed staleness bound"
+    );
+}
+
+// ───────────────────── ADD488 roles-wire parity gates ─────────────────────
+
+/// THE PARITY LEG (CPO ADD488): a principal holding ONLY root/workspace-level
+/// membership (a has_access seat on the workspace in the ROOT store) must
+/// appear in the wire's membership[] WITH the leaf workspace — enforcement
+/// and the wire must answer IDENTICALLY for the same (sub, workspace): the
+/// enforcement seat-leg resolves workspace_member=true for (sub, leaf) and
+/// the wire carries the inherited leaf row. The direct-only wire
+/// (roles_service.rs:55–87 @ 9bd0ece) is the named defect this gate kills.
+#[tokio::test]
+async fn roles_wire_parity_root_only_seat_appears_as_the_leaf_workspace_row() {
+    let temp = ScratchDir::new("parity");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    let leaf_id = uuid::Uuid::new_v4().to_string();
+    for id in [&ws_id, &leaf_id] {
+        AssetService::adopt(
+            &global,
+            id,
+            AdoptAssetRequest {
+                title: format!("instance {id}"),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "asset_type".to_string(),
+                    value: "instance".to_string(),
+                }],
+                metadata: Default::default(),
+                auth_context: None,
+                provenance: "chain_walk_it fixture — the instance asset the parent edge FKs to"
+                    .to_string(),
+            },
+            "system",
+        )
+        .await
+        .expect("instance asset (adopt — the SPECIFIED id)");
+    }
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: leaf_id.clone(),
+            to_asset_id: ws_id.clone(),
+            relation_type: RelationType::HasInstance,
+            metadata: HashMap::new(),
+        },
+        "system",
+    )
+    .await
+    .expect("parent edge");
+
+    pool.provision_instance(&ws_id, None)
+        .await
+        .expect("ws store");
+    pool.provision_instance(&leaf_id, Some(&ws_id))
+        .await
+        .expect("leaf store");
+
+    // The principal asset + the ONLY seat: has_access on the WORKSPACE in
+    // the ROOT store — zero leaf rows anywhere (the root-only shape).
+    let user_asset = AssetService::create(
+        &global,
+        asset_req(&format!("user {SUB}"), None),
+        "system",
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("user asset in root store");
+    AssetService::add_tag(
+        &global,
+        &user_asset.id,
+        AddTagRequest {
+            category: "sub".to_string(),
+            value: SUB.to_string(),
+        },
+        "system",
+    )
+    .await
+    .expect("sub tag");
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: user_asset.id.clone(),
+            to_asset_id: ws_id.clone(),
+            relation_type: RelationType::HasAccess,
+            metadata: HashMap::from([("role".to_string(), "member".into())]),
+        },
+        "system",
+    )
+    .await
+    .expect("the workspace seat");
+
+    let leaf = pool
+        .get_services(Some(&leaf_id))
+        .await
+        .expect("leaf services");
+    let tx = TenantState {
+        services: leaf,
+        authorizer: None,
+        instance_id: Some(leaf_id.clone()),
+        pool: pool.clone(),
+    };
+
+    // ENFORCEMENT half: the seat resolves workspace_member=true in the leaf.
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        resolved.workspace_member,
+        "enforcement: the workspace seat resolves workspace_member=true in the leaf"
+    );
+
+    // WIRE half: the SAME (sub, workspace) answers the inherited leaf row —
+    // IDENTICALLY with enforcement (the parity requirement).
+    let answer = resolve_roles_wire(&tx, SUB).await.expect("wire answer");
+    let leaf_row = answer
+        .membership
+        .iter()
+        .find(|m| m.workspace_id == leaf_id)
+        .expect("THE PARITY LEG: the root-only seat must appear as the leaf workspace row");
+    assert_eq!(
+        leaf_row.role, "member",
+        "the inherited row carries the matched seat's role"
+    );
+    // The direct seat row for the workspace itself is preserved alongside.
+    assert!(
+        answer
+            .membership
+            .iter()
+            .any(|m| m.workspace_id == ws_id && m.role == "member"),
+        "the direct seat row for the workspace is preserved"
+    );
+}
+
+/// THE NO-WIDENING CONTROL (ADD488 parity): a sub with NO seat anywhere
+/// gets NO inherited leaf row, and enforcement agrees (workspace_member
+/// stays false) — the wire never fabricates membership from the chain
+/// alone, and the unknown-sub least-privilege shape is preserved.
+#[tokio::test]
+async fn roles_wire_grants_no_inherited_row_without_a_chain_seat() {
+    let temp = ScratchDir::new("parity-none");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    let leaf_id = uuid::Uuid::new_v4().to_string();
+    for id in [&ws_id, &leaf_id] {
+        AssetService::adopt(
+            &global,
+            id,
+            AdoptAssetRequest {
+                title: format!("instance {id}"),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "asset_type".to_string(),
+                    value: "instance".to_string(),
+                }],
+                metadata: Default::default(),
+                auth_context: None,
+                provenance: "chain_walk_it fixture — the instance asset the parent edge FKs to"
+                    .to_string(),
+            },
+            "system",
+        )
+        .await
+        .expect("instance asset (adopt — the SPECIFIED id)");
+    }
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: leaf_id.clone(),
+            to_asset_id: ws_id.clone(),
+            relation_type: RelationType::HasInstance,
+            metadata: HashMap::new(),
+        },
+        "system",
+    )
+    .await
+    .expect("parent edge");
+
+    pool.provision_instance(&ws_id, None)
+        .await
+        .expect("ws store");
+    pool.provision_instance(&leaf_id, Some(&ws_id))
+        .await
+        .expect("leaf store");
+
+    let leaf = pool
+        .get_services(Some(&leaf_id))
+        .await
+        .expect("leaf services");
+    let tx = TenantState {
+        services: leaf,
+        authorizer: None,
+        instance_id: Some(leaf_id.clone()),
+        pool: pool.clone(),
+    };
+
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        !resolved.workspace_member,
+        "enforcement: no seat → no workspace-member base arm"
+    );
+
+    let answer = resolve_roles_wire(&tx, SUB).await.expect("wire answer");
+    assert!(
+        !answer.membership.iter().any(|m| m.workspace_id == leaf_id),
+        "no seat → no inherited leaf row (the no-widening control)"
+    );
+    assert!(
+        answer.membership.is_empty(),
+        "the unknown/no-seat sub keeps the least-privilege empty membership"
     );
 }
 

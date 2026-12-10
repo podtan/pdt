@@ -49,9 +49,11 @@ paths:
         description: 'Page size — server-side default: 20 (page 1 = the 20 newest
           by
 
-          sort order; follow next_cursor for more). Caller-controlled: no
+          sort order; follow next_cursor for more). Server-side maximum:
 
-          server-side maximum. Documented in the spec (issue b040d645 (d)).'
+          200 (MAX_PAGE_LIMIT — larger values clamp; LEG 2 bounded pages,
+
+          issue 787505b7). Documented in the spec (issue b040d645 (d)).'
         required: false
         schema:
           type: integer
@@ -286,6 +288,11 @@ paths:
       tags:
       - audit
       summary: Get history for a specific asset
+      description: 'View-gated (leg 2): the exact `get_asset` gate — history content
+
+        follows the asset''s View boundary; a caller 403''d on the asset is 403
+
+        here too.'
       operationId: get_asset_history
       parameters:
       - name: id
@@ -309,6 +316,44 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/AuditEntry'
+        '403':
+          description: Caller lacks View on the asset
+        '404':
+          description: Asset not found
+  /api/assets/{id}/metadata:
+    patch:
+      tags:
+      - assets
+      summary: 'Merge metadata keys into an asset — the delta-write surface (issue
+
+        a5daf31d). UPSERT per key, never a full-map replace: the keys the caller
+
+        does not send are untouched, so a concurrent writer''s keys survive. The
+
+        runtime state report (observed_state + last_synced_at) is the first
+
+        consumer — its heartbeat must never clobber a concurrent profile edit.'
+      operationId: merge_asset_metadata
+      parameters:
+      - name: id
+        in: path
+        description: Asset ID
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MergeMetadataRequest'
+        required: true
+      responses:
+        '200':
+          description: Metadata keys merged successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Asset'
         '404':
           description: Asset not found
   /api/assets/{id}/relations:
@@ -392,6 +437,11 @@ paths:
       tags:
       - audit
       summary: List audit entries
+      description: 'Content-gated (leg 1): `changes` content is instance-admins-only;
+
+        non-admin callers receive the `{"redacted": true}` marker in its place
+
+        with all metadata fields intact.'
       operationId: list_audit_entries
       parameters:
       - name: limit
@@ -422,7 +472,7 @@ paths:
           type: string
       responses:
         '200':
-          description: List of audit entries
+          description: List of audit entries (changes content instance-admins-only)
           content:
             application/json:
               schema:
@@ -871,6 +921,29 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/InstanceInfo'
+  /api/instances/sizes:
+    get:
+      tags:
+      - instances
+      summary: 'Per-instance store sizes — the FILESYSTEM inventory (read-only stat
+
+        walk), not the lazy pool state: idle nested leaves are invisible to
+
+        /api/instances (d2a4e0ca) but their bands still hold data the
+
+        inventory-guard must watch (the b19929a4 hot-store class). Read-only
+
+        by construction — performs zero writes, opens zero pools.'
+      operationId: list_instance_sizes
+      responses:
+        '200':
+          description: Per-instance store sizes, sorted by total bytes descending
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/InstanceStoreSize'
   /api/instances/tree:
     get:
       tags:
@@ -910,6 +983,98 @@ paths:
           description: Invalid instance ID
         '404':
           description: Instance not found
+  /api/instances/{instance_id}/default-band:
+    get:
+      tags:
+      - instances
+      summary: 'Read the workspace default band for an instance (admin-gated read-back
+
+        for verify flows). 404 when unconfigured — an absent config IS the
+
+        unconfigured state (the ruled honest-private semantics stand).'
+      operationId: get_instance_default_band
+      parameters:
+      - name: instance_id
+        in: path
+        description: Instance ID (UUID) to read
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The configured default band
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceDefaultBandBody'
+        '403':
+          description: Platform-admin only
+        '404':
+          description: Not configured (or instance not provisioned)
+    put:
+      tags:
+      - instances
+      summary: 'Configure the workspace default band for an instance (ca989667 guard
+        3 —
+
+        the EXPLICIT per-workspace admin action). Validates the band shape
+
+        (team + non-empty cohort), requires the instance to be provisioned, and
+
+        writes the store-side config atomically. Takes effect on the NEXT
+
+        band-less collaboration create; existing rows are never touched.'
+      operationId: put_instance_default_band
+      parameters:
+      - name: instance_id
+        in: path
+        description: Instance ID (UUID) to configure
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkspaceDefaultBandBody'
+        required: true
+      responses:
+        '200':
+          description: Default band configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceDefaultBandBody'
+        '400':
+          description: Invalid instance id or invalid band shape
+        '403':
+          description: Platform-admin only
+        '404':
+          description: Instance not provisioned
+    delete:
+      tags:
+      - instances
+      summary: 'Remove the workspace default band (back to the ruled honest-private
+
+        semantics for future band-less collaboration creates). Idempotent.'
+      operationId: delete_instance_default_band
+      parameters:
+      - name: instance_id
+        in: path
+        description: Instance ID (UUID) to unconfigure
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Whether a config was removed
+          content:
+            application/json:
+              schema: {}
+        '403':
+          description: Platform-admin only
+        '404':
+          description: Instance not provisioned
   /api/instances/{instance_id}/provision:
     post:
       tags:
@@ -956,6 +1121,35 @@ paths:
           description: Invalid instance ID or missing parent
         '500':
           description: Provisioning failed
+  /api/maintenance/audit-prune:
+    post:
+      tags:
+      - maintenance
+      summary: 'Audit-entries retention prune — ARCHIVE-THEN-DELETE (issue 2c71e4e6).
+
+        The audit_entries table is the record of record: rows older than the
+
+        window are exported to a dated JSONL archive with row-count verify
+
+        FIRST, then deleted — no silent deletes. Same fail-closed gates as the
+
+        asset prune.'
+      operationId: audit_prune
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditPruneRequest'
+        required: true
+      responses:
+        '200':
+          description: Audit-prune report (dry-run numbers or archive-then-delete
+            summary)
+        '403':
+          description: Requires role=admin (token claim or registry global_role);
+            execution refused when PDT_PRUNE_ENABLED unset, or the audit-entries class
+            is not policy-cleared (absent policy, absent section, disposition not
+            archive_then_delete, or window below policy)
   /api/maintenance/backfill:
     post:
       tags:
@@ -986,6 +1180,35 @@ paths:
           description: Requires role=admin (token claim or registry global_role);
             execution refused when PDT_PRUNE_ENABLED unset, or the class is not policy-cleared
             (archive-only class, window below policy, or class absent from PDT_PRUNE_POLICY_PATH)
+  /api/maintenance/reconcile:
+    post:
+      tags:
+      - maintenance
+      summary: Search-index reconcile — drift report (dry-run) or repair (execute).
+      description: 'The FTS index is DERIVED data keyed by assets.rowid; the assets
+        table
+
+        is the truth. This operation reports where the two disagree (orphaned
+
+        index rowids / unindexed live rows) and repairs by the full rebuild —
+
+        the same command the boot path runs. Admin-gated like every
+
+        maintenance route; the rebuild is safe (derived data only) but heavy,
+
+        so dry_run defaults the caller to read-only.'
+      operationId: reconcile
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReconcileRequest'
+        required: true
+      responses:
+        '200':
+          description: Drift report (dry-run) or post-repair report (execute)
+        '403':
+          description: Requires role=admin (token claim or registry global_role)
   /api/relations:
     post:
       tags:
@@ -1050,7 +1273,9 @@ paths:
     get:
       tags:
       - roles
-      summary: Resolve roles for a sub — one lookup, both families.
+      summary: 'Resolve roles for a sub — one lookup, both families (chain-resolved
+
+        membership per ADD488).'
       operationId: get_roles
       parameters:
       - name: sub
@@ -1061,8 +1286,9 @@ paths:
           type: string
       responses:
         '200':
-          description: Role answer (both families; empty membership + default global_role
-            = authorize-nothing deny)
+          description: Role answer (both families; membership is CHAIN-RESOLVED incl.
+            inherited leaf rows — not direct edges alone; empty membership + default
+            global_role = authorize-nothing deny)
           content:
             application/json:
               schema:
@@ -1090,11 +1316,13 @@ paths:
         description: 'Page size — server-side default: 20 (page 1 = the 20 newest
           by
 
-          updated_at DESC; follow next_cursor for more). Caller-controlled:
+          updated_at DESC; follow next_cursor for more). Server-side maximum:
 
-          no server-side maximum. Documented in the spec (issue b040d645 (d):
+          200 (MAX_PAGE_LIMIT — larger values clamp; LEG 2 bounded pages,
 
-          the default was integrator-invisible).'
+          issue 787505b7). Documented in the spec (issue b040d645 (d): the
+
+          default was integrator-invisible).'
         required: false
         schema:
           type: integer
@@ -1162,6 +1390,64 @@ paths:
         '200':
           description: Search results (compact SearchResult by default, full Asset
             when full_content=true)
+        '503':
+          description: 'Auth degraded — token claims could not be verified; body {error:
+            auth_degraded, retryable: true}. Retry after re-authentication.'
+  /api/search/staleness:
+    get:
+      tags:
+      - search
+      summary: 'Staleness probe — ONE indexed aggregate: MAX(updated_at) + COUNT over
+
+        the caller-visible conservative superset matching the filter (LEG 2
+
+        rider, payam store-access contract v1 §C.2, word b0ef60fb
+
+        2026-12-08). The freshen-gate second input + step-1 cross-check: an
+
+        index compares its high-water mark against the store''s
+
+        max(updated_at) without walking the set — the block-350 specimen (a
+
+        word landing AFTER the index reconcile, invisible to both sweep and
+
+        serve) is caught by exactly this comparison. Same visibility contract
+
+        as the read planes: the probe answers over what the CALLER could see
+
+        (the conservative prefilter — never the raw store), Degraded+empty
+
+        refuses 503 (the 365be03f contract), and an empty match set is the
+
+        HONEST empty (count 0, max null) — never a lying absence.'
+      operationId: staleness
+      parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: tag
+        in: query
+        description: 'Single tag filter (comma-separated for multiple: "type:document,status:draft")'
+        required: false
+        schema:
+          type: string
+      - name: tags
+        in: query
+        description: Multiple tag filters — the same three wire forms as /api/search.
+        required: false
+        schema:
+          type: array
+          items:
+            type: string
+      responses:
+        '200':
+          description: Staleness aggregate over the caller-visible match set
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StalenessProbe'
         '503':
           description: 'Auth degraded — token claims could not be verified; body {error:
             auth_degraded, retryable: true}. Retry after re-authentication.'
@@ -1353,6 +1639,32 @@ components:
           format: date-time
         user_id:
           type: string
+    AuditPruneRequest:
+      type: object
+      description: 'Audit-entries retention prune request (issue 2c71e4e6) — the policy
+
+        lives in DATA (the audit_entries section of PDT_PRUNE_POLICY_PATH); the
+
+        endpoint encodes only the mechanics.'
+      required:
+      - older_than_days
+      - dry_run
+      properties:
+        dry_run:
+          type: boolean
+          description: 'true = report the numbers only (zero writes). false = execute
+            the
+
+            archive-then-delete prune — REFUSED unless PDT_PRUNE_ENABLED is set
+
+            AND the audit-entries class is policy-cleared (section present,
+
+            disposition archive_then_delete, window at/above the policy window).'
+        older_than_days:
+          type: integer
+          format: int32
+          description: Age window in days — audit entries older than this are candidates.
+          minimum: 0
     AuthContext:
       type: object
       description: 'Authorization context embedded on an asset.
@@ -1632,6 +1944,35 @@ components:
       properties:
         instance_id:
           type: string
+    InstanceStoreSize:
+      type: object
+      description: 'A per-instance store-size row (the inventory-guard''s growth watch
+        —
+
+        the store owner reports its own sizes; paydar''s dc33b060 ask).'
+      required:
+      - instance_id
+      - store_bytes
+      - wal_bytes
+      properties:
+        instance_id:
+          type: string
+        parent_id:
+          type:
+          - string
+          - 'null'
+          description: Parent workspace id when the instance is nested (companies,
+            agents).
+        store_bytes:
+          type: integer
+          format: int64
+          description: The pdt.db file size in bytes.
+          minimum: 0
+        wal_bytes:
+          type: integer
+          format: int64
+          description: The SQLite write-ahead log (pdt.db-wal) size in bytes.
+          minimum: 0
     InstanceTreeNode:
       type: object
       description: A node in the instance tree.
@@ -1677,6 +2018,24 @@ components:
             role names opaquely (spec of record 2fea489c, shape decision).'
         workspace_id:
           type: string
+    MergeMetadataRequest:
+      type: object
+      description: 'Request to MERGE metadata keys into an asset (issue a5daf31d)
+        — upsert
+
+        per key, never a full-map replace. The delta-write surface for writers
+
+        that own a few keys (the runtime state report owns observed_state +
+
+        last_synced_at); keys not in the request are untouched.'
+      required:
+      - metadata
+      properties:
+        metadata:
+          type: object
+          additionalProperties: {}
+          propertyNames:
+            type: string
     PaginatedResponse_Asset:
       type: object
       description: Paginated response wrapper
@@ -1892,6 +2251,27 @@ components:
         tag_value:
           type: string
           description: Tag VALUE to match (e.g. "report").
+    ReconcileRequest:
+      type: object
+      description: 'Search-index reconcile request — the refresh contract for the
+        derived
+
+        FTS index (the list-shows/GET-404 family: e410455a, 92b7a94e,
+
+        49fe8037).'
+      required:
+      - dry_run
+      properties:
+        dry_run:
+          type: boolean
+          description: 'true = report the drift only (zero writes). false = execute
+            the
+
+            full FTS rebuild — derived data re-derived from the assets table
+
+            (the truth); NO asset row is touched — then the post-repair state
+
+            is reported (both drift classes must read 0).'
     Relation:
       type: object
       description: Relationship between two assets
@@ -1963,9 +2343,18 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/MembershipRoleRow'
-          description: 'Per-workspace membership rows (has_access metadata + has_instance
+          description: 'Per-workspace membership rows — CHAIN-RESOLVED (ADD488): the
+            direct
 
-            ownership). Empty = no membership rows.'
+            seat rows (has_access metadata + has_instance ownership, resolved
+
+            from the GLOBAL seat store) PLUS the inherited leaf row when a seat
+
+            sits anywhere on the request instance''s chain (the PARITY leg:
+
+            enforcement and the wire answer identically for the same (sub,
+
+            workspace)). NOT direct edges alone. Empty = no membership rows.'
         sub:
           type: string
           description: The sub the lookup was keyed by (echoed verbatim).
@@ -2007,6 +2396,33 @@ components:
         updated_at:
           type: string
           format: date-time
+    StalenessProbe:
+      type: object
+      description: 'One-query staleness aggregate (LEG 2 rider — payam store-access
+
+        contract v1 §C.2): MAX(updated_at) + COUNT over the caller-visible
+
+        conservative superset matching the filter. `max_updated_at: None` with
+
+        `count: 0` is the HONEST empty (an empty mailbox/probe scope is a real
+
+        answer, never a lying absence).'
+      required:
+      - count
+      properties:
+        count:
+          type: integer
+          format: int64
+          description: Live, caller-visible rows matching the filter.
+          minimum: 0
+        max_updated_at:
+          type:
+          - string
+          - 'null'
+          description: 'The newest updated_at in the match set (RFC3339), or null
+            when the
+
+            set is empty — the index high-water mark''s comparison input.'
     Tag:
       type: object
       description: 'Tag attached to an asset
@@ -2137,6 +2553,22 @@ components:
           type:
           - string
           - 'null'
+    WorkspaceDefaultBandBody:
+      type: object
+      description: The workspace default band payload (write body / read response).
+      required:
+      - visibility
+      - owner_groups
+      properties:
+        owner_groups:
+          type: array
+          items:
+            type: string
+          description: Default cohort groups (group-membership forms only).
+        visibility:
+          type: string
+          description: Default visibility for band-less collaboration creates. "team"
+            only.
 tags:
 - name: health
   description: Health check endpoints

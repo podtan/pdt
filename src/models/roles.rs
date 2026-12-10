@@ -70,8 +70,12 @@ pub struct RoleAnswer {
     pub sub: String,
     /// Platform-level role (admin | agent | user). Defaults to user.
     pub global_role: String,
-    /// Per-workspace membership rows (has_access metadata + has_instance
-    /// ownership). Empty = no membership rows.
+    /// Per-workspace membership rows — CHAIN-RESOLVED (ADD488): the direct
+    /// seat rows (has_access metadata + has_instance ownership, resolved
+    /// from the GLOBAL seat store) PLUS the inherited leaf row when a seat
+    /// sits anywhere on the request instance's chain (the PARITY leg:
+    /// enforcement and the wire answer identically for the same (sub,
+    /// workspace)). NOT direct edges alone. Empty = no membership rows.
     pub membership: Vec<MembershipRoleRow>,
 }
 

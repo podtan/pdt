@@ -20,7 +20,7 @@ use pep::oidc::types::JwtClaims;
 
 use crate::auth::AuthenticatedUser;
 use crate::error::ApiError;
-use crate::models::roles::normalize_membership_role;
+use crate::models::roles::{normalize_membership_role, MembershipRoleRow, RoleAnswer};
 use crate::models::{Asset, RelationType, INSTANCE_ADMINS_GROUP};
 use crate::service::roles_service::RolesService;
 use crate::service::Services;
@@ -339,7 +339,7 @@ static CHAIN_CACHE: std::sync::LazyLock<
 /// the workspace-member resolution (a seat on an UNRELATED workspace must
 /// never widen this chain's team visibility).
 #[derive(Debug, Clone, Default)]
-struct ChainWalk {
+pub(crate) struct ChainWalk {
     groups: Vec<String>,
     nodes: Vec<String>,
 }
@@ -349,7 +349,15 @@ struct ChainWalk {
 /// the caller's group NAMES from each ancestor's store. Fail-loud: any
 /// unresolvable edge/store WARNs and degrades to what was resolved so
 /// far — the walk never silently pretends a parent doesn't exist.
-async fn chain_memberships(pool: &TenantPoolManager, start_instance: &str, sub: &str) -> ChainWalk {
+///
+/// THE ONE WALK (ADD488): TWO call sites — the enforcement resolver
+/// (`resolve_instance_authz_chained`) and the roles wire
+/// (`resolve_roles_wire`). Never a second walk implementation.
+pub(crate) async fn chain_memberships(
+    pool: &TenantPoolManager,
+    start_instance: &str,
+    sub: &str,
+) -> ChainWalk {
     // Cache check — per (sub, workspace), short TTL.
     let cache_key: ChainCacheKey = (sub.to_string(), start_instance.to_string());
     if let Ok(cache) = CHAIN_CACHE.lock() {
@@ -520,6 +528,84 @@ pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims
         }
     }
     resolved
+}
+
+/// ─── ADD488: the ROLES-WIRE assembly (the chain-resolved membership form) ───
+///
+/// THE RULING (CPO ADD488, 2026-12-10): GET /api/roles/{sub} membership[]
+/// as built (direct outgoing edges ONLY, roles_service.rs:55–87 @ 9bd0ece)
+/// is a DEFECT against the ADD486 gate-time contract — the wire must serve
+/// the CHAIN-RESOLVED form. THE FIX: the wire reuses the ENFORCEMENT
+/// resolver's membership assembly — THIS function + `chain_memberships`
+/// (ONE walk, two call sites: enforcement + this wire; never a second walk
+/// implementation in roles_service).
+///
+/// THE ASSEMBLY:
+/// 1. DIRECT rows from the GLOBAL store (`RolesService::resolve` over
+///    `pool.global()`) — the seat store, the SAME store the enforcement
+///    seat-leg reads (resolve_instance_authz_chained leg (c)). The wire
+///    previously resolved against the REQUEST's instance store, where
+///    seats do not live — the store-mismatch half of the same defect.
+/// 2. THE INHERITED LEAF ROW (the PARITY leg): when the request carries an
+///    instance context L and one of the direct seat rows sits on ANY node
+///    of L's chain (the walk's visited set — the leaf included), the wire
+///    emits ONE row for L carrying the STRONGEST matched seat's role
+///    (owner > ws_admin > member; unknown → member, fail-closed). This is
+///    the wire half of "enforcement and the wire must answer IDENTICALLY
+///    for the same (sub, workspace)": enforcement's seat-leg resolves
+///    workspace_member=true for exactly these (sub, L) pairs.
+/// 3. The ADD486 cache (per (sub, workspace), short TTL) + the FAIL-LOUD
+///    rider hold at the wire: the walk is the shared cached walk; a
+///    degraded walk contributes only what resolved (the DIRECT rows always
+///    serve — a walk failure never fabricates or drops a seat row).
+///
+/// WIRE CONTRACT (documented on RoleAnswer.membership): membership[] is
+/// CHAIN-RESOLVED — direct seat rows PLUS inherited leaf rows — not direct
+/// edges alone.
+pub async fn resolve_roles_wire(tx: &TenantState, sub: &str) -> crate::error::Result<RoleAnswer> {
+    // Direct rows from the GLOBAL store — the seat store (parity with the
+    // enforcement seat-leg's data source).
+    let global = tx.pool.global();
+    let mut answer = RolesService::resolve(global, sub).await?;
+
+    if let Some(instance_id) = tx.instance_id() {
+        // Call site 2 of the ONE walk (enforcement is call site 1).
+        let walk = chain_memberships(&tx.pool, instance_id, sub).await;
+
+        // The inherited leaf row — only when the leaf is not already
+        // claimed by a direct row (a seat ON the leaf is direct; a seat on
+        // an ancestor is the inherited form).
+        let leaf_already_direct = answer
+            .membership
+            .iter()
+            .any(|m| m.workspace_id == instance_id);
+        if !leaf_already_direct {
+            if let Some(role) = strongest_chain_seat_role(&answer.membership, &walk.nodes) {
+                answer.membership.push(MembershipRoleRow {
+                    workspace_id: instance_id.to_string(),
+                    role,
+                });
+            }
+        }
+    }
+
+    Ok(answer)
+}
+
+/// The strongest seat role among the direct membership rows whose
+/// workspace sits on the resolved chain (`nodes`). Fail-closed ordering:
+/// member < ws_admin < owner; an unrecognized role string ranks weakest.
+fn strongest_chain_seat_role(membership: &[MembershipRoleRow], nodes: &[String]) -> Option<String> {
+    const ORDER: [&str; 3] = [
+        crate::models::roles::MEMBERSHIP_ROLE_MEMBER,
+        crate::models::roles::MEMBERSHIP_ROLE_WS_ADMIN,
+        crate::models::roles::MEMBERSHIP_ROLE_OWNER,
+    ];
+    membership
+        .iter()
+        .filter(|m| nodes.iter().any(|n| n == &m.workspace_id))
+        .max_by_key(|m| ORDER.iter().position(|r| *r == m.role).unwrap_or(0))
+        .map(|m| m.role.clone())
 }
 
 /// The conservative SQL-prefilter inputs for the caller (LEG 2,
