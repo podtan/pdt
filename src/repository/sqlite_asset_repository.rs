@@ -17,6 +17,67 @@ pub struct SqliteAssetRepository {
     pool: SqlitePool,
 }
 
+/// The cursor clause kind for the shared search-page SQL builder — the
+/// wire cursor is the keyset form ("updated_at|id"); the bare-id form is
+/// the legacy fallback.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchCursorKind {
+    None,
+    Keyset,
+    IdOnly,
+}
+
+/// The shared search FILTER-clause builder — ONE source of truth for the
+/// WHERE shape across `search`, `search_compact`, `search_authz_rows`, and
+/// `search_authz_rows_prefiltered`, and the surface the plan-pin IT
+/// asserts against (issue 114616ac pin (a): the EXPLAIN regression pins
+/// must exercise the SHIPPED SQL, never a test-local copy that can drift).
+/// Emits: `SELECT {select_list} FROM assets a WHERE a.deleted_at IS NULL`
+/// + the FTS subquery (when `fts`) + one covering tag-EXISTS probe per
+/// tag filter + the cursor clause (when present). Callers append the
+/// prefilter (prefiltered pass only) via `push_visibility_prefilter`, then
+/// the ORDER/LIMIT tail via [`finish_search_order`].
+#[doc(hidden)]
+pub fn build_search_filter_sql(
+    select_list: &str,
+    fts: bool,
+    tag_filter_count: usize,
+    cursor: SearchCursorKind,
+) -> String {
+    let mut sql = format!("SELECT {select_list} FROM assets a WHERE a.deleted_at IS NULL");
+    if fts {
+        sql.push_str(
+            " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
+        );
+    }
+    for _ in 0..tag_filter_count {
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = ? AND t.value = ?)",
+        );
+    }
+    match cursor {
+        SearchCursorKind::None => {}
+        SearchCursorKind::Keyset => {
+            sql.push_str(" AND (a.updated_at < ? OR (a.updated_at = ? AND a.id < ?))");
+        }
+        SearchCursorKind::IdOnly => sql.push_str(" AND a.id < ?"),
+    }
+    sql
+}
+
+/// The shared search ORDER/LIMIT tail — the ordered-index walk shape the
+/// plan pins assert (idx_assets_deleted_updated_id serves the sort; the
+/// LIMIT bounds the walk). `with_limit=false` is the total-pass shape
+/// (unbounded match set).
+#[doc(hidden)]
+pub fn finish_search_order(sql: &mut String, with_limit: bool) {
+    sql.push_str(" ORDER BY a.updated_at DESC, a.id DESC");
+    if with_limit {
+        sql.push_str(" LIMIT ?");
+    }
+}
+
 impl SqliteAssetRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
@@ -625,13 +686,6 @@ impl AssetRepository for SqliteAssetRepository {
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<(Vec<Asset>, Option<String>)> {
-        // Build query
-        let mut query_str = String::from(
-            "SELECT DISTINCT a.id, a.title, a.content, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
-             FROM assets a
-             WHERE a.deleted_at IS NULL",
-        );
-
         // Full-text search via FTS5. The user string is reduced to quoted
         // phrases BEFORE binding (see build_fts_match_query): FTS5 parses the
         // MATCH string as an expression, where a bare `token:` reads as a
@@ -644,31 +698,21 @@ impl AssetRepository for SqliteAssetRepository {
             .filter(|q| !q.is_empty())
             .map(build_fts_match_query)
             .filter(|q| !q.is_empty());
-        if fts_query.is_some() {
-            query_str.push_str(
-                " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
-            );
-        }
 
-        // Tag filters
-        for (i, _) in tag_filters.iter().enumerate() {
-            query_str.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = ? AND t.value = ?)"
-            ));
-            let _ = i;
-        }
-
-        // Cursor
-        if let Some(c) = cursor {
-            if let Some((date_str, id_part)) = c.split_once('|') {
-                query_str.push_str(" AND (a.updated_at < ? OR (a.updated_at = ? AND a.id < ?))");
-                let _ = (date_str, id_part);
-            } else {
-                query_str.push_str(" AND a.id < ?");
-            }
-        }
-
-        query_str.push_str(" ORDER BY a.updated_at DESC, a.id DESC LIMIT ?");
+        // Build query via the SHARED builder — the plan-pin IT asserts this
+        // exact shipped shape (issue 114616ac pin (a)).
+        let cursor_kind = match cursor {
+            None => SearchCursorKind::None,
+            Some(c) if c.split_once('|').is_some() => SearchCursorKind::Keyset,
+            Some(_) => SearchCursorKind::IdOnly,
+        };
+        let mut query_str = build_search_filter_sql(
+            "DISTINCT a.id, a.title, a.content, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
+            fts_query.is_some(),
+            tag_filters.len(),
+            cursor_kind,
+        );
+        finish_search_order(&mut query_str, true);
 
         let mut q = sqlx::query_as::<_, AssetRow>(&query_str);
 
@@ -726,40 +770,28 @@ impl AssetRepository for SqliteAssetRepository {
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<(Vec<Asset>, Option<String>)> {
-        let mut query_str = String::from(
-            "SELECT a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
-             FROM assets a
-             WHERE a.deleted_at IS NULL",
-        );
-
         // FTS5 MATCH via the same quoted-phrase reduction as `search`
         // (build_fts_match_query — the Sep 7-8 expression-injection class).
         let fts_query: Option<String> = query
             .filter(|q| !q.is_empty())
             .map(build_fts_match_query)
             .filter(|q| !q.is_empty());
-        if fts_query.is_some() {
-            query_str.push_str(
-                " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
-            );
-        }
 
-        for _ in &tag_filters {
-            query_str.push_str(
-                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = ? AND t.value = ?)",
-            );
-        }
-
-        if let Some(c) = cursor {
-            if let Some((date_str, id_part)) = c.split_once('|') {
-                query_str.push_str(" AND (a.updated_at < ? OR (a.updated_at = ? AND a.id < ?))");
-                let _ = (date_str, id_part);
-            } else {
-                query_str.push_str(" AND a.id < ?");
-            }
-        }
-
-        query_str.push_str(" ORDER BY a.updated_at DESC, a.id DESC LIMIT ?");
+        // Build query via the SHARED builder — the plan-pin IT asserts this
+        // exact shipped shape (issue 114616ac pin (a)); the page-1 hot query
+        // (payam's bounded road, the console page-1) is THIS shape.
+        let cursor_kind = match cursor {
+            None => SearchCursorKind::None,
+            Some(c) if c.split_once('|').is_some() => SearchCursorKind::Keyset,
+            Some(_) => SearchCursorKind::IdOnly,
+        };
+        let mut query_str = build_search_filter_sql(
+            "a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
+            fts_query.is_some(),
+            tag_filters.len(),
+            cursor_kind,
+        );
+        finish_search_order(&mut query_str, true);
 
         let mut q = sqlx::query_as::<_, AssetCompactRow>(&query_str);
 
@@ -813,31 +845,21 @@ impl AssetRepository for SqliteAssetRepository {
         query: Option<&str>,
         tag_filters: Vec<(String, String)>,
     ) -> Result<Vec<Asset>> {
-        let mut query_str = String::from(
-            "SELECT a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
-             FROM assets a
-             WHERE a.deleted_at IS NULL",
-        );
-
         // Same quoted-phrase FTS5 reduction as `search` (build_fts_match_query
         // — the Sep 7-8 expression-injection class).
         let fts_query: Option<String> = query
             .filter(|q| !q.is_empty())
             .map(build_fts_match_query)
             .filter(|q| !q.is_empty());
-        if fts_query.is_some() {
-            query_str.push_str(
-                " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
-            );
-        }
 
-        for _ in &tag_filters {
-            query_str.push_str(
-                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = ? AND t.value = ?)",
-            );
-        }
-
-        query_str.push_str(" ORDER BY a.updated_at DESC, a.id DESC");
+        // Shared builder, no cursor, no LIMIT (the total-pass shape).
+        let mut query_str = build_search_filter_sql(
+            "a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
+            fts_query.is_some(),
+            tag_filters.len(),
+            SearchCursorKind::None,
+        );
+        finish_search_order(&mut query_str, false);
 
         let mut q = sqlx::query_as::<_, AssetCompactRow>(&query_str);
 
@@ -862,33 +884,25 @@ impl AssetRepository for SqliteAssetRepository {
         let Some(pf) = prefilter else {
             return self.search_authz_rows(query, tag_filters).await;
         };
-        let mut query_str = String::from(
-            "SELECT a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
-             FROM assets a
-             WHERE a.deleted_at IS NULL",
-        );
-
         // Same quoted-phrase FTS5 reduction as `search` (build_fts_match_query
         // — the Sep 7-8 expression-injection class).
         let fts_query: Option<String> = query
             .filter(|q| !q.is_empty())
             .map(build_fts_match_query)
             .filter(|q| !q.is_empty());
-        if fts_query.is_some() {
-            query_str.push_str(
-                " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
-            );
-        }
 
-        for _ in &tag_filters {
-            query_str.push_str(
-                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = ? AND t.value = ?)",
-            );
-        }
+        // Shared builder + the visibility prefilter (pushed BETWEEN the
+        // filter clauses and the ORDER BY), no cursor, no LIMIT.
+        let mut query_str = build_search_filter_sql(
+            "a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
+            fts_query.is_some(),
+            tag_filters.len(),
+            SearchCursorKind::None,
+        );
 
         Self::push_visibility_prefilter(&mut query_str, pf);
 
-        query_str.push_str(" ORDER BY a.updated_at DESC, a.id DESC");
+        finish_search_order(&mut query_str, false);
 
         let keys_json = serde_json::to_string(&pf.keys)
             .map_err(|e| crate::error::ApiError::Internal(format!("prefilter keys: {e}")))?;

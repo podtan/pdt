@@ -20,6 +20,10 @@ fn default_snippet() -> bool {
     true
 }
 
+fn default_total() -> bool {
+    true
+}
+
 /// Query parameters for search
 /// Note: pagination fields inlined to work around serde_urlencoded#33 (flat breaks numeric deserialize)
 #[derive(Debug, Deserialize, IntoParams)]
@@ -58,6 +62,19 @@ pub struct SearchParams {
     /// for the visible page).
     #[serde(default = "default_snippet")]
     pub snippet: bool,
+    /// When false, SKIP the O(matched) total pass — the response OMITS the
+    /// `total` field entirely (honest absence: the count is never a guess,
+    /// never null-as-zero). For bounded-page callers that never read
+    /// `total` (payam's walk branch, the fast-path enumerate, the census
+    /// counter read, the console's page-1): the pass fetched and
+    /// batch-Cedar-filtered the FULL match set on EVERY search (issue
+    /// 114616ac — paydar's page-1 measured 9,166 ms upstream on a 7,708-row
+    /// box; the >2 s slow-statement journal line was this pass hydrating
+    /// the match set). Default: true — the flag's absence keeps today's
+    /// behavior byte-identical (additive, wire-safe; payam adopts the flag
+    /// on the train after this ships).
+    #[serde(default = "default_total")]
+    pub total: bool,
 }
 
 /// Split a comma-separated tag list (the `tag` param's documented
@@ -221,16 +238,20 @@ pub async fn search(
     // lying absence indistinguishable from genuine no-data (paydar's
     // limit=1 specimen + ×6 repros, 2026-11-22). Two changes:
     //
-    // 1. TOTAL — post-filter. The full match set is fetched once (compact
-    //    projection, batched tags — search_authz_rows), batch-Cedar-
-    //    filtered (band-deduped: the eval count is bounded by distinct
-    //    bands, not rows), and the visible count is the total. A
-    //    pre-visibility total lies under any narrowed seat: it advertises
-    //    rows the caller cannot open. Known scaling edge: the pass is
-    //    O(matched) per search — at the current store size (~5k) that is
-    //    a handful of chunked queries; if the store grows an order of
-    //    magnitude, the next train moves a conservative band prefilter
-    //    into SQL. Correctness first.
+    // 1. TOTAL — post-filter, and SKIPPABLE (114616ac). The full match set
+    //    is fetched once (compact projection, batched tags —
+    //    search_authz_rows), batch-Cedar-filtered (band-deduped: the eval
+    //    count is bounded by distinct bands, not rows), and the visible
+    //    count is the total. A pre-visibility total lies under any
+    //    narrowed seat: it advertises rows the caller cannot open.
+    //    SCALING EDGE CLOSED (114616ac): the pass is O(matched) per
+    //    search — the store HAS grown an order of magnitude (paydar's box
+    //    7,708 rows; page-1 measured 9,166 ms upstream), so the pass is
+    //    now opt-OUT via `total=false` for bounded-page callers that never
+    //    read it; when skipped the response omits `total` (honest absence)
+    //    and the visibility prefilter (LEG 2) keeps narrowing in SQL for
+    //    the callers that still want the count. Correctness first, then
+    //    the bounded-page floor.
     //
     // 2. PAGE — a bounded catch-up walk: fetch a SQL page, filter it,
     //    accumulate, and keep walking until the caller's page is full or
@@ -241,16 +262,23 @@ pub async fn search(
     //    position (the SQL window end — following it continues the walk
     //    without gaps or duplicates; a denied-row stretch longer than the
     //    cap simply spans requests).
-    let all_matched = SearchService::search_authz_rows_prefiltered(
-        tx.services(),
-        params.q.as_deref(),
-        tag_filters.clone(),
-        crate::cedar::enforcement::visibility_prefilter(&claims, &resolved).as_ref(),
-    )
-    .await?;
-    let total = filter_visible(&tx, &claims, &resolved, all_matched)
-        .await?
-        .len() as u64;
+    let total: Option<u64> = if params.total {
+        let all_matched = SearchService::search_authz_rows_prefiltered(
+            tx.services(),
+            params.q.as_deref(),
+            tag_filters.clone(),
+            crate::cedar::enforcement::visibility_prefilter(&claims, &resolved).as_ref(),
+        )
+        .await?;
+        Some(
+            filter_visible(&tx, &claims, &resolved, all_matched)
+                .await?
+                .len() as u64,
+        )
+    } else {
+        // total=false (114616ac): the O(matched) pass does not run at all.
+        None
+    };
 
     let walk_cap = params.limit.saturating_mul(20).max(400);
     let mut page_cursor = params.cursor.clone();
@@ -323,7 +351,7 @@ pub async fn search(
         Ok(Json(serde_json::to_value(PaginatedResponse {
             data: visible,
             next_cursor,
-            total: Some(total),
+            total,
         })?))
     } else {
         // Compact path (default): the page rows carry NO content blobs —
@@ -367,7 +395,7 @@ pub async fn search(
         Ok(Json(serde_json::to_value(PaginatedResponse {
             data: results,
             next_cursor,
-            total: Some(total),
+            total,
         })?))
     }
 }

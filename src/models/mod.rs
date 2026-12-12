@@ -124,5 +124,10 @@ fn default_limit() -> i64 {
 pub struct PaginatedResponse<T> {
     pub data: Vec<T>,
     pub next_cursor: Option<String>,
+    /// Absent (never null) when the caller opted out of the total pass via
+    /// `total=false` (issue 114616ac) — the count is never a guess, and a
+    /// missing field cannot be misread as zero. Every caller that does not
+    /// opt out keeps today's byte-identical `total: n`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
 }

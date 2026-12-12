@@ -31,6 +31,7 @@ mod sqlite_group_repository;
 mod sqlite_relation_repository;
 
 pub use sqlite_asset_repository::SqliteAssetRepository;
+pub use sqlite_asset_repository::{build_search_filter_sql, finish_search_order, SearchCursorKind};
 pub use sqlite_audit_repository::SqliteAuditRepository;
 pub use sqlite_collection_repository::SqliteCollectionRepository;
 pub use sqlite_group_repository::SqliteGroupRepository;
