@@ -51,6 +51,7 @@ impl AuditRepository for MongoAuditRepository {
         entity_type: Option<&str>,
         entity_id: Option<&str>,
         user_id: Option<&str>,
+        action: Option<&str>,
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<(Vec<AuditEntry>, Option<String>)> {
@@ -66,6 +67,10 @@ impl AuditRepository for MongoAuditRepository {
 
         if let Some(ui) = user_id {
             filter.insert("user_id", ui);
+        }
+
+        if let Some(a) = action {
+            filter.insert("action", a);
         }
 
         // Keyset pagination on the SORT KEY (timestamp DESC, _id DESC) — the

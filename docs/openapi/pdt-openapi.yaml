@@ -462,11 +462,30 @@ paths:
           type: string
       - name: entity_id
         in: query
+        description: 'Entity/asset id filter. The `asset_id` spelling is an ACCEPTED
+
+          alias (issue 1aac2ff7: the MCP surface advertises `asset_id`; the
+
+          pre-cure handler bound only `entity_id`, so the advertised filter
+
+          was silently dropped and the serve degraded to unfiltered
+
+          newest-first — the advertised-but-dead class).'
         required: false
         schema:
           type: string
       - name: user_id
         in: query
+        required: false
+        schema:
+          type: string
+      - name: action
+        in: query
+        description: 'Action filter (issue 1aac2ff7: advertised-but-dead on the MCP
+
+          surface). Validated against the AuditAction enum — an unknown
+
+          value is a 400, never a silent unfiltered serve.'
         required: false
         schema:
           type: string
@@ -1386,6 +1405,33 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: total
+        in: query
+        description: 'When false, SKIP the O(matched) total pass — the response OMITS
+          the
+
+          `total` field entirely (honest absence: the count is never a guess,
+
+          never null-as-zero). For bounded-page callers that never read
+
+          `total` (payam''s walk branch, the fast-path enumerate, the census
+
+          counter read, the console''s page-1): the pass fetched and
+
+          batch-Cedar-filtered the FULL match set on EVERY search (issue
+
+          114616ac — paydar''s page-1 measured 9,166 ms upstream on a 7,708-row
+
+          box; the >2 s slow-statement journal line was this pass hydrating
+
+          the match set). Default: true — the flag''s absence keeps today''s
+
+          behavior byte-identical (additive, wire-safe; payam adopts the flag
+
+          on the train after this ships).'
+        required: false
+        schema:
+          type: boolean
       responses:
         '200':
           description: Search results (compact SearchResult by default, full Asset
@@ -2104,6 +2150,14 @@ components:
           - integer
           - 'null'
           format: int64
+          description: 'Absent (never null) when the caller opted out of the total
+            pass via
+
+            `total=false` (issue 114616ac) — the count is never a guess, and a
+
+            missing field cannot be misread as zero. Every caller that does not
+
+            opt out keeps today''s byte-identical `total: n`.'
           minimum: 0
     PaginatedResponse_AuditEntry:
       type: object
@@ -2148,6 +2202,14 @@ components:
           - integer
           - 'null'
           format: int64
+          description: 'Absent (never null) when the caller opted out of the total
+            pass via
+
+            `total=false` (issue 114616ac) — the count is never a guess, and a
+
+            missing field cannot be misread as zero. Every caller that does not
+
+            opt out keeps today''s byte-identical `total: n`.'
           minimum: 0
     PaginatedResponse_Collection:
       type: object
@@ -2203,6 +2265,14 @@ components:
           - integer
           - 'null'
           format: int64
+          description: 'Absent (never null) when the caller opted out of the total
+            pass via
+
+            `total=false` (issue 114616ac) — the count is never a guess, and a
+
+            missing field cannot be misread as zero. Every caller that does not
+
+            opt out keeps today''s byte-identical `total: n`.'
           minimum: 0
     ProvisionResponse:
       type: object

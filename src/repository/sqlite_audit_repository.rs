@@ -82,6 +82,7 @@ impl AuditRepository for SqliteAuditRepository {
         entity_type: Option<&str>,
         entity_id: Option<&str>,
         user_id: Option<&str>,
+        action: Option<&str>,
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<(Vec<AuditEntry>, Option<String>)> {
@@ -98,6 +99,9 @@ impl AuditRepository for SqliteAuditRepository {
         }
         if user_id.is_some() {
             query_str.push_str(" AND user_id = ?");
+        }
+        if action.is_some() {
+            query_str.push_str(" AND action = ?");
         }
         // Keyset pagination on the SORT KEY (timestamp DESC, id DESC) — the
         // same `timestamp|id` compound-cursor form the asset list uses. The
@@ -129,6 +133,9 @@ impl AuditRepository for SqliteAuditRepository {
         }
         if let Some(ui) = user_id {
             q = q.bind(ui);
+        }
+        if let Some(a) = action {
+            q = q.bind(a);
         }
         if let Some(c) = cursor {
             if let Some((ts, id)) = c.split_once('|') {

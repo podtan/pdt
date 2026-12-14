@@ -410,11 +410,15 @@ pub trait AuditRepository: Send + Sync {
     ) -> Result<AuditEntry>;
 
     /// List audit entries with filters and cursor-based pagination.
+    /// `action` filters on the canonical stored action string (snake_case,
+    /// the AuditAction serde form) — the caller (handler) validates and
+    /// normalizes; the repository matches exactly (issue 1aac2ff7).
     async fn list(
         &self,
         entity_type: Option<&str>,
         entity_id: Option<&str>,
         user_id: Option<&str>,
+        action: Option<&str>,
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<(Vec<AuditEntry>, Option<String>)>;

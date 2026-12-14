@@ -797,7 +797,7 @@ async fn prune_dry_run_reports_numbers_zero_writes() {
     // itself must add none.
     let (audits_before, _) = services
         .audit()
-        .list(None, None, None, 100, None)
+        .list(None, None, None, None, 100, None)
         .await
         .expect("audit list before");
     let report2 = AssetService::prune(&services, "type", "report", 0, true, user)
@@ -806,7 +806,7 @@ async fn prune_dry_run_reports_numbers_zero_writes() {
     assert_eq!(report2["matched"], serde_json::json!(3));
     let (audits_after, _) = services
         .audit()
-        .list(None, None, None, 100, None)
+        .list(None, None, None, None, 100, None)
         .await
         .expect("audit list after");
     assert_eq!(
@@ -866,7 +866,7 @@ async fn prune_execute_is_soft_delete_only_with_audit() {
     // Audit trail: the delete is on the record (full cascade path).
     let (audits, _) = services
         .audit()
-        .list(Some("asset"), Some(&a.id), None, 100, None)
+        .list(Some("asset"), Some(&a.id), None, None, 100, None)
         .await
         .expect("audit list");
     assert!(
@@ -1049,7 +1049,7 @@ async fn asset_delete_audit_carries_cascade_relations() {
     // The ONE audit entry carries the removed relation summary.
     let (audits, _) = services
         .audit()
-        .list(None, None, None, 100, None)
+        .list(None, None, None, None, 100, None)
         .await
         .expect("audit list");
     let delete_entry = audits
@@ -1265,7 +1265,7 @@ mod adopt_guards {
         // The audit entry exists with the provenance.
         let entries = services
             .audit()
-            .list(Some("asset"), Some(LOCKED_ID), None, 100, None)
+            .list(Some("asset"), Some(LOCKED_ID), None, None, 100, None)
             .await
             .expect("audit list")
             .0;

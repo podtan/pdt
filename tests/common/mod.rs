@@ -1103,7 +1103,7 @@ pub async fn audit_create_and_list<U: AuditRepository>(audit: &U) {
         .expect("audit create should succeed");
 
     let (entries, next_cursor) = audit
-        .list(None, None, None, 10, None)
+        .list(None, None, None, None, 10, None)
         .await
         .expect("audit list should succeed");
 
@@ -1142,7 +1142,7 @@ pub async fn audit_list_with_filters<U: AuditRepository>(audit: &U) {
 
     // Filter by entity_type
     let (asset_entries, _) = audit
-        .list(Some("asset"), None, None, 10, None)
+        .list(Some("asset"), None, None, None, 10, None)
         .await
         .expect("filter by entity_type should succeed");
 
@@ -1153,7 +1153,7 @@ pub async fn audit_list_with_filters<U: AuditRepository>(audit: &U) {
 
     // Filter by user_id
     let (user_entries, _) = audit
-        .list(None, None, Some("user_a"), 10, None)
+        .list(None, None, Some("user_a"), None, 10, None)
         .await
         .expect("filter by user_id should succeed");
 

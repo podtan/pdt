@@ -19,12 +19,13 @@ impl AuditService {
         entity_type: Option<&str>,
         entity_id: Option<&str>,
         user_id: Option<&str>,
+        action: Option<&str>,
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<(Vec<AuditEntry>, Option<String>)> {
         services
             .audit()
-            .list(entity_type, entity_id, user_id, limit, cursor)
+            .list(entity_type, entity_id, user_id, action, limit, cursor)
             .await
     }
 

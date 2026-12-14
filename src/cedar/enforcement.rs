@@ -2510,7 +2510,7 @@ mod native_groups_merge_tests {
         // AUDITED: the bypass decision is on the audit trail.
         let entries = services
             .audit()
-            .list(Some("instance"), Some("eynak-leaf"), None, 100, None)
+            .list(Some("instance"), Some("eynak-leaf"), None, None, 100, None)
             .await
             .expect("audit list")
             .0;
@@ -2689,7 +2689,7 @@ mod native_groups_merge_tests {
         // Audited: the seed entries carry the marker + the actor.
         let (entries, _) = services
             .audit()
-            .list(Some("group"), None, Some("system"), 100, None)
+            .list(Some("group"), None, Some("system"), None, 100, None)
             .await
             .expect("audit list");
         let seed_entries: Vec<_> = entries
@@ -2744,7 +2744,7 @@ mod native_groups_merge_tests {
 
         let (entries, _) = services
             .audit()
-            .list(Some("group"), None, Some("system"), 100, None)
+            .list(Some("group"), None, Some("system"), None, 100, None)
             .await
             .expect("audit list");
         let seed_entries: Vec<_> = entries

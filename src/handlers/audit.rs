@@ -34,8 +34,8 @@ use utoipa::IntoParams;
 
 use crate::auth::AuthenticatedUser;
 use crate::cedar::enforcement::TenantState;
-use crate::error::Result;
-use crate::models::{AuditEntry, PaginatedResponse};
+use crate::error::{ApiError, Result};
+use crate::models::{AuditAction, AuditEntry, PaginatedResponse};
 use crate::service::{AssetService, AuditService};
 
 fn extract_claims(user: &AuthenticatedUser) -> JwtClaims {
@@ -75,8 +75,40 @@ pub struct AuditListParams {
     #[serde(default)]
     pub cursor: Option<String>,
     pub entity_type: Option<String>,
+    /// Entity/asset id filter. The `asset_id` spelling is an ACCEPTED
+    /// alias (issue 1aac2ff7: the MCP surface advertises `asset_id`; the
+    /// pre-cure handler bound only `entity_id`, so the advertised filter
+    /// was silently dropped and the serve degraded to unfiltered
+    /// newest-first — the advertised-but-dead class).
+    #[serde(alias = "asset_id")]
     pub entity_id: Option<String>,
     pub user_id: Option<String>,
+    /// Action filter (issue 1aac2ff7: advertised-but-dead on the MCP
+    /// surface). Validated against the AuditAction enum — an unknown
+    /// value is a 400, never a silent unfiltered serve.
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+/// Normalize an incoming action filter to the canonical stored form
+/// (snake_case, the AuditAction serde representation). Unknown values are
+/// a loud 400 — never a silent drop back to the unfiltered feed (the
+/// lying-absence class the cure exists to close).
+fn canonical_action_filter(raw: &str) -> Result<String> {
+    let parsed: AuditAction = serde_json::from_value(serde_json::Value::String(raw.to_string()))
+        .map_err(|_| {
+            ApiError::BadRequest(format!(
+                "unknown audit action filter '{raw}' — valid forms: create, update, delete, \
+                 add_tag, remove_tag, add_relation, remove_relation, add_to_collection, \
+                 remove_from_collection, add_member, remove_member, admin_bypass, adopt"
+            ))
+        })?;
+    let canonical = serde_json::to_value(&parsed)
+        .expect("AuditAction serializes")
+        .as_str()
+        .expect("AuditAction serializes to a string")
+        .to_string();
+    Ok(canonical)
 }
 
 /// Query parameters for asset history
@@ -110,11 +142,16 @@ pub async fn list_audit_entries(
     user: AuthenticatedUser,
     Query(params): Query<AuditListParams>,
 ) -> Result<Json<PaginatedResponse<AuditEntry>>> {
+    let action_filter = match params.action.as_deref() {
+        Some(raw) => Some(canonical_action_filter(raw)?),
+        None => None,
+    };
     let (entries, next_cursor) = AuditService::list(
         tx.services(),
         params.entity_type.as_deref(),
         params.entity_id.as_deref(),
         params.user_id.as_deref(),
+        action_filter.as_deref(),
         params.limit,
         params.cursor.as_deref(),
     )
