@@ -176,7 +176,9 @@ fn assert_plan_invariants(plan: &String, shape: &str, tag_count: usize) {
         !plan.contains("SCAN t") && !plan.contains("SCAN tags"),
         "{shape}: ZERO tags-table scan allowed, plan: {plan}"
     );
-    let probes = plan.matches("SEARCH t USING COVERING INDEX idx_tags_asset_id_category_value").count();
+    let probes = plan
+        .matches("SEARCH t USING COVERING INDEX idx_tags_asset_id_category_value")
+        .count();
     assert_eq!(
         probes, tag_count,
         "{shape}: the covering tag-probe count must be BOUNDED by the filter count ({tag_count}), plan: {plan}"
@@ -240,7 +242,11 @@ async fn repo_search_compact_matches_shared_builder_shape() {
         .search_compact(None, vec![("to".into(), "mailbox-3".into())], 5, None)
         .await
         .expect("compact search runs");
-    assert_eq!(assets.len(), 1, "the to:mailbox-3 tag matches exactly one seed row");
+    assert_eq!(
+        assets.len(),
+        1,
+        "the to:mailbox-3 tag matches exactly one seed row"
+    );
     assert_eq!(assets[0].id, "00000000-0000-4000-8000-000000000003");
     pool.close().await;
 }
@@ -342,7 +348,11 @@ async fn seed_band_db(db_path: &std::path::Path, count: usize) {
     pool.close().await;
 }
 
-async fn get_search(app: &axum::Router, band: &str, query: &str) -> (StatusCode, serde_json::Value) {
+async fn get_search(
+    app: &axum::Router,
+    band: &str,
+    query: &str,
+) -> (StatusCode, serde_json::Value) {
     let response = app
         .clone()
         .oneshot(
@@ -376,7 +386,11 @@ async fn search_total_false_skips_count_keeps_page_identical() {
 
     // Default (flag absent): total PRESENT — today's behavior unchanged.
     let (status, with_total) = get_search(&app, &band, "tag=type:wire-seed&limit=3").await;
-    assert_eq!(status, StatusCode::OK, "default search answers 200: {with_total}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "default search answers 200: {with_total}"
+    );
     let total = with_total
         .get("total")
         .and_then(|t| t.as_u64())
@@ -391,18 +405,26 @@ async fn search_total_false_skips_count_keeps_page_identical() {
     // total=false: total ABSENT (the key itself — never null), page identical.
     let (status, without_total) =
         get_search(&app, &band, "tag=type:wire-seed&limit=3&total=false").await;
-    assert_eq!(status, StatusCode::OK, "total=false answers 200: {without_total}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "total=false answers 200: {without_total}"
+    );
     assert!(
         without_total.get("total").is_none(),
         "total=false must OMIT the total field (honest absence), got: {}",
-        without_total.get("total").map(|v| v.to_string()).unwrap_or("absent".into())
+        without_total
+            .get("total")
+            .map(|v| v.to_string())
+            .unwrap_or("absent".into())
     );
     assert_eq!(
         with_total["data"], without_total["data"],
         "the flag removes the count, never the rows"
     );
     assert_eq!(
-        with_total.get("next_cursor"), without_total.get("next_cursor"),
+        with_total.get("next_cursor"),
+        without_total.get("next_cursor"),
         "pagination semantics identical with and without the flag"
     );
 
@@ -416,7 +438,11 @@ async fn search_total_false_skips_count_keeps_page_identical() {
     .await;
     assert_eq!(status, StatusCode::OK, "the walk shape answers 200: {walk}");
     assert!(walk.get("total").is_none(), "the walk shape omits total");
-    assert_eq!(walk["data"].as_array().expect("data array").len(), 7, "all 7 rows on one bounded page");
+    assert_eq!(
+        walk["data"].as_array().expect("data array").len(),
+        7,
+        "all 7 rows on one bounded page"
+    );
 
     // total=true is accepted explicitly and behaves like the default.
     let (status, explicit) = get_search(&app, &band, "tag=type:wire-seed&limit=3&total=true").await;
