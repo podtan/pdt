@@ -715,6 +715,7 @@ async fn prefilter_team_pass_all_keeps_team_rows_for_members_only() {
             effective_groups: vec!["tarrah-team".into()],
             admin_bypass: false,
             workspace_member: true,
+            seat_workspaces: Vec::new(),
         },
     )
     .expect("member prefilter");
@@ -738,6 +739,7 @@ async fn prefilter_team_pass_all_keeps_team_rows_for_members_only() {
             effective_groups: vec![],
             admin_bypass: false,
             workspace_member: false,
+            seat_workspaces: Vec::new(),
         },
     )
     .expect("non-member prefilter");

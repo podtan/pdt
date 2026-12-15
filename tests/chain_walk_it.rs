@@ -781,6 +781,7 @@ async fn prefilter_draws_the_conservative_superset_of_cedar_visible_rows() {
             effective_groups: vec!["team-x".into()],
             admin_bypass: false,
             workspace_member: false,
+            seat_workspaces: Vec::new(),
         },
     )
     .expect("non-admin caller gets a prefilter");
@@ -835,6 +836,7 @@ async fn prefilter_is_withdrawn_for_the_admin_arms() {
         effective_groups: vec![],
         admin_bypass: true,
         workspace_member: false,
+        seat_workspaces: Vec::new(),
     };
     assert!(
         visibility_prefilter(&make_claims(SUB), &resolved).is_none(),
@@ -850,6 +852,7 @@ async fn prefilter_is_withdrawn_for_the_admin_arms() {
         effective_groups: vec![],
         admin_bypass: false,
         workspace_member: false,
+        seat_workspaces: Vec::new(),
     };
     assert!(
         visibility_prefilter(&claims, &resolved).is_none(),
@@ -924,6 +927,7 @@ async fn staleness_probe_answers_over_the_caller_visible_superset() {
             effective_groups: vec!["team-x".into()],
             admin_bypass: false,
             workspace_member: false,
+            seat_workspaces: Vec::new(),
         },
     )
     .expect("prefilter");
@@ -1023,6 +1027,7 @@ async fn prefiltered_pass_is_a_subset_in_list_order() {
             effective_groups: vec!["team-x".into()],
             admin_bypass: false,
             workspace_member: false,
+            seat_workspaces: Vec::new(),
         },
     )
     .expect("prefilter");
@@ -1054,4 +1059,288 @@ async fn prefiltered_pass_is_a_subset_in_list_order() {
         "the filtered set preserves the unfiltered order"
     );
     assert_eq!(filtered.len(), 3, "all three rows survive for this caller");
+}
+
+// ───────────────────── 80bf2bf1 regression pins (2026-12-15) ─────────────────────
+//
+// THE DIRECTION LAW: the chain is a CONNECTIVITY walk over has_instance,
+// read in BOTH directions. Production edges are tocpi's PARENT→CHILD form
+// (Workspace--has_instance-->Company/THQ, instances.rs:2427/3348) plus the
+// User--has_instance-->Workspace ownership edge (:754); the original walk
+// read only leaf→parent outgoing edges (and the old fixtures seeded that
+// form), so the team base arm was inert fleet-wide.
+
+/// THE TOCPI-FORM DIRECTION: the edge points workspace→leaf (the form
+/// tocpi actually writes) — the walk from the leaf still reaches the
+/// workspace store and aggregates its Team.
+#[tokio::test]
+async fn chain_walk_reads_the_tocpi_parent_to_child_edge_form() {
+    let temp = ScratchDir::new("ws-tocpi-form");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    let leaf_id = uuid::Uuid::new_v4().to_string();
+    for id in [&ws_id, &leaf_id] {
+        AssetService::adopt(
+            &global,
+            id,
+            AdoptAssetRequest {
+                title: format!("instance {id}"),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "asset_type".to_string(),
+                    value: "instance".to_string(),
+                }],
+                metadata: Default::default(),
+                auth_context: None,
+                provenance: "chain_walk_it 80bf2bf1 fixture — tocpi-form topology".to_string(),
+            },
+            "system",
+        )
+        .await
+        .expect("instance asset in root store");
+    }
+
+    // THE TOCPI FORM: Workspace --has_instance--> leaf (PARENT→CHILD).
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: ws_id.clone(),
+            to_asset_id: leaf_id.clone(),
+            relation_type: RelationType::HasInstance,
+            metadata: HashMap::new(),
+        },
+        "system",
+    )
+    .await
+    .expect("tocpi-form edge");
+
+    pool.provision_instance(&ws_id, None)
+        .await
+        .expect("ws store");
+    pool.provision_instance(&leaf_id, Some(&ws_id))
+        .await
+        .expect("leaf store");
+    let ws = pool.get_services(Some(&ws_id)).await.expect("ws services");
+    let group = GroupService::create(&ws, "tocpi-form-team", "the proving team", "system")
+        .await
+        .expect("workspace group");
+    GroupService::add_member(&ws, &group.id, SUB, "system")
+        .await
+        .expect("member add");
+
+    let leaf = pool
+        .get_services(Some(&leaf_id))
+        .await
+        .expect("leaf services");
+    let tx = TenantState {
+        services: leaf,
+        authorizer: None,
+        instance_id: Some(leaf_id.clone()),
+        pool: pool.clone(),
+    };
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        resolved
+            .effective_groups
+            .iter()
+            .any(|g| g == "tocpi-form-team"),
+        "the walk must traverse the tocpi parent→child edge form; got {:?}",
+        resolved.effective_groups
+    );
+}
+
+/// THE OWNERSHIP-EDGE GUARD: the User--has_instance-->Workspace edge
+/// (tocpi workspace birth, instances.rs:754) must NEVER pull the user
+/// asset into the chain — no traversal, no store opened for it.
+#[tokio::test]
+async fn chain_walk_never_traverses_into_a_principal_asset() {
+    let temp = ScratchDir::new("ws-user-guard");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    let leaf_id = uuid::Uuid::new_v4().to_string();
+    let user_id = uuid::Uuid::new_v4().to_string();
+    for (id, atype) in [
+        (&ws_id, "instance"),
+        (&leaf_id, "instance"),
+        (&user_id, "user"),
+    ] {
+        AssetService::adopt(
+            &global,
+            id,
+            AdoptAssetRequest {
+                title: format!("{atype} {id}"),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: atype.to_string(),
+                }],
+                metadata: Default::default(),
+                auth_context: None,
+                provenance: "chain_walk_it 80bf2bf1 fixture — ownership-edge guard".to_string(),
+            },
+            "system",
+        )
+        .await
+        .expect("asset in root store");
+    }
+
+    // The tocpi-form chain edge AND the ownership edge.
+    for (from, to) in [(&ws_id, &leaf_id), (&user_id, &ws_id)] {
+        RelationService::create(
+            &global,
+            CreateRelationRequest {
+                from_asset_id: from.clone(),
+                to_asset_id: to.clone(),
+                relation_type: RelationType::HasInstance,
+                metadata: HashMap::new(),
+            },
+            "system",
+        )
+        .await
+        .expect("edge");
+    }
+
+    pool.provision_instance(&ws_id, None)
+        .await
+        .expect("ws store");
+    pool.provision_instance(&leaf_id, Some(&ws_id))
+        .await
+        .expect("leaf store");
+
+    let leaf = pool
+        .get_services(Some(&leaf_id))
+        .await
+        .expect("leaf services");
+    let tx = TenantState {
+        services: leaf,
+        authorizer: None,
+        instance_id: Some(leaf_id.clone()),
+        pool: pool.clone(),
+    };
+    // The walk must complete without opening a store for the user asset —
+    // and the scratch instances-dir must NOT carry a user-id directory.
+    let _ = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        !temp.join(&user_id).exists(),
+        "the walk must never open an instance store for a principal asset"
+    );
+}
+
+/// THE SEATED-WORKSPACE-ASSET CASE (the CPO scope extension — the
+/// sadegh.soltan shape): a seat ON workspace W (has_access in the ROOT
+/// store, sub-keyed) evaluating ASSET W itself with the request's
+/// instance context = ROOT — the traversal cannot reach W, the
+/// seat-workspace OR must.
+#[tokio::test]
+async fn seat_on_workspace_admits_when_evaluating_the_workspace_asset() {
+    use pdt::service::RolesService;
+
+    let temp = ScratchDir::new("ws-seat-asset");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    AssetService::adopt(
+        &global,
+        &ws_id,
+        AdoptAssetRequest {
+            title: "workspace under test".to_string(),
+            content: None,
+            tags: vec![AddTagRequest {
+                category: "type".to_string(),
+                value: "workspace".to_string(),
+            }],
+            metadata: Default::default(),
+            auth_context: None,
+            provenance: "chain_walk_it 80bf2bf1 fixture — seated workspace asset".to_string(),
+        },
+        "system",
+    )
+    .await
+    .expect("workspace asset in root store");
+
+    // The member's principal asset + the seat (has_access, role=member).
+    let user_asset_id = uuid::Uuid::new_v4().to_string();
+    AssetService::adopt(
+        &global,
+        &user_asset_id,
+        AdoptAssetRequest {
+            title: "member principal".to_string(),
+            content: None,
+            tags: vec![
+                AddTagRequest {
+                    category: "type".to_string(),
+                    value: "user".to_string(),
+                },
+                AddTagRequest {
+                    category: "sub".to_string(),
+                    value: SUB.to_string(),
+                },
+            ],
+            metadata: Default::default(),
+            auth_context: None,
+            provenance: "chain_walk_it 80bf2bf1 fixture — member principal".to_string(),
+        },
+        "system",
+    )
+    .await
+    .expect("principal asset");
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: user_asset_id.clone(),
+            to_asset_id: ws_id.clone(),
+            relation_type: RelationType::HasAccess,
+            metadata: HashMap::from([(
+                "role".to_string(),
+                serde_json::Value::String("member".to_string()),
+            )]),
+        },
+        "system",
+    )
+    .await
+    .expect("member seat");
+
+    // The request's instance context is the ROOT store (tocpi's
+    // workspace-list fetch shape) — the walk starts there and cannot
+    // reach W by traversal.
+    let tx = TenantState {
+        services: global.clone(),
+        authorizer: None,
+        instance_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
+        pool: pool.clone(),
+    };
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    assert!(
+        resolved.seat_workspaces.iter().any(|w| w == &ws_id),
+        "the seat-workspace set must carry W; got {:?}",
+        resolved.seat_workspaces
+    );
+    // THE PER-ASSET CONTRACT (the exact expression check_permission_resolved
+    // and both filter paths evaluate): the resolver-level workspace_member
+    // stays FALSE here by design (the walk from ROOT cannot reach W by
+    // traversal) — the seat admits at the per-asset OR.
+    let member_flag_for_w =
+        resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &ws_id);
+    assert!(
+        member_flag_for_w,
+        "a seat ON workspace W must admit the member when evaluating asset W itself (the per-asset OR)"
+    );
+    // The negative control: an UNRELATED asset id does not admit.
+    let member_flag_unrelated =
+        resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &user_asset_id);
+    assert!(
+        !member_flag_unrelated || user_asset_id == ws_id,
+        "the seat on W must never widen to an unrelated asset"
+    );
+    // The roles wire agrees (the ADD488 identical-answer contract).
+    let wire = resolve_roles_wire(&tx, SUB).await.expect("roles wire");
+    assert!(
+        wire.membership.iter().any(|m| m.workspace_id == ws_id),
+        "the roles wire must serve the seat row for W"
+    );
 }

@@ -233,6 +233,13 @@ pub struct ResolvedAuthz {
     pub effective_groups: Vec<String>,
     pub admin_bypass: bool,
     pub workspace_member: bool,
+    /// 80bf2bf1 scope extension (CPO, 2026-12-15): the caller's seat
+    /// workspace ids (RolesService::resolve membership rows). The per-asset
+    /// evaluation ORs `asset.id ∈ seat_workspaces` into the member flag —
+    /// a seat ON workspace W admits the member when evaluating asset W
+    /// itself (the ROOT-store case where the walk starts at ROOT and can
+    /// never reach W by traversal).
+    pub seat_workspaces: Vec<String>,
 }
 
 /// Resolve the per-request authorization inputs (Phase 1b).
@@ -294,6 +301,7 @@ pub async fn resolve_instance_authz(services: &Services, claims: &JwtClaims) -> 
         effective_groups,
         admin_bypass,
         workspace_member: leaf_team_member,
+        seat_workspaces: Vec::new(),
     }
 }
 
@@ -379,30 +387,86 @@ pub(crate) async fn chain_memberships(
     while !frontier.is_empty() && depth < CHAIN_WALK_MAX_DEPTH {
         let mut next: Vec<String> = Vec::new();
         for node in &frontier {
-            // 1. The node's outgoing has_instance edges live in the ROOT
-            //    store (auto-written at every leaf creation).
+            // 1. The node's has_instance edges live in the ROOT store.
+            //    THE DIRECTION LAW (80bf2bf1, 2026-12-15): the chain is a
+            //    CONNECTIVITY walk, not a direction convention. The original
+            //    walk read only OUTGOING (leaf→parent) edges and assumed pdt
+            //    "auto-writes" them at leaf creation — it does not (verified
+            //    first-hand: provision_instance writes no relations). The
+            //    production edges are tocpi's Workspace--has_instance-->
+            //    Company/THQ (PARENT→CHILD, instances.rs:2427/3348) plus the
+            //    User--has_instance-->Workspace ownership edge (:754) — so on
+            //    every tocpi-written topology the walk never left the leaf
+            //    and the team base arm was inert fleet-wide; the IT fixture
+            //    seeded the leaf→parent form the walk expected, so the tests
+            //    passed against a topology production never has. Read BOTH
+            //    directions; the ownership edge is excluded by the
+            //    principal-asset guard below (never a migration, existing
+            //    data heals in place).
             let relations = match global.relations().get_asset_relations(node).await {
                 Ok(r) => r,
                 Err(e) => {
-                    // FAIL-LOUD rider: an unresolvable parent edge is a
+                    // FAIL-LOUD rider: an unresolvable chain edge is a
                     // LOUD degradation, never a silent one.
                     degraded = true;
                     tracing::warn!(
-                        "chain-walk: parent-edge resolution failed for instance {} (degrading to leaf-local + resolved-so-far — FAIL-LOUD rider, never silently parentless): {}",
+                        "chain-walk: chain-edge resolution failed for instance {} (degrading to leaf-local + resolved-so-far — FAIL-LOUD rider, never silently parentless): {}",
                         node,
                         e
                     );
                     continue;
                 }
             };
-            let parents: Vec<String> = relations
+            let mut neighbor_ids: Vec<String> = Vec::new();
+            for r in relations
                 .iter()
-                .filter(|r| {
-                    r.from_asset_id == *node && r.relation_type == RelationType::HasInstance
-                })
-                .map(|r| r.to_asset_id.clone())
-                .filter(|p| !visited.contains(p))
-                .collect();
+                .filter(|r| r.relation_type == RelationType::HasInstance)
+            {
+                let other = if r.from_asset_id == *node {
+                    &r.to_asset_id
+                } else if r.to_asset_id == *node {
+                    &r.from_asset_id
+                } else {
+                    continue;
+                };
+                if *other != *node && !visited.contains(other) && !neighbor_ids.contains(other) {
+                    neighbor_ids.push(other.clone());
+                }
+            }
+            // The principal-asset guard: a neighbor typed `user` (tocpi's
+            // registry user assets carry the type=user tag) is the
+            // OWNERSHIP edge's principal end — never chain topology. Never
+            // traversed, never opened as an instance store.
+            let mut parents: Vec<String> = Vec::new();
+            for n in &neighbor_ids {
+                match global.assets().get_by_id(n).await {
+                    Ok(a) => {
+                        if a.tags
+                            .iter()
+                            .any(|t| t.category == "type" && t.value == "user")
+                        {
+                            tracing::debug!(
+                                "chain-walk: neighbor {} of instance {} is a principal asset (type=user) — ownership edge, not traversed",
+                                n,
+                                node
+                            );
+                        } else {
+                            parents.push(n.clone());
+                        }
+                    }
+                    Err(e) => {
+                        // Fail-closed on the guard itself: an unfetchable
+                        // neighbor is not traversed (degrade loud).
+                        degraded = true;
+                        tracing::warn!(
+                            "chain-walk: neighbor {} of instance {} unfetchable (skipped — FAIL-LOUD rider): {}",
+                            n,
+                            node,
+                            e
+                        );
+                    }
+                }
+            }
 
             // 2. The caller's memberships in EACH ancestor's store.
             for parent in &parents {
@@ -510,6 +574,16 @@ pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims
         let global = tx.pool.global();
         match crate::service::RolesService::resolve(global, &claims.sub).await {
             Ok(answer) => {
+                // 80bf2bf1 scope extension (CPO): the seat-workspace set
+                // rides the ResolvedAuthz — the per-asset evaluation ORs
+                // asset.id ∈ seat_workspaces (a seat ON workspace W admits
+                // the member when evaluating asset W itself — the
+                // ROOT-store case the traversal cannot reach).
+                resolved.seat_workspaces = answer
+                    .membership
+                    .iter()
+                    .map(|m| m.workspace_id.clone())
+                    .collect();
                 if answer
                     .membership
                     .iter()
@@ -788,11 +862,16 @@ pub async fn check_permission_resolved(
         .await?;
         return Ok(());
     }
+    // 80bf2bf1 per-asset seat OR: a seat ON this asset's workspace admits
+    // the member when the asset IS that workspace (the ROOT-store case —
+    // the walk starts at ROOT and cannot reach W by traversal).
+    let member_flag =
+        resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
     check_permission_member(
         authorizer,
         claims,
         &resolved.effective_groups,
-        resolved.workspace_member,
+        member_flag,
         action,
         asset,
     )
@@ -883,11 +962,15 @@ pub async fn check_asset_permission_by_id(
 ) -> Result<(), ApiError> {
     let asset = services.assets().get_by_id(asset_id).await?;
     let resolved = resolve_instance_authz(services, claims).await;
+    // 80bf2bf1 per-asset seat OR: a seat ON this asset's workspace admits
+    // the member when the asset IS that workspace (the ROOT-store case).
+    let member_flag =
+        resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
     if let Some(authz) = check_permission_member(
         authorizer,
         claims,
         &resolved.effective_groups,
-        resolved.workspace_member,
+        member_flag,
         action,
         &asset,
     )
@@ -1106,7 +1189,7 @@ pub fn filter_by_permission(
     action: &str,
     assets: Vec<Asset>,
 ) -> Vec<Asset> {
-    filter_by_permission_member(authorizer, claims, pdt_groups, false, action, assets)
+    filter_by_permission_member(authorizer, claims, pdt_groups, false, &[], action, assets)
 }
 
 /// `filter_by_permission` with the LEG 3 workspace-member flag — the
@@ -1117,6 +1200,7 @@ pub fn filter_by_permission_member(
     claims: &JwtClaims,
     pdt_groups: &[String],
     workspace_member: bool,
+    seat_workspaces: &[String],
     action: &str,
     assets: Vec<Asset>,
 ) -> Vec<Asset> {
@@ -1126,11 +1210,14 @@ pub fn filter_by_permission_member(
             if !should_enforce_cedar(asset) {
                 return true; // Grandfathered — always include
             }
+            // 80bf2bf1 per-asset seat OR: a seat ON this asset's workspace
+            // admits the member when the asset IS that workspace.
+            let member_flag = workspace_member || seat_workspaces.iter().any(|w| w == &asset.id);
             match evaluate_permission_member(
                 authorizer,
                 claims,
                 pdt_groups,
-                workspace_member,
+                member_flag,
                 action,
                 asset,
             ) {
@@ -1188,6 +1275,7 @@ pub async fn filter_by_permission_resolved(
         claims,
         &resolved.effective_groups,
         resolved.workspace_member,
+        &resolved.seat_workspaces,
         action,
         assets,
     );
@@ -1254,7 +1342,7 @@ pub fn filter_by_permission_batched(
     action: &str,
     assets: Vec<Asset>,
 ) -> Vec<Asset> {
-    filter_by_permission_batched_member(authorizer, claims, pdt_groups, false, action, assets)
+    filter_by_permission_batched_member(authorizer, claims, pdt_groups, false, &[], action, assets)
 }
 
 /// `filter_by_permission_batched` with the LEG 3 workspace-member flag —
@@ -1265,18 +1353,24 @@ pub fn filter_by_permission_batched_member(
     claims: &JwtClaims,
     pdt_groups: &[String],
     workspace_member: bool,
+    seat_workspaces: &[String],
     action: &str,
     assets: Vec<Asset>,
 ) -> Vec<Asset> {
     use std::collections::HashMap;
 
-    // One verdict per distinct band; grandfathered assets skip eval entirely.
+    // One verdict per distinct (band, member-flag) pair; grandfathered
+    // assets skip eval entirely. THE FLAG JOINS THE KEY (80bf2bf1): the
+    // per-asset seat OR means two assets sharing an auth band can carry
+    // DIFFERENT member flags (one IS a seated workspace, one is not) —
+    // a flag-blind cache would share a verdict across them.
     let mut verdicts: HashMap<String, bool> = HashMap::new();
     for asset in &assets {
         if !should_enforce_cedar(asset) {
             continue;
         }
-        let key = cedar_band_key(asset);
+        let member_flag = workspace_member || seat_workspaces.iter().any(|w| w == &asset.id);
+        let key = format!("{}#{}", cedar_band_key(asset), member_flag);
         if verdicts.contains_key(&key) {
             continue;
         }
@@ -1284,7 +1378,7 @@ pub fn filter_by_permission_batched_member(
             authorizer,
             claims,
             pdt_groups,
-            workspace_member,
+            member_flag,
             action,
             asset,
         ) {
@@ -1307,10 +1401,9 @@ pub fn filter_by_permission_batched_member(
             if !should_enforce_cedar(asset) {
                 return true; // Grandfathered — always include
             }
-            let allowed = verdicts
-                .get(&cedar_band_key(asset))
-                .copied()
-                .unwrap_or(false);
+            let member_flag = workspace_member || seat_workspaces.iter().any(|w| w == &asset.id);
+            let key = format!("{}#{}", cedar_band_key(asset), member_flag);
+            let allowed = verdicts.get(&key).copied().unwrap_or(false);
             if !allowed {
                 tracing::debug!(
                     "Cedar filtered asset {} for user {} on action {}: denied (band verdict)",
@@ -1354,6 +1447,7 @@ pub async fn filter_by_permission_batched_resolved(
         claims,
         &resolved.effective_groups,
         resolved.workspace_member,
+        &resolved.seat_workspaces,
         action,
         assets,
     );
