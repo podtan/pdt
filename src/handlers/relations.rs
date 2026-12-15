@@ -93,7 +93,7 @@ pub async fn create_relation(
             }
             _ => {
                 crate::cedar::enforcement::check_relation_permission(
-                    tx.services(),
+                    &tx,
                     authorizer,
                     &claims,
                     "Relate",
@@ -182,7 +182,7 @@ pub async fn delete_relation(
             }
             _ => {
                 crate::cedar::enforcement::check_asset_permission_by_id(
-                    tx.services(),
+                    &tx,
                     authorizer,
                     &claims,
                     "Relate",

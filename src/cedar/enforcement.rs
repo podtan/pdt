@@ -433,25 +433,43 @@ pub(crate) async fn chain_memberships(
                     neighbor_ids.push(other.clone());
                 }
             }
-            // The principal-asset guard: a neighbor typed `user` (tocpi's
+            // The principal-asset guard + the type cross-check (the
+            // work-order legs, f2f4adb6): a neighbor typed `user` (tocpi's
             // registry user assets carry the type=user tag) is the
-            // OWNERSHIP edge's principal end — never chain topology. Never
-            // traversed, never opened as an instance store.
+            // OWNERSHIP edge's principal end — never chain topology, never
+            // opened as an instance store. A neighbor carrying a type tag
+            // OUTSIDE the instance family is likewise not chain topology
+            // (the cross-check belt to the braces); a neighbor with NO type
+            // tag still traverses (the backward-compat form — untagged
+            // leaves exist).
+            const INSTANCE_FAMILY: [&str; 5] = ["workspace", "company", "thq", "payam", "instance"];
             let mut parents: Vec<String> = Vec::new();
             for n in &neighbor_ids {
                 match global.assets().get_by_id(n).await {
                     Ok(a) => {
-                        if a.tags
+                        let type_tag = a
+                            .tags
                             .iter()
-                            .any(|t| t.category == "type" && t.value == "user")
-                        {
-                            tracing::debug!(
-                                "chain-walk: neighbor {} of instance {} is a principal asset (type=user) — ownership edge, not traversed",
-                                n,
-                                node
-                            );
-                        } else {
-                            parents.push(n.clone());
+                            .find(|t| t.category == "type")
+                            .map(|t| t.value.clone());
+                        match type_tag.as_deref() {
+                            Some("user") => {
+                                tracing::debug!(
+                                    "chain-walk: neighbor {} of instance {} is a principal asset (type=user) — ownership edge, not traversed",
+                                    n,
+                                    node
+                                );
+                            }
+                            Some(t) if !INSTANCE_FAMILY.contains(&t) => {
+                                degraded = true;
+                                tracing::warn!(
+                                    "chain-walk: neighbor {} of instance {} carries non-instance type '{}' — not chain topology, skipped loud",
+                                    n,
+                                    node,
+                                    t
+                                );
+                            }
+                            _ => parents.push(n.clone()),
                         }
                     }
                     Err(e) => {
@@ -466,6 +484,19 @@ pub(crate) async fn chain_memberships(
                         );
                     }
                 }
+            }
+            // The zero-parent warn (the work-order leg): the START node
+            // resolving to a REAL asset but yielding no chain edges is the
+            // inert-arm signature (a leaf the topology forgot) — LOUD once
+            // per TTL (the walk cache makes this natural). The ROOT
+            // pseudo-instance (no asset row) stays silent — a root walk is
+            // legitimately edgeless.
+            if parents.is_empty() && depth == 0 && global.assets().get_by_id(node).await.is_ok() {
+                tracing::warn!(
+                    "chain-walk: ZERO-PARENT walk for instance {} (sub {}) — the node exists but carries no has_instance edges in either direction; the chain is leaf-local (the inert-arm signature — check the workspace topology)",
+                    node,
+                    sub
+                );
             }
 
             // 2. The caller's memberships in EACH ancestor's store.
@@ -954,16 +985,17 @@ pub fn evaluate_permission_member(
 /// resolve per call — relation writes are low-frequency, the resolve is
 /// one indexed SELECT).
 pub async fn check_asset_permission_by_id(
-    services: &Services,
+    tx: &TenantState,
     authorizer: &CedarAuthorizer,
     claims: &JwtClaims,
     action: &str,
     asset_id: &str,
 ) -> Result<(), ApiError> {
-    let asset = services.assets().get_by_id(asset_id).await?;
-    let resolved = resolve_instance_authz(services, claims).await;
-    // 80bf2bf1 per-asset seat OR: a seat ON this asset's workspace admits
-    // the member when the asset IS that workspace (the ROOT-store case).
+    let asset = tx.services().assets().get_by_id(asset_id).await?;
+    // 80bf2bf1 (the work-order leg, f2f4adb6): the CHAINED resolver — the
+    // walk + the seat-workspace OR ride the relation-write gates too (the
+    // non-chained resolve left the base arm inert on this path).
+    let resolved = resolve_instance_authz_chained(tx, claims).await;
     let member_flag =
         resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
     if let Some(authz) = check_permission_member(
@@ -985,15 +1017,15 @@ pub async fn check_asset_permission_by_id(
 ///
 /// Both the source and target assets must be readable by the user.
 pub async fn check_relation_permission(
-    services: &Services,
+    tx: &TenantState,
     authorizer: &CedarAuthorizer,
     claims: &JwtClaims,
     action: &str,
     from_asset_id: &str,
     to_asset_id: &str,
 ) -> Result<(), ApiError> {
-    check_asset_permission_by_id(services, authorizer, claims, "View", from_asset_id).await?;
-    check_asset_permission_by_id(services, authorizer, claims, action, to_asset_id).await?;
+    check_asset_permission_by_id(tx, authorizer, claims, "View", from_asset_id).await?;
+    check_asset_permission_by_id(tx, authorizer, claims, action, to_asset_id).await?;
     Ok(())
 }
 
