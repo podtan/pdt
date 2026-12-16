@@ -776,14 +776,59 @@ pub(crate) fn leaf_idp_group_scope(walk: &ChainWalk) -> Option<String> {
 /// chain —
 ///   (a) a team row in THIS store (leaf-local pdt_groups non-empty),
 ///   (b) a team row in an ANCESTOR store (the walk's aggregated groups),
-///   (c) a SEAT (has_access/has_instance) in the ROOT store scoped to the
+/// (c) a SEAT (has_access/has_instance) in the ROOT store scoped to the
 ///       chain nodes — seat rows live in the ROOT store next to the
 ///       workspace assets (tocpi's member management writes them
 ///       unscoped; the roles service resolves them sub-keyed).
 /// Fail-closed: the seat lookup failing resolves FALSE (the base arm goes
 /// inert; the band arms still apply) — a widening never degrades open.
+///
+/// c262f978: the SEAT leg (c) resolves on EVERY evaluation — headerless
+/// included. tocpi fetches the workspace asset with its unscoped client
+/// (no X-Instance-Id → the global pool, instance_id=None); with the seat
+/// leg inside the instance gate, seat_workspaces stayed empty on exactly
+/// the production path that evaluates the workspace asset itself and the
+/// per-asset OR went inert (plain members 403'd on View of their own
+/// workspace though the roles wire resolved their seat). The walk + mode
+/// surgery stay gated: a headerless evaluation has no chain — the
+/// deployment default governs (the existing warn-once), and the seat
+/// admits through the per-asset OR alone.
 pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims) -> ResolvedAuthz {
     let mut resolved = resolve_instance_authz(tx.services(), claims).await;
+
+    // (c) seats in the ROOT store — resolved on EVERY evaluation, NOT
+    // gated on the instance context (c262f978). tocpi fetches the
+    // workspace asset HEADERLESS (no X-Instance-Id → the global pool,
+    // instance_id=None) and the seat leg used to live inside the gate —
+    // the seat fix was structurally inert on the ONE path it was built
+    // for (workspace assets live in the ROOT store; tocpi reads them
+    // unscoped). Seat rows live next to the workspace assets — one
+    // sub-keyed roles resolve; the per-asset evaluation ORs
+    // `asset.id ∈ seat_workspaces` (a seat ON workspace W admits the
+    // member when evaluating asset W itself). Fail-closed on any error.
+    let global = tx.pool.global();
+    let seat_membership = match crate::service::RolesService::resolve(global, &claims.sub).await {
+        Ok(answer) => {
+            // 80bf2bf1 scope extension (CPO): the seat-workspace set
+            // rides the ResolvedAuthz — the per-asset evaluation ORs
+            // asset.id ∈ seat_workspaces.
+            resolved.seat_workspaces = answer
+                .membership
+                .iter()
+                .map(|m| m.workspace_id.clone())
+                .collect();
+            Some(answer.membership)
+        }
+        Err(e) => {
+            tracing::warn!(
+                    "chain-walk: seat resolution failed for sub {} (failing closed — no workspace-member base arm): {}",
+                    claims.sub,
+                    e
+                );
+            None
+        }
+    };
+
     if let Some(instance_id) = tx.instance_id() {
         let walk = chain_memberships(&tx.pool, instance_id, &claims.sub).await;
 
@@ -823,37 +868,16 @@ pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims
         // (b) team rows anywhere up the chain.
         resolved.workspace_member = resolved.workspace_member || !walk.groups.is_empty();
 
-        // (c) seats in the ROOT store, scoped to the chain nodes.
-        // Seat rows live next to the workspace assets (the ROOT store) —
-        // one sub-keyed roles resolve, membership rows matched against
-        // the visited chain. Fail-closed on any error.
-        let global = tx.pool.global();
-        match crate::service::RolesService::resolve(global, &claims.sub).await {
-            Ok(answer) => {
-                // 80bf2bf1 scope extension (CPO): the seat-workspace set
-                // rides the ResolvedAuthz — the per-asset evaluation ORs
-                // asset.id ∈ seat_workspaces (a seat ON workspace W admits
-                // the member when evaluating asset W itself — the
-                // ROOT-store case the traversal cannot reach).
-                resolved.seat_workspaces = answer
-                    .membership
-                    .iter()
-                    .map(|m| m.workspace_id.clone())
-                    .collect();
-                if answer
-                    .membership
-                    .iter()
-                    .any(|m| walk.nodes.iter().any(|n| n == &m.workspace_id))
-                {
-                    resolved.workspace_member = true;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "chain-walk: seat resolution failed for sub {} (failing closed — no workspace-member base arm): {}",
-                    claims.sub,
-                    e
-                );
+        // (c-cont) seat rows matched against the visited chain — the base
+        // arm fires when a seat sits on ANY chain node (headered paths).
+        // Headerless evaluations have no chain; there the per-asset OR
+        // carries the seat alone (the seat_workspaces set above).
+        if let Some(membership) = &seat_membership {
+            if membership
+                .iter()
+                .any(|m| walk.nodes.iter().any(|n| n == &m.workspace_id))
+            {
+                resolved.workspace_member = true;
             }
         }
     }

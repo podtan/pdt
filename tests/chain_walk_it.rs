@@ -1349,3 +1349,153 @@ async fn seat_on_workspace_admits_when_evaluating_the_workspace_asset() {
         "the roles wire must serve the seat row for W"
     );
 }
+
+/// THE PRODUCTION SHAPE, VERBATIM (c262f978 — the fixture-vs-prod pin):
+/// tocpi fetches the workspace asset HEADERLESS (pdt_client.rs:185
+/// x_instance_id=None → the global pool, instance_id=None) and the seat
+/// leg used to live inside the instance gate — seat_workspaces stayed
+/// empty on exactly the path that evaluates the workspace asset, and the
+/// per-asset OR went inert (plain member sadegh.soltan 403'd on View of
+/// his own workspace though the roles wire resolved his seat). The pin:
+/// instance_id=None, a seated member's token WITHOUT groups → the seat
+/// set carries W and the per-asset OR admits; a stranger with no seat →
+/// it does not.
+#[tokio::test]
+async fn seat_on_workspace_admits_on_the_headerless_production_shape() {
+    let temp = ScratchDir::new("ws-seat-asset-headerless");
+    let global = setup_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+
+    let ws_id = uuid::Uuid::new_v4().to_string();
+    AssetService::adopt(
+        &global,
+        &ws_id,
+        AdoptAssetRequest {
+            title: "workspace under test (headerless)".to_string(),
+            content: None,
+            tags: vec![AddTagRequest {
+                category: "type".to_string(),
+                value: "workspace".to_string(),
+            }],
+            metadata: Default::default(),
+            auth_context: None,
+            provenance: "chain_walk_it c262f978 fixture — seated workspace asset, headerless shape"
+                .to_string(),
+        },
+        "system",
+    )
+    .await
+    .expect("workspace asset in root store");
+
+    // The member's principal asset + the seat (has_access, role=member).
+    let user_asset_id = uuid::Uuid::new_v4().to_string();
+    AssetService::adopt(
+        &global,
+        &user_asset_id,
+        AdoptAssetRequest {
+            title: "member principal".to_string(),
+            content: None,
+            tags: vec![
+                AddTagRequest {
+                    category: "type".to_string(),
+                    value: "user".to_string(),
+                },
+                AddTagRequest {
+                    category: "sub".to_string(),
+                    value: SUB.to_string(),
+                },
+            ],
+            metadata: Default::default(),
+            auth_context: None,
+            provenance: "chain_walk_it c262f978 fixture — member principal".to_string(),
+        },
+        "system",
+    )
+    .await
+    .expect("principal asset");
+    RelationService::create(
+        &global,
+        CreateRelationRequest {
+            from_asset_id: user_asset_id.clone(),
+            to_asset_id: ws_id.clone(),
+            relation_type: RelationType::HasAccess,
+            metadata: HashMap::from([(
+                "role".to_string(),
+                serde_json::Value::String("member".to_string()),
+            )]),
+        },
+        "system",
+    )
+    .await
+    .expect("member seat");
+
+    // THE PRODUCTION REQUEST SHAPE: NO X-Instance-Id — the global pool,
+    // instance_id=None (the form tocpi's unscoped client sends; the old
+    // fixture's Some("00000000-…") was the headered shape tocpi never
+    // sends).
+    let tx = TenantState {
+        services: global.clone(),
+        authorizer: None,
+        instance_id: None,
+        pool: pool.clone(),
+    };
+    // A seated member's token WITHOUT groups (the 4b7960b8 class — the
+    // shared pdt-api client no longer grants `groups`, so the band arm's
+    // group clause is empty; the seat is the only membership carrier).
+    let mut claims = make_claims(SUB);
+    claims
+        .extra
+        .insert("groups".to_string(), serde_json::Value::Array(vec![]));
+    let resolved = resolve_instance_authz_chained(&tx, &claims).await;
+    assert!(
+        resolved.seat_workspaces.iter().any(|w| w == &ws_id),
+        "HEADERLESS: the seat-workspace set must carry W (the hoisted seat leg); got {:?}",
+        resolved.seat_workspaces
+    );
+    assert!(
+        !resolved.workspace_member,
+        "headerless evaluations have no chain — the base arm stays false by design"
+    );
+    // THE PER-ASSET CONTRACT (the exact expression check_permission_resolved
+    // and both filter paths evaluate): the seat admits at the OR.
+    let member_flag_for_w =
+        resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &ws_id);
+    assert!(
+        member_flag_for_w,
+        "HEADERLESS: a seat ON workspace W must admit the member when evaluating asset W itself (the per-asset OR)"
+    );
+    // The negative control: an UNRELATED asset id does not admit.
+    let member_flag_unrelated =
+        resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &user_asset_id);
+    assert!(
+        !member_flag_unrelated || user_asset_id == ws_id,
+        "the seat on W must never widen to an unrelated asset"
+    );
+
+    // THE STRANGER (the 403 half of the pin): a sub with NO seat resolves
+    // an empty seat-workspace set → the OR never fires.
+    let stranger = "99999999-8888-7777-6666-555555555555";
+    let resolved_stranger = resolve_instance_authz_chained(&tx, &make_claims(stranger)).await;
+    assert!(
+        resolved_stranger.seat_workspaces.is_empty(),
+        "a stranger with no seat must resolve an empty seat-workspace set; got {:?}",
+        resolved_stranger.seat_workspaces
+    );
+    let stranger_flag = resolved_stranger.workspace_member
+        || resolved_stranger
+            .seat_workspaces
+            .iter()
+            .any(|w| w == &ws_id);
+    assert!(
+        !stranger_flag,
+        "a stranger with no seat must NOT be admitted on the workspace asset (the 403 half)"
+    );
+
+    // The roles wire agrees (the ADD488 identical-answer contract): the
+    // wire serves the seat row for the member and nothing for the stranger.
+    let wire = resolve_roles_wire(&tx, SUB).await.expect("roles wire");
+    assert!(
+        wire.membership.iter().any(|m| m.workspace_id == ws_id),
+        "the roles wire must serve the seat row for W (headerless too)"
+    );
+}
