@@ -354,6 +354,16 @@ const CHAIN_CACHE_TTL_SECS: u64 = 30;
 /// unboundedly between expiries).
 const CHAIN_CACHE_MAX_ENTRIES: usize = 4096;
 
+/// The WARN-ONCE TTL — deliberately NOT the chain-cache TTL. The 30s
+/// chain-cache constant exists for CACHE FRESHNESS (a tag/membership
+/// edit lands within 30s); a warn dedupe on that scale is per-request
+/// noise: the 2026-12-16 soak datum measured the 'pdt governs' line at
+/// 22,105 firings / 7h23m (68% of the journal) with the 30s TTL — every
+/// untagged workspace re-warned twice a minute. One HOUR keeps the
+/// operator signal (an untagged workspace reminds hourly; a NEW untagged
+/// workspace warns immediately) without burying the journal.
+const WARN_ONCE_TTL_SECS: u64 = 3600;
+
 /// THE CACHE EPOCH (c8ad40e3 spec §1): the ChainWalk value shape now
 /// carries the per-workspace authz tags — a pre-deploy cache entry is
 /// STRUCTURALLY untrustable post-deploy (it would answer the mode
@@ -572,14 +582,18 @@ pub(crate) async fn chain_memberships(
             // The zero-parent warn (the work-order leg): the START node
             // resolving to a REAL asset but yielding no chain edges is the
             // inert-arm signature (a leaf the topology forgot) — LOUD once
-            // per TTL (the walk cache makes this natural). The ROOT
-            // pseudo-instance (no asset row) stays silent — a root walk is
-            // legitimately edgeless.
+            // per (node, kind) per the WARN-ONCE TTL (1h — the bare warn
+            // here fired per cold walk and flooded the journal: 4,497 in
+            // the 2026-12-16 soak). The ROOT pseudo-instance (no asset
+            // row) stays silent — a root walk is legitimately edgeless.
             if parents.is_empty() && depth == 0 && global.assets().get_by_id(node).await.is_ok() {
-                tracing::warn!(
-                    "chain-walk: ZERO-PARENT walk for instance {} (sub {}) — the node exists but carries no has_instance edges in either direction; the chain is leaf-local (the inert-arm signature — check the workspace topology)",
+                warn_once(
                     node,
-                    sub
+                    "chain-walk-zero-parent",
+                    format!(
+                        "chain-walk: ZERO-PARENT walk for instance {} (sub {}) — the node exists but carries no has_instance edges in either direction; the chain is leaf-local (the inert-arm signature — check the workspace topology)",
+                        node, sub
+                    ),
                 );
             }
 
@@ -671,20 +685,20 @@ pub(crate) fn extract_authz_tags(a: &crate::models::Asset) -> NodeAuthzTags {
     }
 }
 
-/// The warn-once cache for the default-mode fallthrough — ONE warn per
-/// (workspace, kind) per TTL (the CHAIN_CACHE TTL pattern; never
-/// per-request warn spam, spec §1).
+/// The warn-once cache for the default-mode fallthrough and the
+/// zero-parent walk — ONE warn per (subject, kind) per the WARN-ONCE TTL
+/// (1h; never the 30s chain-cache TTL — see WARN_ONCE_TTL_SECS).
 type WarnOnceKey = (String, &'static str);
 static MODE_WARN_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<WarnOnceKey, std::time::Instant>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-fn warn_once(workspace: &str, kind: &'static str, detail: String) -> bool {
-    let ttl = std::time::Duration::from_secs(CHAIN_CACHE_TTL_SECS);
+fn warn_once(subject: &str, kind: &'static str, detail: String) -> bool {
+    let ttl = std::time::Duration::from_secs(WARN_ONCE_TTL_SECS);
     let now = std::time::Instant::now();
     if let Ok(mut cache) = MODE_WARN_CACHE.lock() {
         cache.retain(|_, born| now.duration_since(*born) < ttl);
-        if cache.insert((workspace.to_string(), kind), now).is_some() {
+        if cache.insert((subject.to_string(), kind), now).is_some() {
             return false; // already warned inside this TTL
         }
     }
@@ -3505,6 +3519,20 @@ mod authz_mode_tests {
 
     #[test]
     fn default_mode_warn_fires_once_per_ttl_window() {
+        // The 2026-12-16 soak cure pin: the warn TTL is its OWN constant
+        // (1h) — sharing the 30s chain-cache TTL re-warned every untagged
+        // workspace twice a minute (22,105 firings / 7h23m, paydar's
+        // datum). The relationship is the cure: warn cadence must be
+        // operator-scale, never cache-freshness-scale.
+        assert_eq!(
+            WARN_ONCE_TTL_SECS, 3600,
+            "the warn-once TTL is the 1h operator-scale constant"
+        );
+        assert!(
+            WARN_ONCE_TTL_SECS > CHAIN_CACHE_TTL_SECS,
+            "the warn TTL must NEVER share the chain-cache freshness TTL"
+        );
+
         let ws = format!("warn-once-{}", uuid::Uuid::new_v4());
         let walk = ChainWalk::default();
         let (m1, p1) = resolve_mode_from_walk(&walk, &ws);
