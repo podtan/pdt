@@ -26,6 +26,8 @@ use crate::service::roles_service::RolesService;
 use crate::service::Services;
 use crate::tenant::TenantPoolManager;
 
+use super::authz_mode::{AuthzMode, ScopeGuardMode};
+
 /// The raw application state type passed to `Router::with_state()`.
 /// This is a tuple so axum can extract different parts via `FromRef`.
 pub type AppRawState = (TenantPoolManager, Option<Arc<CedarAuthorizer>>);
@@ -240,6 +242,14 @@ pub struct ResolvedAuthz {
     /// itself (the ROOT-store case where the walk starts at ROOT and can
     /// never reach W by traversal).
     pub seat_workspaces: Vec<String>,
+    /// c8ad40e3 spec §2: the TOKEN half of the group union (the IdP
+    /// groups claim) — the mode surgery's IdpOnly source. Sorted + deduped.
+    pub token_groups: Vec<String>,
+    /// c8ad40e3 spec §2: the NATIVE half (the PDT group tables, leaf
+    /// store) — the mode surgery's PdtOnly source. Sorted + deduped. The
+    /// CHAIN-aggregated ancestor groups extend this half in the chained
+    /// resolver (they are PDT-native rows by construction).
+    pub native_groups: Vec<String>,
 }
 
 /// Resolve the per-request authorization inputs (Phase 1b).
@@ -279,21 +289,27 @@ pub async fn resolve_instance_authz(services: &Services, claims: &JwtClaims) -> 
         }
     };
 
-    // Union: token groups ∪ PDT-native groups, deduped + sorted for
-    // deterministic entity bytes.
-    let mut effective_groups: Vec<String> = Vec::new();
+    // The two halves, captured SEPARATELY for the mode surgery (c8ad40e3
+    // spec §2) — the UNION below is byte-identical to the pre-mode bytes.
+    let mut token_groups: Vec<String> = Vec::new();
     if let Some(serde_json::Value::Array(groups)) = claims.extra.get("groups") {
         for g in groups {
             if let serde_json::Value::String(s) = g {
-                effective_groups.push(s.clone());
+                token_groups.push(s.clone());
             }
         }
     }
+    token_groups.sort();
+    token_groups.dedup();
     // Leaf-local half of the LEG 3 base arm, captured BEFORE the move: a
     // team row in THIS store is workspace membership by definition (the
     // store IS the instance). The chained resolver ORs in the chain half.
     let leaf_team_member = !pdt_groups.is_empty();
-    effective_groups.extend(pdt_groups);
+    let mut native_groups = pdt_groups;
+    native_groups.sort();
+    native_groups.dedup();
+    let mut effective_groups = token_groups.clone();
+    effective_groups.extend(native_groups.iter().cloned());
     effective_groups.sort();
     effective_groups.dedup();
 
@@ -302,6 +318,8 @@ pub async fn resolve_instance_authz(services: &Services, claims: &JwtClaims) -> 
         admin_bypass,
         workspace_member: leaf_team_member,
         seat_workspaces: Vec::new(),
+        token_groups,
+        native_groups,
     }
 }
 
@@ -336,20 +354,49 @@ const CHAIN_CACHE_TTL_SECS: u64 = 30;
 /// unboundedly between expiries).
 const CHAIN_CACHE_MAX_ENTRIES: usize = 4096;
 
-type ChainCacheKey = (String, String);
+/// THE CACHE EPOCH (c8ad40e3 spec §1): the ChainWalk value shape now
+/// carries the per-workspace authz tags — a pre-deploy cache entry is
+/// STRUCTURALLY untrustable post-deploy (it would answer the mode
+/// question from a shape that never resolved one). The epoch rides the
+/// cache KEY tuple: a new binary's epoch never matches an old entry's.
+/// (Within one process the map is born empty — the epoch is the
+/// structural belt for the shape change, cheap and permanent.)
+pub(crate) const MODE_CACHE_EPOCH: u32 = 1;
+
+type ChainCacheKey = (u32, String, String);
 
 static CHAIN_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<ChainCacheKey, (std::time::Instant, ChainWalk)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// The authz-relevant tags read off ONE chain-node asset at fetch time
+/// (c8ad40e3 spec §1 — zero extra store reads: the walk already fetches
+/// every traversed node for the type cross-check).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodeAuthzTags {
+    /// `authz_mode` tag value (`idp|pdt|merge`), verbatim; None = absent.
+    pub authz_mode: Option<String>,
+    /// `authz_scope_guard` tag value (`enforce|log|off`), verbatim.
+    pub scope_guard: Option<String>,
+    /// `idp_group_scope` tag value (the workspace's owned IdP-group
+    /// name-forms, comma-separated) — the LEAF's own tag only.
+    pub idp_group_scope: Option<String>,
+}
+
 /// The chain walk's result (LEG 3): the aggregated group NAMES plus the
 /// VISITED node set (the instance chain) — the nodes scope the seat leg of
 /// the workspace-member resolution (a seat on an UNRELATED workspace must
 /// never widen this chain's team visibility).
+///
+/// c8ad40e3 spec §1 WALK CARRY: `authz_chain` is the BFS VISIT ORDER
+/// (leaf first, then ancestors outward) paired with each node's
+/// authz-relevant tags — the nearest-tag-wins scan order for the
+/// per-workspace mode/guard resolution.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChainWalk {
     groups: Vec<String>,
     nodes: Vec<String>,
+    authz_chain: Vec<(String, NodeAuthzTags)>,
 }
 
 /// Walk the instance tree UP from `start_instance` (leaf → workspace →
@@ -366,8 +413,12 @@ pub(crate) async fn chain_memberships(
     start_instance: &str,
     sub: &str,
 ) -> ChainWalk {
-    // Cache check — per (sub, workspace), short TTL.
-    let cache_key: ChainCacheKey = (sub.to_string(), start_instance.to_string());
+    // Cache check — per (epoch, sub, workspace), short TTL.
+    let cache_key: ChainCacheKey = (
+        MODE_CACHE_EPOCH,
+        sub.to_string(),
+        start_instance.to_string(),
+    );
     if let Ok(cache) = CHAIN_CACHE.lock() {
         if let Some((born, walk)) = cache.get(&cache_key) {
             if born.elapsed() < std::time::Duration::from_secs(CHAIN_CACHE_TTL_SECS) {
@@ -383,6 +434,31 @@ pub(crate) async fn chain_memberships(
     let mut frontier: Vec<String> = vec![start_instance.to_string()];
     let mut depth: usize = 0;
     let mut degraded = false;
+    // The BFS visit order (leaf first) + each visited node's authz tags
+    // (c8ad40e3 §1) — the nearest-tag-wins scan input.
+    let mut visit_order: Vec<String> = Vec::new();
+    let mut authz_tags: std::collections::HashMap<String, NodeAuthzTags> =
+        std::collections::HashMap::new();
+
+    // The START node's own tags — fetched explicitly (the walk's neighbor
+    // fetches cover every ANCESTOR; the leaf's asset is only touched by
+    // the zero-parent warn branch otherwise). One get_by_id per cold walk.
+    match global.assets().get_by_id(start_instance).await {
+        Ok(a) => {
+            visit_order.push(start_instance.to_string());
+            authz_tags.insert(start_instance.to_string(), extract_authz_tags(&a));
+        }
+        Err(e) => {
+            // The ROOT pseudo-instance has no asset row — legitimate
+            // (root-plane walks are edgeless); anything else is the
+            // fail-loud degradation class.
+            tracing::debug!(
+                "chain-walk: start instance {} asset unfetchable (root pseudo-instance is legitimate): {}",
+                start_instance,
+                e
+            );
+        }
+    }
 
     while !frontier.is_empty() && depth < CHAIN_WALK_MAX_DEPTH {
         let mut next: Vec<String> = Vec::new();
@@ -469,7 +545,15 @@ pub(crate) async fn chain_memberships(
                                     t
                                 );
                             }
-                            _ => parents.push(n.clone()),
+                            _ => {
+                                // Traversed chain node — capture its authz
+                                // tags off the SAME fetch (c8ad40e3 §1).
+                                if !authz_tags.contains_key(n) {
+                                    visit_order.push(n.clone());
+                                    authz_tags.insert(n.clone(), extract_authz_tags(&a));
+                                }
+                                parents.push(n.clone());
+                            }
                         }
                     }
                     Err(e) => {
@@ -535,9 +619,16 @@ pub(crate) async fn chain_memberships(
     aggregated.sort();
     aggregated.dedup();
 
+    // The authz chain in BFS visit order (leaf first, ancestors outward).
+    let authz_chain: Vec<(String, NodeAuthzTags)> = visit_order
+        .iter()
+        .filter_map(|n| authz_tags.get(n).map(|t| (n.clone(), t.clone())))
+        .collect();
+
     let walk = ChainWalk {
         groups: aggregated,
         nodes: visited.into_iter().collect(),
+        authz_chain,
     };
 
     // Cache store — bounded: prune expired first, then drop everything if
@@ -565,6 +656,113 @@ pub(crate) async fn chain_memberships(
     walk
 }
 
+/// Extract the authz-relevant tags from ONE asset (c8ad40e3 §1).
+pub(crate) fn extract_authz_tags(a: &crate::models::Asset) -> NodeAuthzTags {
+    let find = |cat: &str| {
+        a.tags
+            .iter()
+            .find(|t| t.category == cat)
+            .map(|t| t.value.clone())
+    };
+    NodeAuthzTags {
+        authz_mode: find("authz_mode"),
+        scope_guard: find("authz_scope_guard"),
+        idp_group_scope: find("idp_group_scope"),
+    }
+}
+
+/// The warn-once cache for the default-mode fallthrough — ONE warn per
+/// (workspace, kind) per TTL (the CHAIN_CACHE TTL pattern; never
+/// per-request warn spam, spec §1).
+type WarnOnceKey = (String, &'static str);
+static MODE_WARN_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<WarnOnceKey, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn warn_once(workspace: &str, kind: &'static str, detail: String) -> bool {
+    let ttl = std::time::Duration::from_secs(CHAIN_CACHE_TTL_SECS);
+    let now = std::time::Instant::now();
+    if let Ok(mut cache) = MODE_WARN_CACHE.lock() {
+        cache.retain(|_, born| now.duration_since(*born) < ttl);
+        if cache.insert((workspace.to_string(), kind), now).is_some() {
+            return false; // already warned inside this TTL
+        }
+    }
+    tracing::warn!("{}", detail);
+    true
+}
+
+/// Resolve the per-workspace AUTHZ MODE from the walk's authz chain
+/// (c8ad40e3 spec §1 — NEAREST-TAG-WINS): the leaf's own `authz_mode` tag
+/// governs; untagged → the nearest ancestor carrying a valid tag; no tag
+/// anywhere (or an UNKNOWN value anywhere) → the deployment default + ONE
+/// WARN per (workspace, TTL). Returns (mode, provenance).
+pub(crate) fn resolve_mode_from_walk(walk: &ChainWalk, workspace_id: &str) -> (AuthzMode, String) {
+    let mut unknown: Option<(String, String)> = None;
+    for (node, tags) in &walk.authz_chain {
+        if let Some(value) = &tags.authz_mode {
+            match AuthzMode::parse(value) {
+                Some(m) => {
+                    return (m, format!("authz_mode={} on asset {}", value, node));
+                }
+                None => {
+                    // Unknown value → same as missing (default + warn,
+                    // the value named) — remembered, the scan continues
+                    // only to keep the FIRST unknown for the warn.
+                    if unknown.is_none() {
+                        unknown = Some((node.clone(), value.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let default = super::authz_mode::config().default_mode;
+    let detail = match &unknown {
+        Some((node, value)) => format!(
+            "authz-mode: workspace {} carries an UNKNOWN authz_mode value '{}' on asset {} — falling back to the deployment default '{}' (valid forms: idp|pdt|merge; fix the tag)",
+            workspace_id, value, node, default.as_str()
+        ),
+        None => format!(
+            "authz-mode: workspace {} carries NO authz_mode tag on its chain — the deployment default '{}' governs (tag the workspace asset to pin the mode)",
+            workspace_id,
+            default.as_str()
+        ),
+    };
+    warn_once(workspace_id, "authz-mode-default", detail);
+    (
+        default,
+        match &unknown {
+            Some((node, value)) => format!(
+                "deployment default (unknown authz_mode '{}' on asset {})",
+                value, node
+            ),
+            None => "deployment default (no authz_mode tag on the chain)".to_string(),
+        },
+    )
+}
+
+/// Resolve the per-workspace SCOPE-GUARD posture from the walk's authz
+/// chain (same nearest-tag-wins; the deployment default when untagged —
+/// NO warn: the guard default is the quiet observe posture, spec §4).
+pub(crate) fn resolve_scope_guard_from_walk(walk: &ChainWalk) -> ScopeGuardMode {
+    for (_node, tags) in &walk.authz_chain {
+        if let Some(value) = &tags.scope_guard {
+            if let Some(m) = ScopeGuardMode::parse(value) {
+                return m;
+            }
+        }
+    }
+    super::authz_mode::config().scope_guard_default
+}
+
+/// The workspace's OWN idp_group_scope tag (the LEAF node only — the
+/// ownership claim is not inherited, spec §4).
+pub(crate) fn leaf_idp_group_scope(walk: &ChainWalk) -> Option<String> {
+    walk.authz_chain
+        .first()
+        .and_then(|(_, t)| t.idp_group_scope.clone())
+}
+
 /// Resolve the per-request authorization inputs WITH the chain walk
 /// (LEG 2 + the LEG 3 workspace-member leg). Leaf-local memberships +
 /// admin bypass resolve exactly as `resolve_instance_authz`; the
@@ -588,13 +786,40 @@ pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims
     let mut resolved = resolve_instance_authz(tx.services(), claims).await;
     if let Some(instance_id) = tx.instance_id() {
         let walk = chain_memberships(&tx.pool, instance_id, &claims.sub).await;
-        if !walk.groups.is_empty() {
-            resolved
-                .effective_groups
-                .extend(walk.groups.iter().cloned());
-            resolved.effective_groups.sort();
-            resolved.effective_groups.dedup();
-        }
+
+        // ─── THE MODE SURGERY (c8ad40e3 spec §2) ───
+        // The per-workspace mode decides which group SOURCE feeds authz.
+        // The native total = leaf-native ∪ chain-aggregated (the walk's
+        // groups are PDT-native rows by construction). workspace_member /
+        // seat_workspaces stay NATIVE-keyed — unchanged by the mode (the
+        // token groups never fed them).
+        let (mode, provenance) = resolve_mode_from_walk(&walk, instance_id);
+        let mut native_total = resolved.native_groups.clone();
+        native_total.extend(walk.groups.iter().cloned());
+        native_total.sort();
+        native_total.dedup();
+        resolved.effective_groups = match mode {
+            AuthzMode::IdpOnly => resolved.token_groups.clone(),
+            AuthzMode::PdtOnly => native_total.clone(),
+            AuthzMode::Merge => {
+                let mut union = resolved.token_groups.clone();
+                union.extend(native_total.iter().cloned());
+                union.sort();
+                union.dedup();
+                union
+            }
+        };
+        tracing::debug!(
+            "authz-mode: workspace {} mode {} ({}) — effective_groups {} entr{} (token {} / native {})",
+            instance_id,
+            mode.as_str(),
+            provenance,
+            resolved.effective_groups.len(),
+            if resolved.effective_groups.len() == 1 { "y" } else { "ies" },
+            resolved.token_groups.len(),
+            native_total.len()
+        );
+
         // (b) team rows anywhere up the chain.
         resolved.workspace_member = resolved.workspace_member || !walk.groups.is_empty();
 
@@ -673,9 +898,13 @@ pub async fn resolve_roles_wire(tx: &TenantState, sub: &str) -> crate::error::Re
     let global = tx.pool.global();
     let mut answer = RolesService::resolve(global, sub).await?;
 
-    if let Some(instance_id) = tx.instance_id() {
+    // The per-workspace authz mode rides the wire (c8ad40e3 spec §3 — the
+    // contract string Bonyan's resolver consumes). ROOT-plane requests
+    // (no workspace context) serve the deployment default + provenance.
+    let (mode, mode_provenance) = if let Some(instance_id) = tx.instance_id() {
         // Call site 2 of the ONE walk (enforcement is call site 1).
         let walk = chain_memberships(&tx.pool, instance_id, sub).await;
+        let resolved_mode = resolve_mode_from_walk(&walk, instance_id);
 
         // The inherited leaf row — only when the leaf is not already
         // claimed by a direct row (a seat ON the leaf is direct; a seat on
@@ -692,7 +921,15 @@ pub async fn resolve_roles_wire(tx: &TenantState, sub: &str) -> crate::error::Re
                 });
             }
         }
-    }
+        resolved_mode
+    } else {
+        (
+            super::authz_mode::config().default_mode,
+            "root-plane deployment default".to_string(),
+        )
+    };
+    answer.authz_mode = mode.as_str().to_string();
+    let _ = mode_provenance; // the mode line is carried by the walk's own debug log
 
     Ok(answer)
 }
@@ -3233,4 +3470,78 @@ mod instance_type_create_tests {
     // directly (kept for parity with the IT-gate request shape).
     #[allow(dead_code)]
     fn _shape_parity(_r: AddTagRequest) {}
+}
+
+#[cfg(test)]
+mod authz_mode_tests {
+    //! The warn-once-per-TTL pin (c8ad40e3 spec §9): the default-mode
+    //! fallthrough warns ONCE per (workspace, TTL) — two in-TTL requests
+    /// produce exactly one warn; the mode resolution itself is stable.
+    use super::*;
+
+    #[test]
+    fn default_mode_warn_fires_once_per_ttl_window() {
+        let ws = format!("warn-once-{}", uuid::Uuid::new_v4());
+        let walk = ChainWalk::default();
+        let (m1, p1) = resolve_mode_from_walk(&walk, &ws);
+        let first = warn_once(&ws, "authz-mode-test", format!("test warn {ws}"));
+        let (m2, p2) = resolve_mode_from_walk(&walk, &ws);
+        let second = warn_once(&ws, "authz-mode-test", format!("test warn {ws}"));
+
+        assert!(first, "the first in-TTL warn fires");
+        assert!(!second, "the second in-TTL warn is suppressed (count==1)");
+        assert_eq!(m1, m2, "the resolution is stable across the window");
+        assert_eq!(p1, p2);
+        assert!(
+            p1.contains("deployment default"),
+            "the untagged provenance names the deployment default: {p1}"
+        );
+        assert_eq!(
+            m1,
+            super::super::authz_mode::config().default_mode,
+            "the untagged resolution IS the deployment default"
+        );
+    }
+
+    #[test]
+    fn unknown_value_warn_names_the_value() {
+        let ws = format!("warn-unknown-{}", uuid::Uuid::new_v4());
+        let mut walk = ChainWalk::default();
+        walk.authz_chain.push((
+            "asset-x".to_string(),
+            NodeAuthzTags {
+                authz_mode: Some("pdt-only".to_string()),
+                ..Default::default()
+            },
+        ));
+        let (mode, provenance) = resolve_mode_from_walk(&walk, &ws);
+        assert_eq!(
+            mode,
+            super::super::authz_mode::config().default_mode,
+            "an unknown value falls to the deployment default"
+        );
+        assert!(
+            provenance.contains("unknown authz_mode 'pdt-only'"),
+            "the provenance names the offending value: {provenance}"
+        );
+    }
+
+    #[test]
+    fn nearest_tag_wins_scan_order() {
+        let ws = format!("nearest-{}", uuid::Uuid::new_v4());
+        let mut walk = ChainWalk::default();
+        // Leaf first (no tag), then the ancestor (tagged pdt).
+        walk.authz_chain
+            .push(("leaf".to_string(), NodeAuthzTags::default()));
+        walk.authz_chain.push((
+            "ancestor".to_string(),
+            NodeAuthzTags {
+                authz_mode: Some("pdt".to_string()),
+                ..Default::default()
+            },
+        ));
+        let (mode, provenance) = resolve_mode_from_walk(&walk, &ws);
+        assert_eq!(mode, AuthzMode::PdtOnly);
+        assert!(provenance.contains("ancestor"), "{provenance}");
+    }
 }

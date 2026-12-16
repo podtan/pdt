@@ -77,6 +77,11 @@ pub struct RoleAnswer {
     /// enforcement and the wire answer identically for the same (sub,
     /// workspace)). NOT direct edges alone. Empty = no membership rows.
     pub membership: Vec<MembershipRoleRow>,
+    /// The per-workspace authorization mode governing this request's
+    /// workspace (c8ad40e3 spec §3 — the wire contract string
+    /// `idp|pdt|merge` Bonyan's resolver consumes). ROOT-plane requests
+    /// serve the deployment default.
+    pub authz_mode: String,
 }
 
 #[cfg(test)]

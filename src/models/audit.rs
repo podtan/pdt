@@ -23,6 +23,10 @@ pub enum AuditAction {
     RemoveMember,
     AdminBypass,
     Adopt,
+    /// The scope-guard LOG-mode event (c8ad40e3 spec §4): a platform-wide
+    /// grant attempt from a non-owning context, recorded — not refused
+    /// (the evidence leg for the flip decision).
+    ScopeGuardRefusal,
 }
 
 impl std::fmt::Display for AuditAction {
@@ -41,6 +45,7 @@ impl std::fmt::Display for AuditAction {
             AuditAction::RemoveMember => write!(f, "remove_member"),
             AuditAction::AdminBypass => write!(f, "admin_bypass"),
             AuditAction::Adopt => write!(f, "adopt"),
+            AuditAction::ScopeGuardRefusal => write!(f, "scope_guard_refusal"),
         }
     }
 }

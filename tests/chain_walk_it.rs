@@ -782,6 +782,7 @@ async fn prefilter_draws_the_conservative_superset_of_cedar_visible_rows() {
             admin_bypass: false,
             workspace_member: false,
             seat_workspaces: Vec::new(),
+            ..Default::default()
         },
     )
     .expect("non-admin caller gets a prefilter");
@@ -837,6 +838,7 @@ async fn prefilter_is_withdrawn_for_the_admin_arms() {
         admin_bypass: true,
         workspace_member: false,
         seat_workspaces: Vec::new(),
+        ..Default::default()
     };
     assert!(
         visibility_prefilter(&make_claims(SUB), &resolved).is_none(),
@@ -853,6 +855,7 @@ async fn prefilter_is_withdrawn_for_the_admin_arms() {
         admin_bypass: false,
         workspace_member: false,
         seat_workspaces: Vec::new(),
+        ..Default::default()
     };
     assert!(
         visibility_prefilter(&claims, &resolved).is_none(),
@@ -928,6 +931,7 @@ async fn staleness_probe_answers_over_the_caller_visible_superset() {
             admin_bypass: false,
             workspace_member: false,
             seat_workspaces: Vec::new(),
+            ..Default::default()
         },
     )
     .expect("prefilter");
@@ -1028,6 +1032,7 @@ async fn prefiltered_pass_is_a_subset_in_list_order() {
             admin_bypass: false,
             workspace_member: false,
             seat_workspaces: Vec::new(),
+            ..Default::default()
         },
     )
     .expect("prefilter");

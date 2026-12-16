@@ -746,6 +746,39 @@ pub async fn update_auth_context(
         }
     }
 
+    // The scope guard (c8ad40e3 §4): the band's owner_groups ENTRIES are
+    // grant surfaces. Workspace context = the request's instance; on the
+    // ROOT-plane (no instance header) a type=workspace target owns its own
+    // ws-<id>-* namespace (stamping a workspace's own band stays legal).
+    if let Some(entries) = &request.owner_groups {
+        if !entries.is_empty() {
+            let ws_ctx: Option<String> = match tx.instance_id() {
+                Some(ws) => Some(ws.to_string()),
+                None => {
+                    let asset = AssetService::get(tx.services(), &id).await?;
+                    let is_workspace = asset
+                        .tags
+                        .iter()
+                        .any(|t| t.category == "type" && t.value == "workspace");
+                    if is_workspace {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                }
+            };
+            crate::service::scope_guard::enforce_scope_guard(
+                Some(tx.services()),
+                &tx.pool,
+                ws_ctx.as_deref(),
+                &user.user_id,
+                "update_auth_context",
+                entries,
+            )
+            .await?;
+        }
+    }
+
     let asset = AssetService::update_auth_context(tx.services(), &id, request, user_id).await?;
     Ok(Json(asset))
 }

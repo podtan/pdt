@@ -68,6 +68,13 @@ pub enum ApiError {
     /// instead of 200-with-empty — zero-rows must mean zero-rows (365be03f).
     #[error("Auth degraded: token claims could not be verified")]
     AuthDegraded,
+
+    /// The platform-wide-group scope guard REFUSAL (c8ad40e3 spec §4):
+    /// a grant entry matching a platform-wide IdP group name form from a
+    /// non-owning workspace, guard=enforce — 422 loud, naming the group
+    /// + the owning-scope rule.
+    #[error("Scope guard refusal: {0}")]
+    ScopeGuardRefusal(String),
 }
 
 /// Error response format
@@ -155,6 +162,11 @@ impl IntoResponse for ApiError {
                     "A serialization error occurred".to_string(),
                 )
             }
+            ApiError::ScopeGuardRefusal(msg) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SCOPE_GUARD_REFUSAL",
+                msg.clone(),
+            ),
             ApiError::AuthDegraded => {
                 // Contract body, not the generic ErrorResponse envelope:
                 // callers (payam directory resolution et al.) key on

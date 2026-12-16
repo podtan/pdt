@@ -77,6 +77,18 @@ pub async fn create_group(
     Json(request): Json<CreateGroupRequest>,
 ) -> Result<Json<Group>> {
     require_group_manager(&tx, &user).await?;
+    // The scope guard (c8ad40e3 §4): the GROUP NAME is the grant surface —
+    // a platform-wide IdP group mirror may only be created by its owning
+    // workspace.
+    crate::service::scope_guard::enforce_scope_guard(
+        Some(tx.services()),
+        &tx.pool,
+        tx.instance_id(),
+        &user.user_id,
+        "create_group",
+        std::slice::from_ref(&request.name),
+    )
+    .await?;
     let group = GroupService::create(
         tx.services(),
         &request.name,
@@ -167,6 +179,20 @@ pub async fn add_group_member(
     Json(request): Json<AddGroupMemberRequest>,
 ) -> Result<Json<crate::models::GroupMember>> {
     require_group_manager(&tx, &user).await?;
+    // The scope guard (c8ad40e3 §4): the TARGET GROUP's name is the grant
+    // surface — widening a platform-wide mirror group from a non-owning
+    // workspace is the same refusal class as creating one (covers mirrors
+    // that predate the guard).
+    let group = GroupService::get(tx.services(), &id).await?;
+    crate::service::scope_guard::enforce_scope_guard(
+        Some(tx.services()),
+        &tx.pool,
+        tx.instance_id(),
+        &user.user_id,
+        "add_group_member",
+        std::slice::from_ref(&group.name),
+    )
+    .await?;
     let member =
         GroupService::add_member(tx.services(), &id, &request.member_id, &user.user_id).await?;
     Ok(Json(member))

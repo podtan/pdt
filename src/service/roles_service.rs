@@ -92,6 +92,14 @@ impl RolesService {
             sub: sub.to_string(),
             global_role,
             membership,
+            // The base resolve has no workspace context — the deployment
+            // default. The WIRE resolver (resolve_roles_wire) overwrites
+            // this with the chain-resolved per-workspace mode (c8ad40e3
+            // §3); direct callers of resolve() keep the default form.
+            authz_mode: crate::cedar::authz_mode::config()
+                .default_mode
+                .as_str()
+                .to_string(),
         })
     }
 

@@ -11,6 +11,7 @@ pub mod group_service;
 pub mod prune_policy;
 pub mod relation_service;
 pub mod roles_service;
+pub mod scope_guard;
 mod search_service;
 
 pub use asset_service::guard_birth_auth_context;

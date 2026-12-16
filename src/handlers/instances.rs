@@ -309,6 +309,21 @@ pub async fn put_instance_default_band(
     Json(body): Json<WorkspaceDefaultBandBody>,
 ) -> crate::error::Result<Json<WorkspaceDefaultBandBody>> {
     require_platform_admin(&user)?;
+    // The scope guard (c8ad40e3 §4): the default band's owner_groups are
+    // grant surfaces for EVERY birth in the instance — the owning context
+    // is the band's target instance itself. The store handle for the LOG
+    // audit row resolves best-effort (a failed resolve degrades to
+    // warn-only; log mode refuses nothing).
+    let guard_services = manager.get_services(Some(&instance_id)).await.ok();
+    crate::service::scope_guard::enforce_scope_guard(
+        guard_services.as_ref(),
+        &manager,
+        Some(&instance_id),
+        &user.user_id,
+        "put_instance_default_band",
+        &body.owner_groups,
+    )
+    .await?;
     let band = crate::models::WorkspaceDefaultBand {
         visibility: body.visibility,
         owner_groups: body.owner_groups,

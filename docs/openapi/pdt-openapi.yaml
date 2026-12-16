@@ -1659,6 +1659,7 @@ components:
       - remove_member
       - admin_bypass
       - adopt
+      - scope_guard_refusal
     AuditEntry:
       type: object
       description: Audit log entry
@@ -2405,7 +2406,17 @@ components:
       - sub
       - global_role
       - membership
+      - authz_mode
       properties:
+        authz_mode:
+          type: string
+          description: 'The per-workspace authorization mode governing this request''s
+
+            workspace (c8ad40e3 spec §3 — the wire contract string
+
+            `idp|pdt|merge` Bonyan''s resolver consumes). ROOT-plane requests
+
+            serve the deployment default.'
         global_role:
           type: string
           description: Platform-level role (admin | agent | user). Defaults to user.

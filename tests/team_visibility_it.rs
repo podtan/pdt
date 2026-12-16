@@ -716,6 +716,7 @@ async fn prefilter_team_pass_all_keeps_team_rows_for_members_only() {
             admin_bypass: false,
             workspace_member: true,
             seat_workspaces: Vec::new(),
+            ..Default::default()
         },
     )
     .expect("member prefilter");
@@ -740,6 +741,7 @@ async fn prefilter_team_pass_all_keeps_team_rows_for_members_only() {
             admin_bypass: false,
             workspace_member: false,
             seat_workspaces: Vec::new(),
+            ..Default::default()
         },
     )
     .expect("non-member prefilter");
