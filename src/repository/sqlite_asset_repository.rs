@@ -91,8 +91,16 @@ impl SqliteAssetRepository {
     ///   2. `visibility IN ('public','org')` — the public/org permits;
     ///   3. `created_by = :sub` — the ownership permit has NO visibility
     ///      condition (the creator sees the row under every visibility);
-    ///   4. `owner_groups` overlaps the caller's team-match keys — the
-    ///      team permit (groups ∪ sub ∪ spn keys, entity.rs);
+    ///     4. `owner_groups` overlaps the caller's team-match keys — the
+    ///      team permit (groups ∪ sub ∪ spn keys, entity.rs) — probed via
+    ///      the `asset_owner_groups` side table (migration 004, the
+    ///      tags-pattern semi-join; the per-row `json_each(a.owner_groups)`
+    ///      TVF it replaced is structurally unindexable and WAS the
+    ///      abfe48c6 slow-statement family). The base-row
+    ///      `json_valid` guard stays: side-table drift (a derived-data
+    ///      class, efc67d06's) can only DROP a row from the prefiltered
+    ///      pass, never widen it — the conservative contract holds under
+    ///      drift in either direction.
     ///   5. (LEG 3, da08eead) `visibility = 'team'` when the caller is a
     ///      WORKSPACE MEMBER of the instance chain (`team_pass_all`) — the
     ///      team-visibility BASE arm (visibility=team = the workspace
@@ -105,15 +113,17 @@ impl SqliteAssetRepository {
     /// malformed owner_groups blob (hydrate treats those as empty; the
     /// prefilter neither crashes nor widens on them). Bindings, in clause
     /// order: sub, keys-JSON.
-    fn push_visibility_prefilter(
+    #[doc(hidden)]
+    pub fn push_visibility_prefilter(
         query_str: &mut String,
         _prefilter: &crate::repository::traits::VisibilityPrefilter,
     ) {
         query_str.push_str(
             " AND (a.visibility IS NULL OR a.visibility IN ('public','org') OR a.created_by = ? \
              OR (a.owner_groups IS NOT NULL AND json_valid(a.owner_groups) \
-             AND EXISTS (SELECT 1 FROM json_each(a.owner_groups) je \
-             WHERE je.value IN (SELECT value FROM json_each(?))))",
+             AND EXISTS (SELECT 1 FROM asset_owner_groups aog \
+             WHERE aog.asset_id = a.id \
+             AND aog.group_value IN (SELECT value FROM json_each(?))))",
         );
         // LEG 3 base arm: team rows survive the SQL pass for workspace
         // members (the bindings above are unchanged — this arm binds

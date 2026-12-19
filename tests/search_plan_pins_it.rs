@@ -70,6 +70,7 @@ async fn migrated_pool() -> sqlx::sqlite::SqlitePool {
         include_str!("../migrations/sqlite/001_initial.sql"),
         include_str!("../migrations/sqlite/002_groups.sql"),
         include_str!("../migrations/sqlite/003_assets_listing_sort_index.sql"),
+        include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql"),
     ] {
         sqlx::raw_sql(m)
             .execute(&pool)
@@ -291,6 +292,7 @@ async fn sqlite_services() -> Services {
         include_str!("../migrations/sqlite/001_initial.sql"),
         include_str!("../migrations/sqlite/002_groups.sql"),
         include_str!("../migrations/sqlite/003_assets_listing_sort_index.sql"),
+        include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql"),
     ] {
         sqlx::raw_sql(m)
             .execute(&pool)

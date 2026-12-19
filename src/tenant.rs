@@ -349,6 +349,12 @@ impl TenantPoolManager {
             .execute(&pool)
             .await
             .context("Failed to run instance listing-sort index migration (003)")?;
+        let owner_groups_sql =
+            include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql");
+        sqlx::raw_sql(owner_groups_sql)
+            .execute(&pool)
+            .await
+            .context("Failed to run instance owner-groups side-table migration (004)")?;
 
         // Rebuild FTS index
         sqlx::raw_sql("INSERT INTO assets_fts(assets_fts) VALUES('rebuild');")
@@ -817,6 +823,12 @@ mod tests {
                 .unwrap();
             let migration_sql = include_str!("../migrations/sqlite/001_initial.sql");
             sqlx::raw_sql(migration_sql).execute(&pool).await.unwrap();
+            let owner_groups_sql =
+                include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql");
+            sqlx::raw_sql(owner_groups_sql)
+                .execute(&pool)
+                .await
+                .unwrap();
             let groups_sql = include_str!("../migrations/sqlite/002_groups.sql");
             sqlx::raw_sql(groups_sql).execute(&pool).await.unwrap();
 

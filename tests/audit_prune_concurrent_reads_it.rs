@@ -53,6 +53,12 @@ async fn instance_shape_services(
         .execute(&pool)
         .await
         .expect("migrations");
+    let owner_groups_sql =
+        include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql");
+    sqlx::raw_sql(owner_groups_sql)
+        .execute(&pool)
+        .await
+        .expect("failed to run owner-groups side-table migration (004)");
 
     let services = Services::from_repositories(
         SqliteAssetRepository::new(pool.clone()),

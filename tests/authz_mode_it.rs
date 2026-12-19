@@ -118,6 +118,12 @@ async fn setup_sqlite() -> SqlitePool {
         .execute(&pool)
         .await
         .expect("failed to run migrations");
+    let owner_groups_sql =
+        include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql");
+    sqlx::raw_sql(owner_groups_sql)
+        .execute(&pool)
+        .await
+        .expect("failed to run owner-groups side-table migration (004)");
     let groups_sql = include_str!("../migrations/sqlite/002_groups.sql");
     sqlx::raw_sql(groups_sql)
         .execute(&pool)
