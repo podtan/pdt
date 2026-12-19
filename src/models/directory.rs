@@ -50,6 +50,26 @@ pub struct UpsertDirectoryRequest {
     pub role: Option<String>,
 }
 
+/// The administer-gated resolve answer (e6aaacf0 cure, ADD549 ruling) —
+/// identifiers ONLY, never content. `asset_id` is the membership-write
+/// bridge: the user/agent asset carrying the entry's principal uuid as its
+/// `sub` tag. `None` when the principal is known to the directory but has
+/// no user/agent asset yet (the not-yet-logged-in stub case — the caller
+/// decides, with the principal uuid already honest).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DirectoryResolveAnswer {
+    /// The principal uuid the query resolved to.
+    pub principal_uuid: String,
+    /// Display name (the entry's honest name; absent when none is known —
+    /// never a fake name).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The user/agent asset id bridged via the `sub` tag — the target a
+    /// membership relation writes to. Absent when no such asset exists yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+}
+
 #[cfg(test)]
 mod directory_tests {
     use super::*;

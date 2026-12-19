@@ -192,6 +192,13 @@ pub fn build_router(
         )
         // Directory name-map (4474a038) — uuid → {name, kind, email/role}
         .route("/api/directory", get(handlers::directory::list_directory))
+        // The administer-gated resolve (e6aaacf0 cure, ADD549) — the STATIC
+        // segment outranks the {uuid} param in matchit, so `resolve` never
+        // shadows a uuid lookup and vice versa.
+        .route(
+            "/api/directory/resolve",
+            get(handlers::directory::resolve_directory),
+        )
         .route(
             "/api/directory/{uuid}",
             get(handlers::directory::get_directory_entry),

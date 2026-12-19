@@ -23,13 +23,13 @@
                 "tags": [
                     "assets"
                 ],
-                "summary": "List assets with pagination\nAuth-degraded requests (enrichment failed → zero-attribute principal) answer\n503 auth_degraded instead of a lying 200-with-empty (issue 365be03f).",
+                "summary": "List assets with pagination\nAuth-degraded requests (enrichment failed \u2192 zero-attribute principal) answer\n503 auth_degraded instead of a lying 200-with-empty (issue 365be03f).",
                 "operationId": "list_assets",
                 "parameters": [
                     {
                         "name": "limit",
                         "in": "query",
-                        "description": "Page size — server-side default: 20 (page 1 = the 20 newest by\nsort order; follow next_cursor for more). Server-side maximum:\n200 (MAX_PAGE_LIMIT — larger values clamp; LEG 2 bounded pages,\nissue 787505b7). Documented in the spec (issue b040d645 (d)).",
+                        "description": "Page size \u2014 server-side default: 20 (page 1 = the 20 newest by\nsort order; follow next_cursor for more). Server-side maximum:\n200 (MAX_PAGE_LIMIT \u2014 larger values clamp; LEG 2 bounded pages,\nissue 787505b7). Documented in the spec (issue b040d645 (d)).",
                         "required": false,
                         "schema": {
                             "type": "integer",
@@ -85,7 +85,7 @@
                         }
                     },
                     "503": {
-                        "description": "Auth degraded — token claims could not be verified; body {error: auth_degraded, retryable: true}. Retry after re-authentication."
+                        "description": "Auth degraded \u2014 token claims could not be verified; body {error: auth_degraded, retryable: true}. Retry after re-authentication."
                     }
                 }
             },
@@ -231,8 +231,8 @@
                 "tags": [
                     "assets"
                 ],
-                "summary": "ADOPT an asset with a SPECIFIED id (same-uuid materialization — CPO\nruling 6d86ee70, the Path A adopt's first-class path).",
-                "description": "Custody: PLATFORM-ADMIN only (role=admin) — an adopt is a\nrestore-with-custody, not a birth. Duplicate-barred (409 if the uuid\nexists live or soft-deleted). Provenance REQUIRED (400 if absent) —\nthe call names the banked source. Audited ATOMICALLY with the\nmaterialization: a failed audit write denies the adopt.",
+                "summary": "ADOPT an asset with a SPECIFIED id (same-uuid materialization \u2014 CPO\nruling 6d86ee70, the Path A adopt's first-class path).",
+                "description": "Custody: PLATFORM-ADMIN only (role=admin) \u2014 an adopt is a\nrestore-with-custody, not a birth. Duplicate-barred (409 if the uuid\nexists live or soft-deleted). Provenance REQUIRED (400 if absent) \u2014\nthe call names the banked source. Audited ATOMICALLY with the\nmaterialization: a failed audit write denies the adopt.",
                 "operationId": "adopt_asset",
                 "parameters": [
                     {
@@ -377,7 +377,7 @@
                     "audit"
                 ],
                 "summary": "Get history for a specific asset",
-                "description": "View-gated (leg 2): the exact `get_asset` gate — history content\nfollows the asset's View boundary; a caller 403'd on the asset is 403\nhere too.",
+                "description": "View-gated (leg 2): the exact `get_asset` gate \u2014 history content\nfollows the asset's View boundary; a caller 403'd on the asset is 403\nhere too.",
                 "operationId": "get_asset_history",
                 "parameters": [
                     {
@@ -427,7 +427,7 @@
                 "tags": [
                     "assets"
                 ],
-                "summary": "Merge metadata keys into an asset — the delta-write surface (issue\na5daf31d). UPSERT per key, never a full-map replace: the keys the caller\ndoes not send are untouched, so a concurrent writer's keys survive. The\nruntime state report (observed_state + last_synced_at) is the first\nconsumer — its heartbeat must never clobber a concurrent profile edit.",
+                "summary": "Merge metadata keys into an asset \u2014 the delta-write surface (issue\na5daf31d). UPSERT per key, never a full-map replace: the keys the caller\ndoes not send are untouched, so a concurrent writer's keys survive. The\nruntime state report (observed_state + last_synced_at) is the first\nconsumer \u2014 its heartbeat must never clobber a concurrent profile edit.",
                 "operationId": "merge_asset_metadata",
                 "parameters": [
                     {
@@ -624,7 +624,7 @@
                     {
                         "name": "entity_id",
                         "in": "query",
-                        "description": "Entity/asset id filter. The `asset_id` spelling is an ACCEPTED\nalias (issue 1aac2ff7: the MCP surface advertises `asset_id`; the\npre-cure handler bound only `entity_id`, so the advertised filter\nwas silently dropped and the serve degraded to unfiltered\nnewest-first — the advertised-but-dead class).",
+                        "description": "Entity/asset id filter. The `asset_id` spelling is an ACCEPTED\nalias (issue 1aac2ff7: the MCP surface advertises `asset_id`; the\npre-cure handler bound only `entity_id`, so the advertised filter\nwas silently dropped and the serve degraded to unfiltered\nnewest-first \u2014 the advertised-but-dead class).",
                         "required": false,
                         "schema": {
                             "type": "string"
@@ -641,7 +641,7 @@
                     {
                         "name": "action",
                         "in": "query",
-                        "description": "Action filter (issue 1aac2ff7: advertised-but-dead on the MCP\nsurface). Validated against the AuditAction enum — an unknown\nvalue is a 400, never a silent unfiltered serve.",
+                        "description": "Action filter (issue 1aac2ff7: advertised-but-dead on the MCP\nsurface). Validated against the AuditAction enum \u2014 an unknown\nvalue is a 400, never a silent unfiltered serve.",
                         "required": false,
                         "schema": {
                             "type": "string"
@@ -965,6 +965,47 @@
                 }
             }
         },
+        "/api/directory/resolve": {
+            "get": {
+                "tags": [
+                    "directory"
+                ],
+                "summary": "Resolve a directory entry by free query \u2014 ADMINISTER-GATED (e6aaacf0\ncure, ADD549 ruling). Returns identifiers ONLY ({principal_uuid,\ndisplay_name?, asset_id?}) \u2014 never content. The gate: global admin OR\nany owner/ws_admin seat from the roles wire; a plain member 403s.",
+                "operationId": "resolve_directory",
+                "parameters": [
+                    {
+                        "name": "q",
+                        "in": "query",
+                        "description": "Free query: an email, a username/display name, or a principal uuid.",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Resolved \u2014 identifiers only (principal_uuid, display_name?, asset_id?)",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/DirectoryResolveAnswer"
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Empty q"
+                    },
+                    "403": {
+                        "description": "Caller is not admin/owner/ws_admin (fail-closed)"
+                    },
+                    "404": {
+                        "description": "Loud unresolved marker \u2014 no directory entry matches q (never a guess)"
+                    }
+                }
+            }
+        },
         "/api/directory/{uuid}": {
             "get": {
                 "tags": [
@@ -995,7 +1036,7 @@
                         }
                     },
                     "404": {
-                        "description": "Loud unresolved marker — no directory entry for this uuid (never fake names)"
+                        "description": "Loud unresolved marker \u2014 no directory entry for this uuid (never fake names)"
                     }
                 }
             },
@@ -1110,7 +1151,7 @@
                 "tags": [
                     "groups"
                 ],
-                "summary": "Resolve a principal's group NAMES at read time (the Phase 1b surface —\nnames, not IDs; the cedar evaluator merges these into effective_groups).",
+                "summary": "Resolve a principal's group NAMES at read time (the Phase 1b surface \u2014\nnames, not IDs; the cedar evaluator merges these into effective_groups).",
                 "operationId": "resolve_member_groups",
                 "parameters": [
                     {
@@ -1351,7 +1392,7 @@
                 "tags": [
                     "instances"
                 ],
-                "summary": "Per-instance store sizes — the FILESYSTEM inventory (read-only stat\nwalk), not the lazy pool state: idle nested leaves are invisible to\n/api/instances (d2a4e0ca) but their bands still hold data the\ninventory-guard must watch (the b19929a4 hot-store class). Read-only\nby construction — performs zero writes, opens zero pools.",
+                "summary": "Per-instance store sizes \u2014 the FILESYSTEM inventory (read-only stat\nwalk), not the lazy pool state: idle nested leaves are invisible to\n/api/instances (d2a4e0ca) but their bands still hold data the\ninventory-guard must watch (the b19929a4 hot-store class). Read-only\nby construction \u2014 performs zero writes, opens zero pools.",
                 "operationId": "list_instance_sizes",
                 "responses": {
                     "200": {
@@ -1431,7 +1472,7 @@
                 "tags": [
                     "instances"
                 ],
-                "summary": "Read the workspace default band for an instance (admin-gated read-back\nfor verify flows). 404 when unconfigured — an absent config IS the\nunconfigured state (the ruled honest-private semantics stand).",
+                "summary": "Read the workspace default band for an instance (admin-gated read-back\nfor verify flows). 404 when unconfigured \u2014 an absent config IS the\nunconfigured state (the ruled honest-private semantics stand).",
                 "operationId": "get_instance_default_band",
                 "parameters": [
                     {
@@ -1467,7 +1508,7 @@
                 "tags": [
                     "instances"
                 ],
-                "summary": "Configure the workspace default band for an instance (ca989667 guard 3 —\nthe EXPLICIT per-workspace admin action). Validates the band shape\n(team + non-empty cohort), requires the instance to be provisioned, and\nwrites the store-side config atomically. Takes effect on the NEXT\nband-less collaboration create; existing rows are never touched.",
+                "summary": "Configure the workspace default band for an instance (ca989667 guard 3 \u2014\nthe EXPLICIT per-workspace admin action). Validates the band shape\n(team + non-empty cohort), requires the instance to be provisioned, and\nwrites the store-side config atomically. Takes effect on the NEXT\nband-less collaboration create; existing rows are never touched.",
                 "operationId": "put_instance_default_band",
                 "parameters": [
                     {
@@ -1610,7 +1651,7 @@
                 "tags": [
                     "maintenance"
                 ],
-                "summary": "Audit-entries retention prune — ARCHIVE-THEN-DELETE (issue 2c71e4e6).\nThe audit_entries table is the record of record: rows older than the\nwindow are exported to a dated JSONL archive with row-count verify\nFIRST, then deleted — no silent deletes. Same fail-closed gates as the\nasset prune.",
+                "summary": "Audit-entries retention prune \u2014 ARCHIVE-THEN-DELETE (issue 2c71e4e6).\nThe audit_entries table is the record of record: rows older than the\nwindow are exported to a dated JSONL archive with row-count verify\nFIRST, then deleted \u2014 no silent deletes. Same fail-closed gates as the\nasset prune.",
                 "operationId": "audit_prune",
                 "requestBody": {
                     "content": {
@@ -1641,7 +1682,7 @@
                 "operationId": "backfill",
                 "responses": {
                     "200": {
-                        "description": "Backfill summary (idempotent — re-runs clean)"
+                        "description": "Backfill summary (idempotent \u2014 re-runs clean)"
                     },
                     "403": {
                         "description": "Requires role=admin (fail-closed)"
@@ -1654,7 +1695,7 @@
                 "tags": [
                     "maintenance"
                 ],
-                "summary": "Retention prune — class filter + age window + dry-run mode.",
+                "summary": "Retention prune \u2014 class filter + age window + dry-run mode.",
                 "operationId": "prune",
                 "requestBody": {
                     "content": {
@@ -1681,8 +1722,8 @@
                 "tags": [
                     "maintenance"
                 ],
-                "summary": "Search-index reconcile — drift report (dry-run) or repair (execute).",
-                "description": "The FTS index is DERIVED data keyed by assets.rowid; the assets table\nis the truth. This operation reports where the two disagree (orphaned\nindex rowids / unindexed live rows) and repairs by the full rebuild —\nthe same command the boot path runs. Admin-gated like every\nmaintenance route; the rebuild is safe (derived data only) but heavy,\nso dry_run defaults the caller to read-only.",
+                "summary": "Search-index reconcile \u2014 drift report (dry-run) or repair (execute).",
+                "description": "The FTS index is DERIVED data keyed by assets.rowid; the assets table\nis the truth. This operation reports where the two disagree (orphaned\nindex rowids / unindexed live rows) and repairs by the full rebuild \u2014\nthe same command the boot path runs. Admin-gated like every\nmaintenance route; the rebuild is safe (derived data only) but heavy,\nso dry_run defaults the caller to read-only.",
                 "operationId": "reconcile",
                 "requestBody": {
                     "content": {
@@ -1804,7 +1845,7 @@
                 "tags": [
                     "roles"
                 ],
-                "summary": "Resolve roles for a sub — one lookup, both families (chain-resolved\nmembership per ADD488).",
+                "summary": "Resolve roles for a sub \u2014 one lookup, both families (chain-resolved\nmembership per ADD488).",
                 "operationId": "get_roles",
                 "parameters": [
                     {
@@ -1819,7 +1860,7 @@
                 ],
                 "responses": {
                     "200": {
-                        "description": "Role answer (both families; membership is CHAIN-RESOLVED incl. inherited leaf rows — not direct edges alone; empty membership + default global_role = authorize-nothing deny)",
+                        "description": "Role answer (both families; membership is CHAIN-RESOLVED incl. inherited leaf rows \u2014 not direct edges alone; empty membership + default global_role = authorize-nothing deny)",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -1832,7 +1873,7 @@
                         "description": "Empty sub"
                     },
                     "500": {
-                        "description": "Transport/DB failure — consumers fail closed"
+                        "description": "Transport/DB failure \u2014 consumers fail closed"
                     }
                 }
             }
@@ -1842,13 +1883,13 @@
                 "tags": [
                     "search"
                 ],
-                "summary": "Search assets — returns compact SearchResult by default, full Asset when full_content=true\nCedar filtering: assets the user cannot View are excluded from results.\nAuth-degraded requests (enrichment failed → zero-attribute principal) answer\n503 auth_degraded instead of a lying 200-with-empty (issue 365be03f).",
+                "summary": "Search assets \u2014 returns compact SearchResult by default, full Asset when full_content=true\nCedar filtering: assets the user cannot View are excluded from results.\nAuth-degraded requests (enrichment failed \u2192 zero-attribute principal) answer\n503 auth_degraded instead of a lying 200-with-empty (issue 365be03f).",
                 "operationId": "search",
                 "parameters": [
                     {
                         "name": "limit",
                         "in": "query",
-                        "description": "Page size — server-side default: 20 (page 1 = the 20 newest by\nupdated_at DESC; follow next_cursor for more). Server-side maximum:\n200 (MAX_PAGE_LIMIT — larger values clamp; LEG 2 bounded pages,\nissue 787505b7). Documented in the spec (issue b040d645 (d): the\ndefault was integrator-invisible).",
+                        "description": "Page size \u2014 server-side default: 20 (page 1 = the 20 newest by\nupdated_at DESC; follow next_cursor for more). Server-side maximum:\n200 (MAX_PAGE_LIMIT \u2014 larger values clamp; LEG 2 bounded pages,\nissue 787505b7). Documented in the spec (issue b040d645 (d): the\ndefault was integrator-invisible).",
                         "required": false,
                         "schema": {
                             "type": "integer",
@@ -1884,7 +1925,7 @@
                     {
                         "name": "tags",
                         "in": "query",
-                        "description": "Multiple tag filters. Every wire form is accepted (issues 12d3cb6a +\nb040d645 (c): serde_urlencoded has no sequence support — each value\narrives as ONE string, so `Vec<String>` 400'd on every form the\nbridge emitted): a JSON-array string (the bridge's lossless form,\n`tags=%5B%22a%22%2C%22b%22%5D`), a comma-separated string (the `tag`\nparam's documented convention, `tags=a,b`), or a true sequence.",
+                        "description": "Multiple tag filters. Every wire form is accepted (issues 12d3cb6a +\nb040d645 (c): serde_urlencoded has no sequence support \u2014 each value\narrives as ONE string, so `Vec<String>` 400'd on every form the\nbridge emitted): a JSON-array string (the bridge's lossless form,\n`tags=%5B%22a%22%2C%22b%22%5D`), a comma-separated string (the `tag`\nparam's documented convention, `tags=a,b`), or a true sequence.",
                         "required": false,
                         "schema": {
                             "type": "array",
@@ -1905,7 +1946,7 @@
                     {
                         "name": "snippet",
                         "in": "query",
-                        "description": "When false, SKIP the content-fetch phase entirely — compact results\ncarry no snippet field (issue 3fd2d848: callers that never render\nsnippets — payam's channel walks — were paying one content-blob read\nper visible row on every search). Default: true (snippets fetched\nfor the visible page).",
+                        "description": "When false, SKIP the content-fetch phase entirely \u2014 compact results\ncarry no snippet field (issue 3fd2d848: callers that never render\nsnippets \u2014 payam's channel walks \u2014 were paying one content-blob read\nper visible row on every search). Default: true (snippets fetched\nfor the visible page).",
                         "required": false,
                         "schema": {
                             "type": "boolean"
@@ -1914,7 +1955,7 @@
                     {
                         "name": "total",
                         "in": "query",
-                        "description": "When false, SKIP the O(matched) total pass — the response OMITS the\n`total` field entirely (honest absence: the count is never a guess,\nnever null-as-zero). For bounded-page callers that never read\n`total` (payam's walk branch, the fast-path enumerate, the census\ncounter read, the console's page-1): the pass fetched and\nbatch-Cedar-filtered the FULL match set on EVERY search (issue\n114616ac — paydar's page-1 measured 9,166 ms upstream on a 7,708-row\nbox; the >2 s slow-statement journal line was this pass hydrating\nthe match set). Default: true — the flag's absence keeps today's\nbehavior byte-identical (additive, wire-safe; payam adopts the flag\non the train after this ships).",
+                        "description": "When false, SKIP the O(matched) total pass \u2014 the response OMITS the\n`total` field entirely (honest absence: the count is never a guess,\nnever null-as-zero). For bounded-page callers that never read\n`total` (payam's walk branch, the fast-path enumerate, the census\ncounter read, the console's page-1): the pass fetched and\nbatch-Cedar-filtered the FULL match set on EVERY search (issue\n114616ac \u2014 paydar's page-1 measured 9,166 ms upstream on a 7,708-row\nbox; the >2 s slow-statement journal line was this pass hydrating\nthe match set). Default: true \u2014 the flag's absence keeps today's\nbehavior byte-identical (additive, wire-safe; payam adopts the flag\non the train after this ships).",
                         "required": false,
                         "schema": {
                             "type": "boolean"
@@ -1926,7 +1967,7 @@
                         "description": "Search results (compact SearchResult by default, full Asset when full_content=true)"
                     },
                     "503": {
-                        "description": "Auth degraded — token claims could not be verified; body {error: auth_degraded, retryable: true}. Retry after re-authentication."
+                        "description": "Auth degraded \u2014 token claims could not be verified; body {error: auth_degraded, retryable: true}. Retry after re-authentication."
                     }
                 }
             }
@@ -1936,7 +1977,7 @@
                 "tags": [
                     "search"
                 ],
-                "summary": "Staleness probe — ONE indexed aggregate: MAX(updated_at) + COUNT over\nthe caller-visible conservative superset matching the filter (LEG 2\nrider, payam store-access contract v1 §C.2, word b0ef60fb\n2026-12-08). The freshen-gate second input + step-1 cross-check: an\nindex compares its high-water mark against the store's\nmax(updated_at) without walking the set — the block-350 specimen (a\nword landing AFTER the index reconcile, invisible to both sweep and\nserve) is caught by exactly this comparison. Same visibility contract\nas the read planes: the probe answers over what the CALLER could see\n(the conservative prefilter — never the raw store), Degraded+empty\nrefuses 503 (the 365be03f contract), and an empty match set is the\nHONEST empty (count 0, max null) — never a lying absence.",
+                "summary": "Staleness probe \u2014 ONE indexed aggregate: MAX(updated_at) + COUNT over\nthe caller-visible conservative superset matching the filter (LEG 2\nrider, payam store-access contract v1 \u00a7C.2, word b0ef60fb\n2026-12-08). The freshen-gate second input + step-1 cross-check: an\nindex compares its high-water mark against the store's\nmax(updated_at) without walking the set \u2014 the block-350 specimen (a\nword landing AFTER the index reconcile, invisible to both sweep and\nserve) is caught by exactly this comparison. Same visibility contract\nas the read planes: the probe answers over what the CALLER could see\n(the conservative prefilter \u2014 never the raw store), Degraded+empty\nrefuses 503 (the 365be03f contract), and an empty match set is the\nHONEST empty (count 0, max null) \u2014 never a lying absence.",
                 "operationId": "staleness",
                 "parameters": [
                     {
@@ -1959,7 +2000,7 @@
                     {
                         "name": "tags",
                         "in": "query",
-                        "description": "Multiple tag filters — the same three wire forms as /api/search.",
+                        "description": "Multiple tag filters \u2014 the same three wire forms as /api/search.",
                         "required": false,
                         "schema": {
                             "type": "array",
@@ -1981,7 +2022,7 @@
                         }
                     },
                     "503": {
-                        "description": "Auth degraded — token claims could not be verified; body {error: auth_degraded, retryable: true}. Retry after re-authentication."
+                        "description": "Auth degraded \u2014 token claims could not be verified; body {error: auth_degraded, retryable: true}. Retry after re-authentication."
                     }
                 }
             }
@@ -2053,7 +2094,7 @@
             },
             "AdoptAssetRequest": {
                 "type": "object",
-                "description": "Request body: ADOPT an asset with a SPECIFIED id (same-uuid\nmaterialization — CPO ruling 6d86ee70, the Path A adopt's first-class\npath; replaces the barred direct-sqlite restore).\n\nAdditive: plain create keeps minting new uuids — this operation exists\nONLY for restoring a record whose uuid is locked elsewhere (the live\nstore holds zero copies; the row survives in a banked backup).\nDuplicate-barred at the repository layer (refuses loudly if the uuid\nexists live or soft-deleted). Provenance is REQUIRED — the call names\nthe banked source; it lands in the audit entry.",
+                "description": "Request body: ADOPT an asset with a SPECIFIED id (same-uuid\nmaterialization \u2014 CPO ruling 6d86ee70, the Path A adopt's first-class\npath; replaces the barred direct-sqlite restore).\n\nAdditive: plain create keeps minting new uuids \u2014 this operation exists\nONLY for restoring a record whose uuid is locked elsewhere (the live\nstore holds zero copies; the row survives in a banked backup).\nDuplicate-barred at the repository layer (refuses loudly if the uuid\nexists live or soft-deleted). Provenance is REQUIRED \u2014 the call names\nthe banked source; it lands in the audit entry.",
                 "required": [
                     "title",
                     "provenance"
@@ -2119,7 +2160,7 @@
                             },
                             {
                                 "$ref": "#/components/schemas/AuthContext",
-                                "description": "Cedar authorization context — when present, Cedar policies are enforced.\nWhen absent (grandfathered assets), access is open."
+                                "description": "Cedar authorization context \u2014 when present, Cedar policies are enforced.\nWhen absent (grandfathered assets), access is open."
                             }
                         ]
                     },
@@ -2225,7 +2266,7 @@
             },
             "AuditPruneRequest": {
                 "type": "object",
-                "description": "Audit-entries retention prune request (issue 2c71e4e6) — the policy\nlives in DATA (the audit_entries section of PDT_PRUNE_POLICY_PATH); the\nendpoint encodes only the mechanics.",
+                "description": "Audit-entries retention prune request (issue 2c71e4e6) \u2014 the policy\nlives in DATA (the audit_entries section of PDT_PRUNE_POLICY_PATH); the\nendpoint encodes only the mechanics.",
                 "required": [
                     "older_than_days",
                     "dry_run"
@@ -2233,12 +2274,12 @@
                 "properties": {
                     "dry_run": {
                         "type": "boolean",
-                        "description": "true = report the numbers only (zero writes). false = execute the\narchive-then-delete prune — REFUSED unless PDT_PRUNE_ENABLED is set\nAND the audit-entries class is policy-cleared (section present,\ndisposition archive_then_delete, window at/above the policy window)."
+                        "description": "true = report the numbers only (zero writes). false = execute the\narchive-then-delete prune \u2014 REFUSED unless PDT_PRUNE_ENABLED is set\nAND the audit-entries class is policy-cleared (section present,\ndisposition archive_then_delete, window at/above the policy window)."
                     },
                     "older_than_days": {
                         "type": "integer",
                         "format": "int32",
-                        "description": "Age window in days — audit entries older than this are candidates.",
+                        "description": "Age window in days \u2014 audit entries older than this are candidates.",
                         "minimum": 0
                     }
                 }
@@ -2353,7 +2394,7 @@
                             },
                             {
                                 "$ref": "#/components/schemas/AuthContext",
-                                "description": "Optional auth_context to set at creation time.\nGUARD (0e583f06): an omitted or empty band never stores — creates\ndefault to the caller's cohort band (visibility=\"team\" + caller's\ngroups), or \"private\" (creator-only, loud WARN) when the caller has\nno groups claim. Explicit non-empty visibility is honored as-is."
+                                "description": "Optional auth_context to set at creation time.\nGUARD (0e583f06): an omitted or empty band never stores \u2014 creates\ndefault to the caller's cohort band (visibility=\"team\" + caller's\ngroups), or \"private\" (creator-only, loud WARN) when the caller has\nno groups claim. Explicit non-empty visibility is honored as-is."
                             }
                         ]
                     },
@@ -2473,7 +2514,7 @@
                             "string",
                             "null"
                         ],
-                        "description": "Display name. `None` when no honest name is known — NEVER a fake name."
+                        "description": "Display name. `None` when no honest name is known \u2014 NEVER a fake name."
                     },
                     "role": {
                         "type": [
@@ -2485,6 +2526,33 @@
                     "uuid": {
                         "type": "string",
                         "description": "The principal uuid this entry resolves."
+                    }
+                }
+            },
+            "DirectoryResolveAnswer": {
+                "type": "object",
+                "description": "The administer-gated resolve answer (e6aaacf0 cure, ADD549 ruling) \u2014\nidentifiers ONLY, never content. `asset_id` is the membership-write\nbridge: the user/agent asset carrying the entry's principal uuid as its\n`sub` tag. `None` when the principal is known to the directory but has\nno user/agent asset yet (the not-yet-logged-in stub case \u2014 the caller\ndecides, with the principal uuid already honest).",
+                "required": [
+                    "principal_uuid"
+                ],
+                "properties": {
+                    "asset_id": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The user/agent asset id bridged via the `sub` tag \u2014 the target a\nmembership relation writes to. Absent when no such asset exists yet."
+                    },
+                    "display_name": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "Display name (the entry's honest name; absent when none is known \u2014\nnever a fake name)."
+                    },
+                    "principal_uuid": {
+                        "type": "string",
+                        "description": "The principal uuid the query resolved to."
                     }
                 }
             },
@@ -2538,7 +2606,7 @@
                     },
                     "name": {
                         "type": "string",
-                        "description": "Canonical group name — bands reference THIS (membership resolves,\nnot string forms)."
+                        "description": "Canonical group name \u2014 bands reference THIS (membership resolves,\nnot string forms)."
                     }
                 }
             },
@@ -2617,7 +2685,7 @@
             },
             "InstanceStoreSize": {
                 "type": "object",
-                "description": "A per-instance store-size row (the inventory-guard's growth watch —\nthe store owner reports its own sizes; paydar's dc33b060 ask).",
+                "description": "A per-instance store-size row (the inventory-guard's growth watch \u2014\nthe store owner reports its own sizes; paydar's dc33b060 ask).",
                 "required": [
                     "instance_id",
                     "store_bytes",
@@ -2670,7 +2738,7 @@
             },
             "MemberGroupsResponse": {
                 "type": "object",
-                "description": "Response: the groups a principal belongs to (read-time resolution\nsurface — names, not IDs).",
+                "description": "Response: the groups a principal belongs to (read-time resolution\nsurface \u2014 names, not IDs).",
                 "required": [
                     "member_id",
                     "groups"
@@ -2697,7 +2765,7 @@
                 "properties": {
                     "role": {
                         "type": "string",
-                        "description": "Opaque role string (owner | ws_admin | member) — consumers treat\nrole names opaquely (spec of record 2fea489c, shape decision)."
+                        "description": "Opaque role string (owner | ws_admin | member) \u2014 consumers treat\nrole names opaquely (spec of record 2fea489c, shape decision)."
                     },
                     "workspace_id": {
                         "type": "string"
@@ -2706,7 +2774,7 @@
             },
             "MergeMetadataRequest": {
                 "type": "object",
-                "description": "Request to MERGE metadata keys into an asset (issue a5daf31d) — upsert\nper key, never a full-map replace. The delta-write surface for writers\nthat own a few keys (the runtime state report owns observed_state +\nlast_synced_at); keys not in the request are untouched.",
+                "description": "Request to MERGE metadata keys into an asset (issue a5daf31d) \u2014 upsert\nper key, never a full-map replace. The delta-write surface for writers\nthat own a few keys (the runtime state report owns observed_state +\nlast_synced_at); keys not in the request are untouched.",
                 "required": [
                     "metadata"
                 ],
@@ -2751,7 +2819,7 @@
                                         },
                                         {
                                             "$ref": "#/components/schemas/AuthContext",
-                                            "description": "Cedar authorization context — when present, Cedar policies are enforced.\nWhen absent (grandfathered assets), access is open."
+                                            "description": "Cedar authorization context \u2014 when present, Cedar policies are enforced.\nWhen absent (grandfathered assets), access is open."
                                         }
                                     ]
                                 },
@@ -2813,7 +2881,7 @@
                             "null"
                         ],
                         "format": "int64",
-                        "description": "Absent (never null) when the caller opted out of the total pass via\n`total=false` (issue 114616ac) — the count is never a guess, and a\nmissing field cannot be misread as zero. Every caller that does not\nopt out keeps today's byte-identical `total: n`.",
+                        "description": "Absent (never null) when the caller opted out of the total pass via\n`total=false` (issue 114616ac) \u2014 the count is never a guess, and a\nmissing field cannot be misread as zero. Every caller that does not\nopt out keeps today's byte-identical `total: n`.",
                         "minimum": 0
                     }
                 }
@@ -2875,7 +2943,7 @@
                             "null"
                         ],
                         "format": "int64",
-                        "description": "Absent (never null) when the caller opted out of the total pass via\n`total=false` (issue 114616ac) — the count is never a guess, and a\nmissing field cannot be misread as zero. Every caller that does not\nopt out keeps today's byte-identical `total: n`.",
+                        "description": "Absent (never null) when the caller opted out of the total pass via\n`total=false` (issue 114616ac) \u2014 the count is never a guess, and a\nmissing field cannot be misread as zero. Every caller that does not\nopt out keeps today's byte-identical `total: n`.",
                         "minimum": 0
                     }
                 }
@@ -2954,7 +3022,7 @@
                             "null"
                         ],
                         "format": "int64",
-                        "description": "Absent (never null) when the caller opted out of the total pass via\n`total=false` (issue 114616ac) — the count is never a guess, and a\nmissing field cannot be misread as zero. Every caller that does not\nopt out keeps today's byte-identical `total: n`.",
+                        "description": "Absent (never null) when the caller opted out of the total pass via\n`total=false` (issue 114616ac) \u2014 the count is never a guess, and a\nmissing field cannot be misread as zero. Every caller that does not\nopt out keeps today's byte-identical `total: n`.",
                         "minimum": 0
                     }
                 }
@@ -2981,7 +3049,7 @@
             },
             "PruneRequest": {
                 "type": "object",
-                "description": "Retention prune request — the policy lives in DATA (the retention policy\nasset supplies these values at invocation time); the endpoint encodes\nonly the mechanics (data must not leak into code).",
+                "description": "Retention prune request \u2014 the policy lives in DATA (the retention policy\nasset supplies these values at invocation time); the endpoint encodes\nonly the mechanics (data must not leak into code).",
                 "required": [
                     "tag_category",
                     "tag_value",
@@ -2991,12 +3059,12 @@
                 "properties": {
                     "dry_run": {
                         "type": "boolean",
-                        "description": "true = report the numbers only (zero writes). false = execute the\nsoft-delete prune — REFUSED unless PDT_PRUNE_ENABLED is set AND the\nclass is policy-cleared (PDT_PRUNE_POLICY_PATH)."
+                        "description": "true = report the numbers only (zero writes). false = execute the\nsoft-delete prune \u2014 REFUSED unless PDT_PRUNE_ENABLED is set AND the\nclass is policy-cleared (PDT_PRUNE_POLICY_PATH)."
                     },
                     "older_than_days": {
                         "type": "integer",
                         "format": "int32",
-                        "description": "Age window in days — assets whose created_at is older are candidates.",
+                        "description": "Age window in days \u2014 assets whose created_at is older are candidates.",
                         "minimum": 0
                     },
                     "tag_category": {
@@ -3011,14 +3079,14 @@
             },
             "ReconcileRequest": {
                 "type": "object",
-                "description": "Search-index reconcile request — the refresh contract for the derived\nFTS index (the list-shows/GET-404 family: e410455a, 92b7a94e,\n49fe8037).",
+                "description": "Search-index reconcile request \u2014 the refresh contract for the derived\nFTS index (the list-shows/GET-404 family: e410455a, 92b7a94e,\n49fe8037).",
                 "required": [
                     "dry_run"
                 ],
                 "properties": {
                     "dry_run": {
                         "type": "boolean",
-                        "description": "true = report the drift only (zero writes). false = execute the\nfull FTS rebuild — derived data re-derived from the assets table\n(the truth); NO asset row is touched — then the post-repair state\nis reported (both drift classes must read 0)."
+                        "description": "true = report the drift only (zero writes). false = execute the\nfull FTS rebuild \u2014 derived data re-derived from the assets table\n(the truth); NO asset row is touched \u2014 then the post-repair state\nis reported (both drift classes must read 0)."
                     }
                 }
             },
@@ -3079,7 +3147,7 @@
             },
             "RoleAnswer": {
                 "type": "object",
-                "description": "Sub-keyed role answer — BOTH role families in ONE lookup (Bonyan rider\npoint 1, spec of record 2fea489c). pep caches the whole answer per sub.\n\nWire contract (rider point 2): a sub with zero roles — known or unknown —\nanswers 200 with the least-privilege defaults (authorize-nothing deny);\nonly transport/5xx is a hard error that pep fails closed on. The two\nstates stay distinguishable on the wire. No time-of-check data in the\nanswer (rider point 4 — TTL honesty).",
+                "description": "Sub-keyed role answer \u2014 BOTH role families in ONE lookup (Bonyan rider\npoint 1, spec of record 2fea489c). pep caches the whole answer per sub.\n\nWire contract (rider point 2): a sub with zero roles \u2014 known or unknown \u2014\nanswers 200 with the least-privilege defaults (authorize-nothing deny);\nonly transport/5xx is a hard error that pep fails closed on. The two\nstates stay distinguishable on the wire. No time-of-check data in the\nanswer (rider point 4 \u2014 TTL honesty).",
                 "required": [
                     "sub",
                     "global_role",
@@ -3089,7 +3157,7 @@
                 "properties": {
                     "authz_mode": {
                         "type": "string",
-                        "description": "The per-workspace authorization mode governing this request's\nworkspace (c8ad40e3 spec §3 — the wire contract string\n`idp|pdt|merge` Bonyan's resolver consumes). ROOT-plane requests\nserve the deployment default."
+                        "description": "The per-workspace authorization mode governing this request's\nworkspace (c8ad40e3 spec \u00a73 \u2014 the wire contract string\n`idp|pdt|merge` Bonyan's resolver consumes). ROOT-plane requests\nserve the deployment default."
                     },
                     "global_role": {
                         "type": "string",
@@ -3100,7 +3168,7 @@
                         "items": {
                             "$ref": "#/components/schemas/MembershipRoleRow"
                         },
-                        "description": "Per-workspace membership rows — CHAIN-RESOLVED (ADD488): the direct\nseat rows (has_access metadata + has_instance ownership, resolved\nfrom the GLOBAL seat store) PLUS the inherited leaf row when a seat\nsits anywhere on the request instance's chain (the PARITY leg:\nenforcement and the wire answer identically for the same (sub,\nworkspace)). NOT direct edges alone. Empty = no membership rows."
+                        "description": "Per-workspace membership rows \u2014 CHAIN-RESOLVED (ADD488): the direct\nseat rows (has_access metadata + has_instance ownership, resolved\nfrom the GLOBAL seat store) PLUS the inherited leaf row when a seat\nsits anywhere on the request instance's chain (the PARITY leg:\nenforcement and the wire answer identically for the same (sub,\nworkspace)). NOT direct edges alone. Empty = no membership rows."
                     },
                     "sub": {
                         "type": "string",
@@ -3110,7 +3178,7 @@
             },
             "SearchResult": {
                 "type": "object",
-                "description": "Compact search result — returned by /api/search by default",
+                "description": "Compact search result \u2014 returned by /api/search by default",
                 "required": [
                     "_id",
                     "title",
@@ -3125,7 +3193,7 @@
                     "created_at": {
                         "type": "string",
                         "format": "date-time",
-                        "description": "Birth-stamp — added v0.3.10 (fame bbb4882c): list consumers project\ncreated_at from search results; the compact shape previously dropped\nit, forcing downstream projections to fabricate updated_at into the\ncreated_at field."
+                        "description": "Birth-stamp \u2014 added v0.3.10 (fame bbb4882c): list consumers project\ncreated_at from search results; the compact shape previously dropped\nit, forcing downstream projections to fabricate updated_at into the\ncreated_at field."
                     },
                     "snippet": {
                         "type": [
@@ -3152,7 +3220,7 @@
             },
             "StalenessProbe": {
                 "type": "object",
-                "description": "One-query staleness aggregate (LEG 2 rider — payam store-access\ncontract v1 §C.2): MAX(updated_at) + COUNT over the caller-visible\nconservative superset matching the filter. `max_updated_at: None` with\n`count: 0` is the HONEST empty (an empty mailbox/probe scope is a real\nanswer, never a lying absence).",
+                "description": "One-query staleness aggregate (LEG 2 rider \u2014 payam store-access\ncontract v1 \u00a7C.2): MAX(updated_at) + COUNT over the caller-visible\nconservative superset matching the filter. `max_updated_at: None` with\n`count: 0` is the HONEST empty (an empty mailbox/probe scope is a real\nanswer, never a lying absence).",
                 "required": [
                     "count"
                 ],
@@ -3168,7 +3236,7 @@
                             "string",
                             "null"
                         ],
-                        "description": "The newest updated_at in the match set (RFC3339), or null when the\nset is empty — the index high-water mark's comparison input."
+                        "description": "The newest updated_at in the match set (RFC3339), or null when the\nset is empty \u2014 the index high-water mark's comparison input."
                     }
                 }
             },
@@ -3203,7 +3271,7 @@
             },
             "TagSummary": {
                 "type": "object",
-                "description": "Tag without internal metadata — suitable for list/search views",
+                "description": "Tag without internal metadata \u2014 suitable for list/search views",
                 "required": [
                     "category",
                     "value"
@@ -3375,7 +3443,7 @@
         },
         {
             "name": "directory",
-            "description": "Principal directory name-map (uuid → name/kind/email/role)"
+            "description": "Principal directory name-map (uuid \u2192 name/kind/email/role)"
         },
         {
             "name": "groups",

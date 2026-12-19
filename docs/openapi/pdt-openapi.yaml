@@ -691,6 +691,41 @@ paths:
       responses:
         '200':
           description: Directory entries (paginated)
+  /api/directory/resolve:
+    get:
+      tags:
+      - directory
+      summary: 'Resolve a directory entry by free query — ADMINISTER-GATED (e6aaacf0
+
+        cure, ADD549 ruling). Returns identifiers ONLY ({principal_uuid,
+
+        display_name?, asset_id?}) — never content. The gate: global admin OR
+
+        any owner/ws_admin seat from the roles wire; a plain member 403s.'
+      operationId: resolve_directory
+      parameters:
+      - name: q
+        in: query
+        description: 'Free query: an email, a username/display name, or a principal
+          uuid.'
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Resolved — identifiers only (principal_uuid, display_name?,
+            asset_id?)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DirectoryResolveAnswer'
+        '400':
+          description: Empty q
+        '403':
+          description: Caller is not admin/owner/ws_admin (fail-closed)
+        '404':
+          description: Loud unresolved marker — no directory entry matches q (never
+            a guess)
   /api/directory/{uuid}:
     get:
       tags:
@@ -1899,6 +1934,42 @@ components:
         uuid:
           type: string
           description: The principal uuid this entry resolves.
+    DirectoryResolveAnswer:
+      type: object
+      description: 'The administer-gated resolve answer (e6aaacf0 cure, ADD549 ruling)
+        —
+
+        identifiers ONLY, never content. `asset_id` is the membership-write
+
+        bridge: the user/agent asset carrying the entry''s principal uuid as its
+
+        `sub` tag. `None` when the principal is known to the directory but has
+
+        no user/agent asset yet (the not-yet-logged-in stub case — the caller
+
+        decides, with the principal uuid already honest).'
+      required:
+      - principal_uuid
+      properties:
+        asset_id:
+          type:
+          - string
+          - 'null'
+          description: 'The user/agent asset id bridged via the `sub` tag — the target
+            a
+
+            membership relation writes to. Absent when no such asset exists yet.'
+        display_name:
+          type:
+          - string
+          - 'null'
+          description: 'Display name (the entry''s honest name; absent when none is
+            known —
+
+            never a fake name).'
+        principal_uuid:
+          type: string
+          description: The principal uuid the query resolved to.
     GraphNode:
       type: object
       description: Node in the relationship graph
