@@ -42,6 +42,15 @@ pub struct VisibilityPrefilter {
     /// the owner_groups overlap (Cedar stays the authority; the prefilter
     /// may keep extra rows, never drop a visible one).
     pub team_pass_all: bool,
+    /// ADD556 member arm (the workspace-share law): the workspace ids the
+    /// caller holds a SEAT on (the tocpi member-management form, resolved
+    /// on every evaluation). Rows TAGGED `workspace=<one of these>` are
+    /// potentially visible through the member arm (a member of W Views
+    /// W's OWN children) — the SQL pass must keep them or the lying-empty
+    /// survives in listings for band-carrying children (born-empty rows
+    /// ride the grandfathered arm only when visibility IS NULL — the
+    /// born-empty '' form does NOT). Cedar stays the authority.
+    pub member_workspaces: Vec<String>,
 }
 
 /// Repository for asset operations.

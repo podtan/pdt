@@ -107,6 +107,34 @@ permit(
     && principal.workspace_member == true
 };
 
+// ─── The ADD556 member arm (the workspace-share law, CPO work order
+// 2026-12-20, owner-live): MEMBERSHIP ON A WORKSPACE CARRIES VIEW ON THAT
+// WORKSPACE'S OWN CONTENTS — derived from the membership row AT READ
+// TIME, never per-asset retrofits, never per-member stamps. The child's
+// owning workspace is the `workspace` tag its birth stamped (tocpi
+// company/payam/thq births); the caller's member-workspace set is the
+// SEAT set resolved on every evaluation (resolve_instance_authz_chained —
+// the tocpi member-management form, headerless included). Exact
+// per-workspace match (contains on the tag value) — a member of W sees
+// W's children only, NEVER across workspaces; an untagged asset is inert
+// (resource has workspace fails). VIEW ONLY (the team-arm precedent:
+// Edit keeps the band arms + creator ownership — a member-wide Edit arm
+// is a widening the order does not name). The born-empty protection
+// remains for assets OUTSIDE membership reach: an untagged or
+// non-member-reached born-empty row admits nobody new. The
+// platform-internal estate keeps its existing governance: the SEAT form
+// only feeds member_workspaces (team rows never do — a per-class
+// exception is a ruling ask, no improvisation).
+permit(
+    principal,
+    action == Action::"View",
+    resource
+) when {
+    resource has workspace
+    && principal has member_workspaces
+    && principal.member_workspaces.contains(resource.workspace)
+};
+
 // Team visibility: users in owner_groups can view team-scoped assets.
 // Sub/SPN-keyed arm (CPO ruling eda88e15, 2026-10-23): a byte-exact
 // principal-sub (or SPN) match in owner_groups grants access independent

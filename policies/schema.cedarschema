@@ -20,6 +20,14 @@ entity User = {
     // seat in the ROOT store scoped to the chain) — resolved AT READ TIME
     // by resolve_instance_authz_chained, never from token claims.
     workspace_member?: Bool,
+    // ADD556 member arm (the workspace-share law, CPO work order
+    // 2026-12-20): the workspace ids the caller holds a SEAT on (the
+    // tocpi member-management form — has_access/has_instance rows in the
+    // ROOT store, resolved on every evaluation). Feeds the member arm:
+    // a member of W Views W's OWN children (assets tagged workspace=W).
+    // Set always (empty = inert); the team-row form deliberately stays
+    // out — the estate keeps its existing governance (ruling constraint).
+    member_workspaces?: Set<String>,
 };
 
 entity Asset = {
@@ -29,6 +37,11 @@ entity Asset = {
     owner_groups?: Set<String>,
     status?: String,
     asset_type?: String,
+    // ADD556 member arm: the child's OWNING WORKSPACE — the `workspace`
+    // tag the birth stamps write (tocpi company/payam/thq births).
+    // Feeds the member arm: a member of W Views W's OWN children. Absent
+    // when untagged (the arm is inert — exact per-workspace match).
+    workspace?: String,
 };
 
 action View, Create, Edit, Delete, Tag, Relate appliesTo {

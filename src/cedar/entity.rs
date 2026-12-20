@@ -70,6 +70,20 @@ pub fn asset_to_cedar_entity(asset: &Asset) -> Entity {
             RestrictedExpression::new_string(t.value.clone()),
         );
     }
+    // ADD556 member arm (the workspace-share law, CPO work order
+    // 2026-12-20): the child's OWNING WORKSPACE — the `workspace` tag the
+    // birth stamps write (tocpi company instances.rs / payam root / thq
+    // leaf births). Feeds the member arm in rbac.cedar: a workspace
+    // member Views the workspace's OWN children, derived at read time —
+    // never per-asset retrofits. Absent when the asset carries no
+    // workspace tag (the arm is inert — exact per-workspace match,
+    // never-across by construction).
+    if let Some(t) = asset.tags.iter().find(|t| t.category == "workspace") {
+        attrs.insert(
+            "workspace".to_string(),
+            RestrictedExpression::new_string(t.value.clone()),
+        );
+    }
     // Note: priority NOT included — it's task management, not access control
 
     let parents: HashSet<EntityUid> = HashSet::new();
@@ -105,11 +119,12 @@ pub fn user_to_cedar_principal(claims: &JwtClaims) -> Entity {
 /// here (the band references the group name; the principal's membership
 /// resolves from the group_members tables, not from a token-claim string).
 pub fn user_to_cedar_principal_with_groups(claims: &JwtClaims, pdt_groups: &[String]) -> Entity {
-    user_to_cedar_principal_with_membership(claims, pdt_groups, false)
+    user_to_cedar_principal_with_membership(claims, pdt_groups, false, &[])
 }
 
 /// Build a Cedar principal `Entity` with MERGED effective groups AND the
-/// LEG 3 workspace-member flag (workstream da08eead).
+/// LEG 3 workspace-member flag (workstream da08eead) AND the ADD556
+/// member-workspace set (the workspace-share law).
 ///
 /// `workspace_member` = the caller holds a membership row in the asset's
 /// instance chain — resolved AT READ TIME by
@@ -120,10 +135,22 @@ pub fn user_to_cedar_principal_with_groups(claims: &JwtClaims, pdt_groups: &[Str
 /// workspace member set; bands (owner_groups) are additive overrides.
 /// Fail-closed: resolution failure resolves false and the base arm is
 /// inert — the band arms still apply.
+///
+/// `member_workspaces` = the workspace ids the caller holds a SEAT on
+/// (the tocpi member-management form — has_access/has_instance rows in
+/// the ROOT store, resolved on EVERY evaluation headerless included,
+/// c262f978). Feeds the ADD556 member arm: a member of W Views W's OWN
+/// children (assets tagged `workspace=W`). The SEAT form only — the
+/// team-row (group_members) form deliberately stays OUT of this set: the
+/// platform-internal estate keeps its existing governance (the ADD556
+/// order's constraint; a widening there is a ruling ask, not a default).
+/// Set ALWAYS (deterministic entity bytes — the batched filter keys on
+/// entity inputs); empty = the arm is inert.
 pub fn user_to_cedar_principal_with_membership(
     claims: &JwtClaims,
     pdt_groups: &[String],
     workspace_member: bool,
+    member_workspaces: &[String],
 ) -> Entity {
     // Start with PEP's base entity builder (email, name, username, roles)
     let base_entity = match build_principal_entity(claims) {
@@ -200,6 +227,21 @@ pub fn user_to_cedar_principal_with_membership(
     attrs.insert(
         "workspace_member".to_string(),
         RestrictedExpression::new_bool(workspace_member),
+    );
+
+    // ADD556 member arm: the caller's seat-workspace set — set ALWAYS
+    // (deterministic entity bytes), empty = the arm is inert. Sorted +
+    // deduped for deterministic bytes.
+    let mut member_ws: Vec<String> = member_workspaces.to_vec();
+    member_ws.sort();
+    member_ws.dedup();
+    let ws_exprs: Vec<RestrictedExpression> = member_ws
+        .into_iter()
+        .map(RestrictedExpression::new_string)
+        .collect();
+    attrs.insert(
+        "member_workspaces".to_string(),
+        RestrictedExpression::new_set(ws_exprs),
     );
 
     // Sub/SPN-keyed matching (CPO ruling eda88e15, 2026-10-23): the team

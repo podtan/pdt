@@ -1040,6 +1040,10 @@ pub fn visibility_prefilter(
         // potentially visible — the SQL pass keeps team rows unconditionally
         // (Cedar still decides per row).
         team_pass_all: resolved.workspace_member,
+        // ADD556: the seat set — rows tagged workspace=<seat> are
+        // potentially visible through the member arm; the SQL pass keeps
+        // them (Cedar still decides per row).
+        member_workspaces: resolved.seat_workspaces.clone(),
     })
 }
 
@@ -1098,17 +1102,19 @@ pub fn check_permission(
     action: &str,
     asset: &Asset,
 ) -> Result<(), ApiError> {
-    check_permission_member(authorizer, claims, pdt_groups, false, action, asset)
+    check_permission_member(authorizer, claims, pdt_groups, false, &[], action, asset)
 }
 
 /// `check_permission` with the LEG 3 workspace-member flag — the resolved
 /// production paths pass `resolved.workspace_member` here; the bare
 /// wrapper above pins the pre-LEG 3 semantics (false) for compat callers.
+/// `member_workspaces` = the ADD556 seat set (empty for the bare wrapper).
 pub fn check_permission_member(
     authorizer: &CedarAuthorizer,
     claims: &JwtClaims,
     pdt_groups: &[String],
     workspace_member: bool,
+    member_workspaces: &[String],
     action: &str,
     asset: &Asset,
 ) -> Result<(), ApiError> {
@@ -1121,6 +1127,7 @@ pub fn check_permission_member(
         claims,
         pdt_groups,
         workspace_member,
+        member_workspaces,
         action,
         asset,
     )?;
@@ -1171,6 +1178,9 @@ pub async fn check_permission_resolved(
     // 80bf2bf1 per-asset seat OR: a seat ON this asset's workspace admits
     // the member when the asset IS that workspace (the ROOT-store case —
     // the walk starts at ROOT and cannot reach W by traversal).
+    // ADD556: the seat set ALSO rides the principal entity
+    // (member_workspaces) — a seat on W admits View on W's OWN children
+    // (assets tagged workspace=W), the workspace-share law.
     let member_flag =
         resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
     check_permission_member(
@@ -1178,6 +1188,7 @@ pub async fn check_permission_resolved(
         claims,
         &resolved.effective_groups,
         member_flag,
+        &resolved.seat_workspaces,
         action,
         asset,
     )
@@ -1197,17 +1208,19 @@ pub fn evaluate_permission(
     action: &str,
     asset: &Asset,
 ) -> Result<bool, ApiError> {
-    evaluate_permission_member(authorizer, claims, pdt_groups, false, action, asset)
+    evaluate_permission_member(authorizer, claims, pdt_groups, false, &[], action, asset)
 }
 
 /// `evaluate_permission` with the LEG 3 workspace-member flag — the
 /// resolved production paths pass `resolved.workspace_member`; the bare
-/// wrapper pins the pre-LEG 3 semantics (false).
+/// wrapper pins the pre-LEG 3 semantics (false). `member_workspaces` =
+/// the ADD556 seat set (the bare wrapper pins empty).
 pub fn evaluate_permission_member(
     authorizer: &CedarAuthorizer,
     claims: &JwtClaims,
     pdt_groups: &[String],
     workspace_member: bool,
+    member_workspaces: &[String],
     action: &str,
     asset: &Asset,
 ) -> Result<bool, ApiError> {
@@ -1232,6 +1245,7 @@ pub fn evaluate_permission_member(
         claims,
         pdt_groups,
         workspace_member,
+        member_workspaces,
     );
 
     let entities =
@@ -1278,6 +1292,7 @@ pub async fn check_asset_permission_by_id(
         claims,
         &resolved.effective_groups,
         member_flag,
+        &resolved.seat_workspaces,
         action,
         &asset,
     )
@@ -1518,13 +1533,16 @@ pub fn filter_by_permission_member(
                 return true; // Grandfathered — always include
             }
             // 80bf2bf1 per-asset seat OR: a seat ON this asset's workspace
-            // admits the member when the asset IS that workspace.
+            // admits the member when the asset IS that workspace. ADD556:
+            // the seat set rides the principal entity too — a seat on W
+            // admits View on W's OWN children (the workspace-share law).
             let member_flag = workspace_member || seat_workspaces.iter().any(|w| w == &asset.id);
             match evaluate_permission_member(
                 authorizer,
                 claims,
                 pdt_groups,
                 member_flag,
+                seat_workspaces,
                 action,
                 asset,
             ) {
@@ -1594,10 +1612,10 @@ pub async fn filter_by_permission_resolved(
 ///
 /// `asset_to_cedar_entity` builds the entity from created_by, the
 /// auth_context band fields (visibility, confidentiality, owner_groups),
-/// and the status/asset_type tag values. Assets sharing all of those build
-/// IDENTICAL Cedar entities — the only per-asset variant left is the
-/// resource uid, which no policy references (pinned by the
-/// `batch_vs_per_row_equivalence` test).
+/// the status/asset_type tag values, and (ADD556) the `workspace` tag
+/// value. Assets sharing all of those build IDENTICAL Cedar entities —
+/// the only per-asset variant left is the resource uid, which no policy
+/// references (pinned by the `batch_vs_per_row_equivalence` test).
 fn cedar_band_key(asset: &Asset) -> String {
     let (vis, conf, groups) = match &asset.auth_context {
         Some(ctx) => {
@@ -1623,9 +1641,19 @@ fn cedar_band_key(asset: &Asset) -> String {
         .find(|t| t.category == "asset_type")
         .map(|t| t.value.clone())
         .unwrap_or_default();
+    // ADD556: the workspace tag JOINS THE KEY — the member arm evaluates
+    // resource.workspace, so two assets sharing a band but tagged to
+    // DIFFERENT workspaces build different entities and can carry
+    // different verdicts (a workspace-blind key would share one).
+    let workspace = asset
+        .tags
+        .iter()
+        .find(|t| t.category == "workspace")
+        .map(|t| t.value.clone())
+        .unwrap_or_default();
     format!(
-        "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
-        asset.created_by, vis, conf, groups, status, asset_type
+        "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
+        asset.created_by, vis, conf, groups, status, asset_type, workspace
     )
 }
 
@@ -1686,6 +1714,7 @@ pub fn filter_by_permission_batched_member(
             claims,
             pdt_groups,
             member_flag,
+            seat_workspaces,
             action,
             asset,
         ) {

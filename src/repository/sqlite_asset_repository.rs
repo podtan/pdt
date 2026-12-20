@@ -106,13 +106,26 @@ impl SqliteAssetRepository {
     ///      team-visibility BASE arm (visibility=team = the workspace
     ///      member set resolved at read time) makes every team row
     ///      potentially visible without any band overlap.
+    ///   6. (ADD556, the workspace-share law) the row carries a
+    ///      `workspace` tag whose value is one of the caller's SEAT
+    ///      workspaces (`member_workspaces`) — the member arm admits View
+    ///      on the workspace's OWN children at the Cedar layer, so the SQL
+    ///      pass must keep those rows (a band-carrying child — the
+    ///      born-empty '' form included — is otherwise dropped HERE and
+    ///      the lying-empty survives in listings; born-empty NULL-form
+    ///      rows ride arm 1). Probed via the `tags` table
+    ///      (idx_tags_asset_id_category_value covers the semi-join).
+    ///      Appended ONLY when the seat set is non-empty: the zero-seat
+    ///      path keeps today's clause bytes and binding count. Cedar stays
+    ///      the authority; the clause stays conservative (keeps rows Cedar
+    ///      may deny, never drops one it admits).
     /// The clause is CONSERVATIVE by construction: it can keep rows Cedar
     /// denies (e.g. a private row with an overlapping owner_groups), never
     /// drop a row Cedar allows — the batch-Cedar filter downstream stays
     /// the authority. `json_valid` guards the aggregate against a
     /// malformed owner_groups blob (hydrate treats those as empty; the
     /// prefilter neither crashes nor widens on them). Bindings, in clause
-    /// order: sub, keys-JSON.
+    /// order: sub, keys-JSON, [member-workspaces-JSON when non-empty].
     #[doc(hidden)]
     pub fn push_visibility_prefilter(
         query_str: &mut String,
@@ -131,7 +144,36 @@ impl SqliteAssetRepository {
         if _prefilter.team_pass_all {
             query_str.push_str(" OR a.visibility = 'team'");
         }
+        // ADD556 member arm: workspace-tagged rows survive for seat
+        // holders (binding: the member-workspaces JSON — LAST, after the
+        // keys-JSON binding; the arm is appended only when the set is
+        // non-empty so the binding count always matches the clause).
+        if !_prefilter.member_workspaces.is_empty() {
+            query_str.push_str(
+                " OR EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id \
+                 AND t.category = 'workspace' \
+                 AND t.value IN (SELECT value FROM json_each(?)))",
+            );
+        }
         query_str.push_str(")");
+    }
+
+    /// The ADD556 member-workspaces binding — the JSON array form of the
+    /// seat set, `None` when empty (the clause arm is absent then; the
+    /// binding count must always match the clause). Shared by the three
+    /// prefiltered passes so the binding order stays clause-locked.
+    #[doc(hidden)]
+    pub fn member_workspaces_binding(
+        pf: &crate::repository::traits::VisibilityPrefilter,
+    ) -> crate::error::Result<Option<String>> {
+        if pf.member_workspaces.is_empty() {
+            return Ok(None);
+        }
+        serde_json::to_string(&pf.member_workspaces)
+            .map(Some)
+            .map_err(|e| {
+                crate::error::ApiError::Internal(format!("prefilter member workspaces: {e}"))
+            })
     }
 
     /// Read-only handle to the backing pool — the reconcile tests simulate
@@ -916,6 +958,7 @@ impl AssetRepository for SqliteAssetRepository {
 
         let keys_json = serde_json::to_string(&pf.keys)
             .map_err(|e| crate::error::ApiError::Internal(format!("prefilter keys: {e}")))?;
+        let member_ws_json = Self::member_workspaces_binding(pf)?;
         let mut q = sqlx::query_as::<_, AssetCompactRow>(&query_str);
         if let Some(q_text) = &fts_query {
             q = q.bind(q_text);
@@ -924,6 +967,9 @@ impl AssetRepository for SqliteAssetRepository {
             q = q.bind(category).bind(value);
         }
         q = q.bind(&pf.sub).bind(&keys_json);
+        if let Some(mw) = &member_ws_json {
+            q = q.bind(mw);
+        }
 
         let rows = q.fetch_all(&self.pool).await?;
         self.hydrate_compact_assets_batched(rows).await
@@ -1052,11 +1098,15 @@ impl AssetRepository for SqliteAssetRepository {
 
         let keys_json = serde_json::to_string(&pf.keys)
             .map_err(|e| crate::error::ApiError::Internal(format!("prefilter keys: {e}")))?;
+        let member_ws_json = Self::member_workspaces_binding(pf)?;
         let mut q = sqlx::query_as::<_, AssetCompactRow>(&query_str);
         if let Some(at) = asset_type_tag {
             q = q.bind(at);
         }
         q = q.bind(&pf.sub).bind(&keys_json);
+        if let Some(mw) = &member_ws_json {
+            q = q.bind(mw);
+        }
         let rows = q.fetch_all(&self.pool).await?;
         self.hydrate_compact_assets_batched(rows).await
     }
@@ -1100,6 +1150,10 @@ impl AssetRepository for SqliteAssetRepository {
                 })?),
                 None => None,
             };
+        let member_ws_json: Option<String> = match prefilter {
+            Some(pf) => Self::member_workspaces_binding(pf)?,
+            None => None,
+        };
 
         let mut q = sqlx::query_as::<_, (i64, Option<String>)>(&query_str);
         if let Some(q_text) = &fts_query {
@@ -1110,6 +1164,9 @@ impl AssetRepository for SqliteAssetRepository {
         }
         if let (Some(pf), Some(keys)) = (prefilter, keys_json.as_deref()) {
             q = q.bind(&pf.sub).bind(keys);
+            if let Some(mw) = &member_ws_json {
+                q = q.bind(mw);
+            }
         }
 
         let (count, max_updated_at) = q.fetch_one(&self.pool).await?;

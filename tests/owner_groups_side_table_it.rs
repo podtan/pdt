@@ -214,6 +214,7 @@ async fn prefiltered_plan_is_index_backed_zero_scan() {
         sub: "caller-1".into(),
         keys: vec!["team-a".into(), "caller-1".into()],
         team_pass_all: false,
+        member_workspaces: Vec::new(),
     };
     let mut sql = build_search_filter_sql(
         "a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
@@ -295,6 +296,7 @@ async fn prefilter_survivor_sets_unchanged() {
         sub: "caller-1".into(),
         keys: vec!["team-a".into()],
         team_pass_all: false,
+        member_workspaces: Vec::new(),
     };
     let got = repo
         .search_authz_rows_prefiltered(None, vec![], Some(&pf))
@@ -309,6 +311,7 @@ async fn prefilter_survivor_sets_unchanged() {
         sub: "caller-1".into(),
         keys: vec!["team-a".into()],
         team_pass_all: true,
+        member_workspaces: Vec::new(),
     };
     let got = repo
         .search_authz_rows_prefiltered(None, vec![], Some(&pf_team))

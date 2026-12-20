@@ -320,6 +320,7 @@ async fn workspace_seat_holder_views_team_assets_in_the_leaf() {
         &make_claims(SUB),
         &resolved.effective_groups,
         resolved.workspace_member,
+        &[],
         "View",
         &project,
     )
@@ -377,6 +378,7 @@ async fn team_member_views_bandless_team_asset_in_the_leaf() {
         &make_claims(SUB),
         &resolved.effective_groups,
         resolved.workspace_member,
+        &[],
         "View",
         &project,
     )
@@ -470,6 +472,7 @@ async fn no_membership_stays_denied_on_team_assets() {
         &make_claims(SUB),
         &resolved.effective_groups,
         resolved.workspace_member,
+        &[],
         "View",
         &project,
     )
@@ -545,6 +548,7 @@ async fn seat_on_unrelated_workspace_does_not_widen() {
         &make_claims(SUB),
         &resolved.effective_groups,
         resolved.workspace_member,
+        &[],
         "View",
         &project,
     )
@@ -597,6 +601,7 @@ async fn private_stays_creator_only_for_workspace_members() {
         &make_claims(SUB),
         &resolved.effective_groups,
         resolved.workspace_member,
+        &[],
         "View",
         &private_asset,
     )
@@ -660,6 +665,7 @@ async fn band_entry_grants_additively_via_membership_resolution() {
         &make_claims(SUB),
         &resolved.effective_groups,
         false,
+        &[],
         "View",
         &project,
     )
