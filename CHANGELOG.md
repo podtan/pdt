@@ -5,6 +5,32 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.59] — 2026-12-20
+
+### Changed — the membership concept composes from the fleet fragment (the CPO policy-plane ruling, f4ad7e59 build-order step 2)
+
+- The ADD556 member-arm permit + the two schema attribute lines
+  (`member_workspaces?: Set<String>` on User, `workspace?: String` on
+  Asset) are now RENDERS of the fleet fragment
+  `pep::cedar::fragments` (pep 0.5.29) — the shipped bytes are unchanged
+  (the render is byte-exact to what v0.3.58 shipped), but the text has
+  ONE source: pep. The independent re-expression is retired; the shipped
+  files stay the composition point.
+- NEW `tests/policy_fragment_drift_guard.rs` (4 pins, feature-free — runs
+  in every gate): (1) the shipped permit is pep 0.5.29's
+  `membership_permit("View")` byte-exact; (2) the shipped schema carries
+  the attribute contract inside the right entity blocks; (3) the
+  REAL-TIER compose-then-validate — the shipped policy set validates
+  against the shipped schema (Strict mode); (4) pep's standalone
+  `membership_schema("User", "Asset", "View")` contract renders and
+  parses under pdt's names — the cross-service agreement shape.
+- `pep` pinned 0.5.22 → **0.5.29** (the fleet's version-agreement
+  surface; bump only together with the drift guard). Behavior-neutral:
+  same permit bytes, same schema lines, no enforcement-path change.
+- The tocpi/nghr/payam surfaces were swept for membership
+  re-expressions: NONE exist (pdt was the only carrier) — their
+  composition obligation is the negative finding, recorded here.
+
 ## [0.3.36] — 2026-11-11
 
 ### Fixed — metadata deltas in the update audit trail (issue 3a4ccaf0, forensics gap)

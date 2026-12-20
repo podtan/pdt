@@ -125,6 +125,13 @@ permit(
 // platform-internal estate keeps its existing governance: the SEAT form
 // only feeds member_workspaces (team rows never do — a per-class
 // exception is a ruling ask, no improvisation).
+//
+// SOURCE (the CPO policy-plane ruling, f4ad7e59 build-order step 2): this
+// permit is a RENDER of the fleet fragment — pep 0.5.29
+// `pep::cedar::fragments::membership_permit("View")` byte-exact, pinned by
+// tests/policy_fragment_drift_guard.rs. NOT hand-edited: the text has one
+// source (pep); drift in either direction fails CI ("version drift is a
+// bug", applied to policy).
 permit(
     principal,
     action == Action::"View",

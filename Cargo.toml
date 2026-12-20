@@ -1,6 +1,6 @@
 [package]
 name = "pdt"
-version = "0.3.58"
+version = "0.3.59"
 edition = "2021"
 description = "Asset store API with relation graphs, tagging, full-text search, multi-instance SQLite tenancy, OIDC auth and Cedar authorization"
 license = "MIT OR Apache-2.0"
@@ -38,8 +38,14 @@ sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "chrono"
 # Authentication & Authorization
 cedar-policy = "4"
 
-# PEP library
-pep = { version = "0.5.22", features = ["cedar", "oidc-resource-server", "config", "axum"] }
+# PEP library — the fleet's shared policy library. PINNED 0.5.29: the
+# membership-concept composition point (the CPO policy-plane ruling,
+# f4ad7e59) — the shipped member-arm permit + schema attribute lines are
+# renders of pep::cedar::fragments, byte-exact-pinned by
+# tests/policy_fragment_drift_guard.rs. Bump this pin ONLY together with
+# that guard (all fleet services agree on the pep version — version drift
+# is a bug, applied to policy).
+pep = { version = "0.5.29", features = ["cedar", "oidc-resource-server", "config", "axum"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4", "serde"] }
