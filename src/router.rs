@@ -199,6 +199,16 @@ pub fn build_router(
             "/api/directory/resolve",
             get(handlers::directory::resolve_directory),
         )
+        // The Directory health + sync surface (One Id Everywhere, 4b4d87db)
+        // — static segments, same matchit law as `resolve`.
+        .route(
+            "/api/directory/health",
+            get(handlers::directory::directory_health),
+        )
+        .route(
+            "/api/directory/sync",
+            post(handlers::directory::directory_sync),
+        )
         .route(
             "/api/directory/{uuid}",
             get(handlers::directory::get_directory_entry),

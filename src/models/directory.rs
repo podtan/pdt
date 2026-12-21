@@ -35,6 +35,92 @@ pub struct DirectoryEntry {
     pub role: Option<String>,
 }
 
+/// Asset-type tag value for THQ identity records (the health/sync census —
+/// the One-Id workstream 4b4d87db; the entity config's `default_tags`).
+pub const IDENTITY_TYPE_TAG: &str = "agent-identity";
+/// The mem-* arm suffix (the runbook §1 pin: `mem-<channel8>@idp.tanbal.ir`).
+pub const MEM_ARM_SUFFIX: &str = "@idp.tanbal.ir";
+/// Metadata key carrying the principal sub on identity assets (the ONE-ID
+/// Phase-1 ADD field — thq entities/agent_identity.toml `principal_sub`).
+pub const PRINCIPAL_SUB_KEY: &str = "principal_sub";
+/// Metadata key carrying the fame leaf id (the entity config's `agent_id`).
+pub const AGENT_ID_KEY: &str = "agent_id";
+/// Metadata key carrying the payam channel address (the CHANNEL KEY — the
+/// pin's authority when present; falls back to agent_id where the two
+/// coincide, the Tanbal-cohort born form).
+pub const CHANNEL_ADDRESS_KEY: &str = "channel_address";
+/// Metadata key carrying the LEGACY memory-group name (the deprecated
+/// fame-instance-id-derived form — the stale-key class the health reports).
+pub const MEMORY_GROUP_KEY: &str = "memory_group";
+
+/// One identity's directory-health row (4b4d87db): the gap line for a THQ
+/// identity — the pin it SHOULD have, the sub it resolves to, and the state.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DirectoryHealthRow {
+    /// The identity asset's id (the censused row).
+    pub identity_asset_id: String,
+    /// The identity's display name (the title, never a fabricated name).
+    pub name: Option<String>,
+    /// The fame leaf id (metadata.agent_id) — the memory-facade address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The CHANNEL KEY (metadata.channel_address, else agent_id) — the pin's
+    /// authority. First 8 hex = the mem-* name fragment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_key: Option<String>,
+    /// The pin this identity SHOULD carry: `mem-<channel8>@idp.tanbal.ir`.
+    pub pin: String,
+    /// The principal sub — resolved from the ladder (metadata → arm member →
+    /// legacy arm member → global directory name match). `None` = sub unknown
+    /// (the loud skip class — never guessed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub: Option<String>,
+    /// `ok` | `missing_arm` | `stale_key` | `missing_row` | `sub_unknown`.
+    pub state: String,
+    /// Human-readable detail (what the sync would do, or why it skipped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// The directory-health report (GET /api/directory/health — read-only): the
+/// addressed store's identity census against its mem-* arms and the global
+/// directory catalogue.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DirectoryHealthReport {
+    /// The addressed store (None = the global store itself).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// Identities censused in the store.
+    pub identities_total: usize,
+    /// Identities fully ok (arm + member + directory row all exact).
+    pub ok: usize,
+    /// The gap rows (every non-ok identity, state named).
+    pub gaps: Vec<DirectoryHealthRow>,
+    /// Report generation instant (RFC 3339).
+    pub generated_at: String,
+}
+
+/// The directory-sync report (POST /api/directory/sync): what changed
+/// (additive-only), what was skipped loud, and the verify-after re-run.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DirectorySyncReport {
+    /// The addressed store (None = the global store itself).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// mem-* groups CREATED (the pin names).
+    pub groups_created: Vec<String>,
+    /// Members ADDED to existing groups (`group:member` lines).
+    pub members_added: Vec<String>,
+    /// Directory entries UPSERTED (principal uuids, the global catalogue).
+    pub entries_upserted: Vec<String>,
+    /// Identity assets whose principal_sub metadata was backfilled (asset ids).
+    pub subs_backfilled: Vec<String>,
+    /// Identities SKIPPED loud (sub unresolvable — never guessed).
+    pub skipped: Vec<DirectoryHealthRow>,
+    /// The verify-after re-run of health (the response's own proof).
+    pub verify_after: DirectoryHealthReport,
+}
+
 /// Request to upsert a directory entry (import path for nghr employees,
 /// thq directory rows, tocpi user records).
 #[derive(Debug, Clone, Deserialize, ToSchema)]

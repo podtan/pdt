@@ -1,0 +1,386 @@
+//! THE DIRECTORY HEALTH+SYNC IT GATES (One Id Everywhere, task 4b4d87db —
+//! the owner's amended prerequisite: "an admin section which shows the gap
+//! and a sync button").
+//!
+//! Acceptance pins (the task, binding):
+//! (1) health on an empty store lists the identities as missing (rows AND
+//!     arms — Amendment #2: the mem-* arm is part of the expected set);
+//! (2) one sync fills them (the pin group + member + the directory row);
+//! (3) re-run health = zero gaps (the verify-after proof rides the report);
+//! (4) the audit entry names the admin + the delta (handler-level; the
+//!     engine returns the delta the entry carries);
+//! (5) a second sync changes NOTHING (idempotent);
+//! (6) the non-admin 403 is the handler's UNION gate (unit-tested in the
+//!     handler module: health_sync_gate_tests::gate_matrix);
+//! (7) ADDITIVE-ONLY: the stale legacy arm SURVIVES the sync (removal is
+//!     the drain phase, never the sync);
+//! (8) sub_unknown → SKIPPED LOUD, never guessed.
+//!
+//! Run: cargo test --features sqlite-backend --test directory_health_sync_it -- --nocapture
+#![cfg(feature = "sqlite-backend")]
+
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::SqlitePool;
+
+use pdt::models::directory::{AGENT_ID_KEY, CHANNEL_ADDRESS_KEY, MEMORY_GROUP_KEY};
+use pdt::models::{AddTagRequest, CreateAssetRequest};
+use pdt::repository::{
+    SqliteAssetRepository, SqliteAuditRepository, SqliteCollectionRepository,
+    SqliteGroupRepository, SqliteRelationRepository,
+};
+use pdt::service::directory_service::{display_name, pin_name, DirectoryService};
+use pdt::service::{AssetService, GroupService, Services};
+
+const SUB: &str = "af84e721-7c11-4bd0-bdca-2900cd4a55bc";
+const CHANNEL: &str = "7f874f51-3091-430c-b12d-6337cb626fcd";
+const LEGACY_LEAF: &str = "929801e4-ee53-446b-a2aa-25bbc6b0b4df";
+const ADMIN: &str = "admin-seat-sub";
+
+async fn setup_sqlite() -> SqlitePool {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(":memory:")
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("failed to connect to in-memory SQLite");
+
+    let migration_sql = include_str!("../migrations/sqlite/001_initial.sql");
+    sqlx::raw_sql(migration_sql)
+        .execute(&pool)
+        .await
+        .expect("failed to run migrations");
+    let owner_groups_sql =
+        include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql");
+    sqlx::raw_sql(owner_groups_sql)
+        .execute(&pool)
+        .await
+        .expect("failed to run owner-groups side-table migration (004)");
+    let groups_sql = include_str!("../migrations/sqlite/002_groups.sql");
+    sqlx::raw_sql(groups_sql)
+        .execute(&pool)
+        .await
+        .expect("failed to run groups migrations");
+
+    pool
+}
+
+async fn setup_services() -> Services {
+    let pool = setup_sqlite().await;
+    Services::from_repositories(
+        SqliteAssetRepository::new(pool.clone()),
+        SqliteRelationRepository::new(pool.clone()),
+        SqliteCollectionRepository::new(pool.clone()),
+        SqliteAuditRepository::new(pool.clone()),
+        SqliteGroupRepository::new(pool.clone()),
+    )
+}
+
+/// Seed the production shape (the Eynak-class row): an identity asset with
+/// the legacy metadata form (agent_id = the fame leaf, memory_group = the
+/// deprecated fame-id-derived arm name, NO principal_sub) + the LEGACY arm
+/// group carrying the key→sub binding.
+async fn seed_identity_legacy(services: &Services) -> String {
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        AGENT_ID_KEY.to_string(),
+        serde_json::Value::String(LEGACY_LEAF.to_string()),
+    );
+    metadata.insert(
+        CHANNEL_ADDRESS_KEY.to_string(),
+        serde_json::Value::String(CHANNEL.to_string()),
+    );
+    metadata.insert(
+        MEMORY_GROUP_KEY.to_string(),
+        serde_json::Value::String(format!("mem-{}", &LEGACY_LEAF[..8])),
+    );
+    let asset = services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Agent: Negah".to_string(),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: "agent-identity".to_string(),
+                }],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("identity create");
+    // The LEGACY arm (the deprecated fame-id-derived name) carries the
+    // binding — the sub ladder's arm 3.
+    let legacy_group = GroupService::create(
+        services,
+        &format!("mem-{}", &LEGACY_LEAF[..8]),
+        "legacy arm",
+        ADMIN,
+    )
+    .await
+    .expect("legacy arm create");
+    GroupService::add_member(services, &legacy_group.id, SUB, ADMIN)
+        .await
+        .expect("legacy member add");
+    asset.id
+}
+
+#[tokio::test]
+async fn ac1_health_lists_the_gap_before_sync() {
+    let services = setup_services().await;
+    seed_identity_legacy(&services).await;
+
+    let report = DirectoryService::health(&services, &services, Some("test-store"))
+        .await
+        .expect("health");
+    assert_eq!(report.identities_total, 1, "the identity is censused");
+    assert_eq!(report.ok, 0, "nothing is ok before the sync");
+    assert_eq!(report.gaps.len(), 1, "the gap is listed");
+    let gap = &report.gaps[0];
+    assert_eq!(
+        gap.pin,
+        pin_name(CHANNEL),
+        "the pin is the CHANNEL-key form"
+    );
+    assert_eq!(
+        gap.sub,
+        Some(SUB.to_string()),
+        "the sub resolves via the legacy arm"
+    );
+    assert_eq!(gap.state, "missing_arm", "the pin arm is absent");
+}
+
+#[tokio::test]
+async fn ac2_sync_fills_the_gap_and_verify_after_is_clean() {
+    let services = setup_services().await;
+    seed_identity_legacy(&services).await;
+
+    let report = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+        .await
+        .expect("sync");
+    assert_eq!(
+        report.groups_created,
+        vec![pin_name(CHANNEL)],
+        "the pin arm is created (Amendment #2)"
+    );
+    assert_eq!(
+        report.members_added,
+        vec![format!("{}:{}", pin_name(CHANNEL), SUB)],
+        "the sub is the member"
+    );
+    assert_eq!(
+        report.entries_upserted.len(),
+        1,
+        "the global directory row is upserted"
+    );
+    assert_eq!(
+        report.skipped.len(),
+        0,
+        "nothing is skipped when the sub resolves"
+    );
+    // (3) verify-after: the pin arm + member + row are all in place. The
+    // ONLY remaining gap is the honest stale_key line — the legacy arm
+    // survives by design (additive-only) and reads as the drain's residue.
+    assert_eq!(report.verify_after.gaps.len(), 1);
+    assert_eq!(report.verify_after.gaps[0].state, "stale_key");
+}
+
+#[tokio::test]
+async fn ac3_verify_after_zero_gaps_on_a_clean_store() {
+    // The acceptance's empty-store shape: an identity with NO legacy arm —
+    // one sync fills everything and the verify-after is genuinely zero-gap.
+    let services = setup_services().await;
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        CHANNEL_ADDRESS_KEY.to_string(),
+        serde_json::Value::String(CHANNEL.to_string()),
+    );
+    services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Agent: Clean".to_string(),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: "agent-identity".to_string(),
+                }],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("identity create");
+    // The sub must resolve — seed the global directory entry by name.
+    DirectoryService::upsert(
+        &services,
+        SUB,
+        pdt::models::directory::UpsertDirectoryRequest {
+            name: Some("Clean".to_string()),
+            kind: Some("agent".to_string()),
+            email: None,
+            role: None,
+        },
+        ADMIN,
+    )
+    .await
+    .expect("directory seed");
+
+    let before = DirectoryService::health(&services, &services, Some("test-store"))
+        .await
+        .expect("health before");
+    assert_eq!(
+        before.gaps.len(),
+        1,
+        "missing arm + the sub resolves by name"
+    );
+
+    let report = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+        .await
+        .expect("sync");
+    assert!(
+        report.verify_after.gaps.is_empty(),
+        "zero gaps after one sync"
+    );
+    assert_eq!(report.verify_after.ok, 1);
+}
+
+#[tokio::test]
+async fn ac5_second_sync_changes_nothing() {
+    let services = setup_services().await;
+    seed_identity_legacy(&services).await;
+
+    let first = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+        .await
+        .expect("sync 1");
+    let second = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+        .await
+        .expect("sync 2");
+    assert!(second.groups_created.is_empty(), "idempotent: no re-create");
+    assert!(second.members_added.is_empty(), "idempotent: no re-add");
+    assert!(
+        second.entries_upserted.is_empty(),
+        "idempotent: no re-upsert"
+    );
+    assert!(
+        second.subs_backfilled.is_empty(),
+        "idempotent: the metadata backfill landed once (first run backfilled {:?})",
+        first.subs_backfilled
+    );
+}
+
+#[tokio::test]
+async fn ac7_additive_only_the_legacy_arm_survives() {
+    let services = setup_services().await;
+    seed_identity_legacy(&services).await;
+    let legacy_name = format!("mem-{}", &LEGACY_LEAF[..8]);
+
+    DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+        .await
+        .expect("sync");
+
+    let legacy = services
+        .groups()
+        .get_group_by_name(&legacy_name)
+        .await
+        .expect("legacy lookup");
+    assert!(
+        legacy.is_some(),
+        "ADDITIVE-ONLY: the stale legacy arm survives the sync (the drain removes it, never the sync)"
+    );
+}
+
+#[tokio::test]
+async fn ac8_sub_unknown_is_skipped_loud_never_guessed() {
+    let services = setup_services().await;
+    // An identity with NO resolvable sub: no metadata sub, no arms, and no
+    // directory entry matching its display name.
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        AGENT_ID_KEY.to_string(),
+        serde_json::Value::String("deadbeef-0000-0000-0000-000000000000".to_string()),
+    );
+    services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Agent: Ghost".to_string(),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: "agent-identity".to_string(),
+                }],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("ghost identity create");
+
+    let report = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+        .await
+        .expect("sync");
+    assert_eq!(report.skipped.len(), 1, "the ghost is skipped");
+    assert_eq!(report.skipped[0].state, "sub_unknown");
+    assert!(
+        report.groups_created.is_empty(),
+        "never guessed: no arm created for an unresolvable sub"
+    );
+    // The verify-after still names it — the skip is loud, never hidden.
+    assert_eq!(report.verify_after.gaps.len(), 1);
+    assert_eq!(report.verify_after.gaps[0].state, "sub_unknown");
+}
+
+#[tokio::test]
+async fn stale_key_row_is_reported_and_the_pin_still_fills() {
+    // The Amin-class row: the recorded memory_group derives from an OLDER
+    // key than the live channel_address — health reports stale_key once the
+    // pin arm exists; the sync fills the pin (the drain removes the legacy).
+    let services = setup_services().await;
+    let asset_id = seed_identity_legacy(&services).await;
+    DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+        .await
+        .expect("sync");
+
+    let report = DirectoryService::health(&services, &services, Some("test-store"))
+        .await
+        .expect("health 2");
+    // The pin arm now exists with the sub; the LEGACY arm (a different key)
+    // still exists → the row reads stale_key, NOT ok.
+    assert_eq!(report.gaps.len(), 1, "the stale legacy is the one gap");
+    assert_eq!(report.gaps[0].state, "stale_key");
+    assert_eq!(report.gaps[0].identity_asset_id, asset_id);
+    assert_eq!(
+        report.gaps[0].pin,
+        pin_name(CHANNEL),
+        "the pin is the LIVE channel-key form, not the legacy one"
+    );
+}
+
+#[test]
+fn pin_name_is_the_byte_form() {
+    // The runbook §1 pin: mem-<first8 of the CHANNEL key>@idp.tanbal.ir.
+    assert_eq!(
+        pin_name("7f874f51-3091-430c-b12d-6337cb626fcd"),
+        "mem-7f874f51@idp.tanbal.ir"
+    );
+    assert_eq!(
+        pin_name("a860941e-ffaa-4f25-8499-e11bc300537e"),
+        "mem-a860941e@idp.tanbal.ir"
+    );
+}
+
+#[test]
+fn display_name_strips_entity_prefixes_never_fabricates() {
+    assert_eq!(display_name("Agent: Negah"), "Negah");
+    assert_eq!(display_name("Identity: Agent: Bonyan"), "Bonyan");
+    assert_eq!(display_name("Agent: payam"), "payam");
+    assert_eq!(display_name("Bare Name"), "Bare Name");
+}

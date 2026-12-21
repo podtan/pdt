@@ -14,7 +14,10 @@ use utoipa::IntoParams;
 use crate::auth::AuthenticatedUser;
 use crate::cedar::enforcement::TenantState;
 use crate::error::{ApiError, Result};
-use crate::models::directory::{DirectoryEntry, DirectoryResolveAnswer, UpsertDirectoryRequest};
+use crate::models::directory::{
+    DirectoryEntry, DirectoryHealthReport, DirectoryResolveAnswer, DirectorySyncReport,
+    UpsertDirectoryRequest,
+};
 use crate::models::roles::{MEMBERSHIP_ROLE_OWNER, MEMBERSHIP_ROLE_WS_ADMIN};
 use crate::service::directory_service::DirectoryService;
 use crate::service::roles_service::RolesService;
@@ -221,4 +224,194 @@ pub async fn list_directory(
         next_cursor,
         total: None,
     })?))
+}
+
+// ==========================================================================
+// The Directory health + sync surface (One Id Everywhere, task 4b4d87db —
+// the owner's amended prerequisite: "an admin section which shows the gap
+// and a sync button"). The ENGINE lives here; the tocpi admin section is
+// the consumer (one engine, one section — THQ/payamui read the same
+// endpoints later).
+//
+// THE UNION GATE (the task's guard, binding): the Kanidm ws-admins/admin
+// role claim OR the registry global_role admin OR any owner/ws_admin
+// membership row from the roles wire OR the ADDRESSED store's
+// instance-admins group membership. Fail-closed end to end: a plain member
+// (or an unknown sub) is the honest 403 (acceptance 6).
+// ==========================================================================
+
+/// The UNION-gate decision, pure for testability. `token_roles` are the
+/// caller's role claims (hyphen forms normalized); `global_role` the
+/// registry answer; `membership_roles` the roles-wire rows; `is_store_admin`
+/// the addressed store's instance-admins membership.
+fn health_sync_allowed(
+    token_roles: &[String],
+    global_role: Option<&str>,
+    membership_roles: &[&str],
+    is_store_admin: bool,
+) -> bool {
+    let token_ok = token_roles.iter().any(|r| r == "admin" || r == "ws_admin");
+    token_ok
+        || global_role == Some("admin")
+        || membership_roles
+            .iter()
+            .any(|r| *r == MEMBERSHIP_ROLE_OWNER || *r == MEMBERSHIP_ROLE_WS_ADMIN)
+        || is_store_admin
+}
+
+/// The UNION gate for health + sync (fail-closed).
+async fn health_sync_gate(tx: &TenantState, user: &AuthenticatedUser) -> Result<()> {
+    let token_roles: Vec<String> = role_strings(user)
+        .into_iter()
+        .map(|r| r.replace('-', "_"))
+        .collect();
+    let answer = RolesService::resolve(tx.services(), &user.user_id).await?;
+    let membership_roles: Vec<&str> = answer.membership.iter().map(|r| r.role.as_str()).collect();
+    // The addressed store's instance-admins membership (the distinguished
+    // group — seeded in every store; absent group = the arm is simply false).
+    let is_store_admin = match tx
+        .services()
+        .groups()
+        .get_group_by_name(crate::models::INSTANCE_ADMINS_GROUP)
+        .await
+    {
+        Ok(Some(group)) => tx
+            .services()
+            .groups()
+            .list_members(&group.id)
+            .await
+            .map(|members| members.iter().any(|m| m.member_id == user.user_id))
+            .unwrap_or(false),
+        _ => false,
+    };
+    if health_sync_allowed(
+        &token_roles,
+        Some(answer.global_role.as_str()),
+        &membership_roles,
+        is_store_admin,
+    ) {
+        return Ok(());
+    }
+    Err(ApiError::Forbidden(
+        "directory health/sync requires the workspace-admin union: admin/ws_admin role claim, registry admin, an owner/ws_admin membership row, or the addressed store's instance-admins group"
+            .to_string(),
+    ))
+}
+
+/// The global (root-store) services for the directory-catalogue half.
+async fn global_services(tx: &TenantState) -> Result<crate::service::Services> {
+    tx.pool
+        .get_services(None)
+        .await
+        .map_err(|e| ApiError::Internal(format!("global store resolution failed: {e}")))
+}
+
+/// Directory HEALTH (read-only): the addressed store's identity census vs
+/// its mem-* arms + the global directory catalogue. UNION-gated.
+#[utoipa::path(
+    get,
+    path = "/api/directory/health",
+    responses(
+        (status = 200, description = "The gap report (read-only; identities_total, ok, gaps with per-identity state)"),
+        (status = 403, description = "Caller fails the workspace-admin union gate (fail-closed)"),
+    ),
+    tag = "directory",
+)]
+pub async fn directory_health(
+    tx: TenantState,
+    user: AuthenticatedUser,
+) -> Result<Json<DirectoryHealthReport>> {
+    health_sync_gate(&tx, &user).await?;
+    let global = global_services(&tx).await?;
+    let report = DirectoryService::health(tx.services(), &global, tx.instance_id()).await?;
+    Ok(Json(report))
+}
+
+/// Directory SYNC (additive-only, idempotent, audited, verify-after): fill
+/// the health gap from the authorities. UNION-gated. ONE audit entry per
+/// run names the admin + the delta (the AUDITED guard); the response
+/// re-runs health (the VERIFY-AFTER guard).
+#[utoipa::path(
+    post,
+    path = "/api/directory/sync",
+    responses(
+        (status = 200, description = "The sync report (delta + loud skips + the verify-after re-run)"),
+        (status = 403, description = "Caller fails the workspace-admin union gate (fail-closed)"),
+    ),
+    tag = "directory",
+)]
+pub async fn directory_sync(
+    tx: TenantState,
+    user: AuthenticatedUser,
+) -> Result<Json<DirectorySyncReport>> {
+    health_sync_gate(&tx, &user).await?;
+    let global = global_services(&tx).await?;
+    let report =
+        DirectoryService::sync(tx.services(), &global, tx.instance_id(), &user.user_id).await?;
+    // THE AUDITED guard: one entry per sync naming the admin + the delta.
+    let _ = tx
+        .services()
+        .audit()
+        .create(
+            "directory",
+            tx.instance_id().unwrap_or("global"),
+            crate::models::AuditAction::Update,
+            serde_json::json!({
+                "action": "directory_sync",
+                "admin": user.user_id,
+                "groups_created": report.groups_created,
+                "members_added": report.members_added,
+                "entries_upserted": report.entries_upserted,
+                "subs_backfilled": report.subs_backfilled,
+                "skipped": report.skipped.iter().map(|s| serde_json::json!({
+                    "identity": s.identity_asset_id,
+                    "name": s.name,
+                    "state": s.state,
+                })).collect::<Vec<_>>(),
+                "verify_ok": report.verify_after.gaps.is_empty(),
+            }),
+            &user.user_id,
+        )
+        .await;
+    Ok(Json(report))
+}
+
+#[cfg(test)]
+mod health_sync_gate_tests {
+    use super::health_sync_allowed;
+
+    /// The UNION-gate matrix (4b4d87db guard): any ONE arm admits; none →
+    /// DENIED fail-closed (acceptance 6, the honest 403).
+    #[test]
+    fn gate_matrix() {
+        // Token role claim admin → allowed.
+        assert!(health_sync_allowed(
+            &["admin".to_string()],
+            None,
+            &[],
+            false
+        ));
+        // Token ws_admin claim (hyphen form normalizes at the caller) → allowed.
+        assert!(health_sync_allowed(
+            &["ws_admin".to_string()],
+            None,
+            &[],
+            false
+        ));
+        // Registry global_role admin → allowed.
+        assert!(health_sync_allowed(&[], Some("admin"), &[], false));
+        // Owner membership row → allowed.
+        assert!(health_sync_allowed(&[], Some("user"), &["owner"], false));
+        // ws_admin membership row → allowed.
+        assert!(health_sync_allowed(&[], Some("user"), &["ws_admin"], false));
+        // The addressed store's instance-admins membership → allowed.
+        assert!(health_sync_allowed(&[], Some("user"), &[], true));
+        // Plain member, no store-admin → DENIED (the honest 403).
+        assert!(!health_sync_allowed(&[], Some("user"), &["member"], false));
+        // No roles at all → DENIED.
+        assert!(!health_sync_allowed(&[], Some("user"), &[], false));
+        assert!(!health_sync_allowed(&[], None, &[], false));
+        // Agent global role is NOT admin (least privilege).
+        assert!(!health_sync_allowed(&[], Some("agent"), &[], false));
+    }
 }

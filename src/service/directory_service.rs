@@ -13,10 +13,12 @@ use std::collections::HashMap;
 
 use crate::error::{ApiError, Result};
 use crate::models::directory::{
-    DirectoryEntry, DirectoryResolveAnswer, UpsertDirectoryRequest, DIRECTORY_ENTRY_TYPE,
+    DirectoryEntry, DirectoryHealthReport, DirectoryHealthRow, DirectoryResolveAnswer,
+    DirectorySyncReport, UpsertDirectoryRequest, AGENT_ID_KEY, CHANNEL_ADDRESS_KEY,
+    DIRECTORY_ENTRY_TYPE, IDENTITY_TYPE_TAG, MEMORY_GROUP_KEY, MEM_ARM_SUFFIX, PRINCIPAL_SUB_KEY,
     PRINCIPAL_TAG,
 };
-use crate::models::{AddTagRequest, CreateAssetRequest};
+use crate::models::{AddTagRequest, CreateAssetRequest, UpdateAssetRequest};
 use crate::service::Services;
 
 /// Page size for backfill scans.
@@ -324,6 +326,441 @@ impl DirectoryService {
             serde_json::json!({ "directory_entries_upserted": entries_upserted });
         Ok(summary)
     }
+
+    // ========================================================================
+    // The Directory health + sync surface (One Id Everywhere, task 4b4d87db —
+    // the owner's amended prerequisite). Per-store identity census vs the
+    // mem-* arms + the global directory catalogue. Guards live in the
+    // handler (the UNION gate); the service is the pure engine.
+    // ========================================================================
+
+    /// HEALTH (read-only): census the addressed store's THQ identities
+    /// (`type=agent-identity`), resolve each one's channel key and sub, and
+    /// classify the gap against (a) the store's mem-* arms and (b) the
+    /// global directory catalogue. Never writes.
+    ///
+    /// `store` = the addressed store's services (identities + arms live
+    /// here); `global` = the root-store services (the directory catalogue).
+    /// When the request is itself global the two are the same bundle and
+    /// both halves read it.
+    pub async fn health(
+        store: &Services,
+        global: &Services,
+        store_id: Option<&str>,
+    ) -> Result<DirectoryHealthReport> {
+        let identities = census_identities(store).await?;
+        let mut rows = Vec::new();
+        for asset in &identities {
+            rows.push(health_row(store, global, asset).await?);
+        }
+        let ok = rows.iter().filter(|r| r.state == "ok").count();
+        let gaps = rows
+            .into_iter()
+            .filter(|r| r.state != "ok")
+            .collect::<Vec<_>>();
+        Ok(DirectoryHealthReport {
+            store: store_id.map(|s| s.to_string()),
+            identities_total: identities.len(),
+            ok,
+            gaps,
+            generated_at: chrono::Utc::now().to_rfc3339(),
+        })
+    }
+
+    /// SYNC (additive-only, idempotent, audited by the caller): fill the
+    /// health gap from the authorities. Per identity, in order:
+    /// 1. resolve the sub (ladder: metadata → pin-arm member → legacy-arm
+    ///    member → global directory name match); unresolvable → LOUD skip
+    ///    (never guessed — the task's "sub unknown" class);
+    /// 2. the pin arm `mem-<channel8>@idp.tanbal.ir` missing → CREATE the
+    ///    group + ADD the sub as member (Amendment #2: the arm must exist
+    ///    before any stamp or team can reference it);
+    /// 3. the pin arm exists but lacks the sub → ADD the member (additive;
+    ///    a wrong member is never removed — that is the drain's decision);
+    /// 4. the global directory entry missing → UPSERT it (name-form law:
+    ///    the honest display name, kind=agent);
+    /// 5. `principal_sub` metadata absent on the identity → backfill it
+    ///    (read-modify-write preserving every other metadata key — the
+    ///    identity's service_token is never touched or echoed).
+    /// A stale legacy arm is REPORTED (health) but never removed here —
+    /// additive-only; legacy removal is the drain phase.
+    ///
+    /// Idempotent: a second run performs zero actions (every step skips
+    /// work already done). The caller writes ONE audit entry naming the
+    /// admin + the delta (the AUDITED guard), then verify-after re-runs
+    /// health (the response's own proof).
+    pub async fn sync(
+        store: &Services,
+        global: &Services,
+        store_id: Option<&str>,
+        user_id: &str,
+    ) -> Result<DirectorySyncReport> {
+        let identities = census_identities(store).await?;
+        let mut groups_created: Vec<String> = Vec::new();
+        let mut members_added: Vec<String> = Vec::new();
+        let mut entries_upserted: Vec<String> = Vec::new();
+        let mut subs_backfilled: Vec<String> = Vec::new();
+        let mut skipped: Vec<DirectoryHealthRow> = Vec::new();
+
+        for asset in &identities {
+            let meta = |key: &str| -> Option<String> {
+                asset
+                    .metadata
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            };
+            let channel_key = meta(CHANNEL_ADDRESS_KEY).or_else(|| meta(AGENT_ID_KEY));
+            let Some(channel_key) = channel_key else {
+                skipped.push(DirectoryHealthRow {
+                    identity_asset_id: asset.id.clone(),
+                    name: Some(asset.title.clone()),
+                    agent_id: meta(AGENT_ID_KEY),
+                    channel_key: None,
+                    pin: "(no channel key)".to_string(),
+                    sub: None,
+                    state: "sub_unknown".to_string(),
+                    detail: Some(
+                        "identity carries neither channel_address nor agent_id — cannot derive the pin"
+                            .to_string(),
+                    ),
+                });
+                continue;
+            };
+            let pin = pin_name(&channel_key);
+
+            // Sub ladder (1).
+            let sub = match resolve_identity_sub(store, global, asset, &pin).await? {
+                Some(s) => s,
+                None => {
+                    skipped.push(DirectoryHealthRow {
+                        identity_asset_id: asset.id.clone(),
+                        name: Some(asset.title.clone()),
+                        agent_id: meta(AGENT_ID_KEY),
+                        channel_key: Some(channel_key.clone()),
+                        pin: pin.clone(),
+                        sub: None,
+                        state: "sub_unknown".to_string(),
+                        detail: Some(
+                            "sub unresolvable from metadata, arms, and the global directory — SKIPPED loud, never guessed (sync it after the IdP-edge mint lands)"
+                                .to_string(),
+                        ),
+                    });
+                    continue;
+                }
+            };
+
+            // Pin arm (2) + member (3) — additive only.
+            let existing = store.groups().get_group_by_name(&pin).await?;
+            match existing {
+                None => {
+                    let group = store
+                        .groups()
+                        .create_group(
+                            &pin,
+                            &format!(
+                                "mem-* arm for identity '{}' (One-Id sync 4b4d87db): the key→sub binding the evaluator's band arm string-matches; member = the principal sub",
+                                asset.title
+                            ),
+                            user_id,
+                        )
+                        .await?;
+                    store.groups().add_member(&group.id, &sub, user_id).await?;
+                    groups_created.push(pin.clone());
+                    members_added.push(format!("{pin}:{sub}"));
+                }
+                Some(group) => {
+                    let members = store.groups().list_members(&group.id).await?;
+                    if !members.iter().any(|m| m.member_id == sub) {
+                        store.groups().add_member(&group.id, &sub, user_id).await?;
+                        members_added.push(format!("{pin}:{sub}"));
+                    }
+                }
+            }
+
+            // Global directory entry (4).
+            if find_entry(global, &sub).await?.is_none() {
+                let request = UpsertDirectoryRequest {
+                    name: Some(display_name(&asset.title)),
+                    kind: Some("agent".to_string()),
+                    email: None,
+                    role: None,
+                };
+                Self::upsert(global, &sub, request, user_id).await?;
+                entries_upserted.push(sub.clone());
+            }
+
+            // principal_sub metadata backfill (5) — read-modify-write so
+            // every other metadata key (agent_id, channel_address,
+            // service_token) survives byte-identical.
+            if meta(PRINCIPAL_SUB_KEY).is_none() {
+                let mut metadata = asset.metadata.clone();
+                metadata.insert(
+                    PRINCIPAL_SUB_KEY.to_string(),
+                    serde_json::Value::String(sub.clone()),
+                );
+                store
+                    .assets()
+                    .update(
+                        &asset.id,
+                        UpdateAssetRequest {
+                            title: None,
+                            content: None,
+                            metadata: Some(metadata),
+                        },
+                        user_id,
+                    )
+                    .await?;
+                subs_backfilled.push(asset.id.clone());
+            }
+        }
+
+        // Verify-after: the response re-runs health — the proof rides the
+        // report (acceptance 3: re-run health = zero gaps, modulo the loud
+        // skips which are named, never hidden).
+        let verify_after = Self::health(store, global, store_id).await?;
+        Ok(DirectorySyncReport {
+            store: store_id.map(|s| s.to_string()),
+            groups_created,
+            members_added,
+            entries_upserted,
+            subs_backfilled,
+            skipped,
+            verify_after,
+        })
+    }
+}
+
+/// The mem-* pin name for a channel key: `mem-<first8>@idp.tanbal.ir`
+/// (runbook §1 byte-form; the first 8 HEX of the CHANNEL KEY — never the
+/// identity id, never the profile id, never derived from the sub).
+pub fn pin_name(channel_key: &str) -> String {
+    let key8: String = channel_key.chars().take(8).collect();
+    format!("mem-{key8}{MEM_ARM_SUFFIX}")
+}
+
+/// The honest display name from an identity title: strip the entity-config
+/// prefixes ("Identity: ", "Agent: ") repeatedly — never fabricate.
+pub fn display_name(title: &str) -> String {
+    let mut name = title.trim().to_string();
+    loop {
+        if let Some(rest) = name.strip_prefix("Identity: ") {
+            name = rest.trim().to_string();
+        } else if let Some(rest) = name.strip_prefix("Agent: ") {
+            name = rest.trim().to_string();
+        } else {
+            break;
+        }
+    }
+    name
+}
+
+/// Census the addressed store's THQ identities (`type=agent-identity`
+/// assets), cursor-paginated.
+async fn census_identities(services: &Services) -> Result<Vec<crate::models::Asset>> {
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let (assets, next) = services
+            .assets()
+            .search(
+                None,
+                vec![("type".to_string(), IDENTITY_TYPE_TAG.to_string())],
+                LIST_PAGE,
+                cursor.as_deref(),
+            )
+            .await?;
+        out.extend(assets);
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve one identity's principal sub — the ladder, in order:
+/// 1. the identity's own `principal_sub` metadata (the Phase-1 ADD fill);
+/// 2. the pin arm's member in this store (the key→sub binding where the
+///    arm already exists);
+/// 3. the LEGACY arm's member (the memory_group name, suffixed or bare —
+///    the deprecated fame-id-derived form still carries the binding);
+/// 4. the global directory by display-name match (the name-form law).
+/// `None` = sub unknown — the caller SKIPS loud, never guesses.
+async fn resolve_identity_sub(
+    store: &Services,
+    global: &Services,
+    asset: &crate::models::Asset,
+    pin: &str,
+) -> Result<Option<String>> {
+    let meta = |key: &str| -> Option<String> {
+        asset
+            .metadata
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+    // 1. metadata.
+    if let Some(sub) = meta(PRINCIPAL_SUB_KEY) {
+        if !sub.trim().is_empty() {
+            return Ok(Some(sub));
+        }
+    }
+    // 2. the pin arm's member.
+    if let Some(group) = store.groups().get_group_by_name(pin).await? {
+        let members = store.groups().list_members(&group.id).await?;
+        if let Some(m) = members.first() {
+            return Ok(Some(m.member_id.clone()));
+        }
+    }
+    // 3. the legacy arm (memory_group metadata; suffixed then bare form).
+    if let Some(legacy) = meta(MEMORY_GROUP_KEY) {
+        for candidate in [format!("{legacy}{MEM_ARM_SUFFIX}"), legacy.clone()] {
+            if candidate == pin {
+                continue; // already tried as the pin arm
+            }
+            if let Some(group) = store.groups().get_group_by_name(&candidate).await? {
+                let members = store.groups().list_members(&group.id).await?;
+                if let Some(m) = members.first() {
+                    return Ok(Some(m.member_id.clone()));
+                }
+            }
+        }
+    }
+    // 4. the global directory by display-name match (exact ci).
+    let want = display_name(&asset.title).to_lowercase();
+    if !want.is_empty() {
+        let mut cursor: Option<String> = None;
+        loop {
+            let (entries, next) =
+                DirectoryService::list(global, LIST_PAGE, cursor.as_deref()).await?;
+            for entry in entries {
+                if entry
+                    .name
+                    .as_deref()
+                    .map(|n| n.to_lowercase() == want)
+                    .unwrap_or(false)
+                {
+                    return Ok(Some(entry.uuid));
+                }
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// One identity's health row: resolve + classify (pure read; the state
+/// machine the gap report and the sync's verify-after both serve).
+async fn health_row(
+    store: &Services,
+    global: &Services,
+    asset: &crate::models::Asset,
+) -> Result<DirectoryHealthRow> {
+    let meta = |key: &str| -> Option<String> {
+        asset
+            .metadata
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+    let agent_id = meta(AGENT_ID_KEY);
+    let channel_address = meta(CHANNEL_ADDRESS_KEY);
+    let channel_key = channel_address.clone().or_else(|| agent_id.clone());
+    let Some(channel_key) = channel_key else {
+        return Ok(DirectoryHealthRow {
+            identity_asset_id: asset.id.clone(),
+            name: Some(asset.title.clone()),
+            agent_id,
+            channel_key: None,
+            pin: "(no channel key)".to_string(),
+            sub: None,
+            state: "sub_unknown".to_string(),
+            detail: Some(
+                "identity carries neither channel_address nor agent_id — cannot derive the pin"
+                    .to_string(),
+            ),
+        });
+    };
+    let pin = pin_name(&channel_key);
+    let sub = resolve_identity_sub(store, global, asset, &pin).await?;
+    let Some(sub) = sub else {
+        return Ok(DirectoryHealthRow {
+            identity_asset_id: asset.id.clone(),
+            name: Some(asset.title.clone()),
+            agent_id,
+            channel_key: Some(channel_key),
+            pin,
+            sub: None,
+            state: "sub_unknown".to_string(),
+            detail: Some(
+                "sub unresolvable from metadata, arms, and the global directory".to_string(),
+            ),
+        });
+    };
+
+    // Stale legacy arm: the recorded memory_group's key fragment differs
+    // from the live channel8 (the Amin-class row — re-keyed at the IdP, the
+    // recorded name left behind).
+    let stale_legacy = meta(MEMORY_GROUP_KEY)
+        .map(|legacy| {
+            let frag = legacy
+                .trim()
+                .trim_start_matches("mem-")
+                .trim_end_matches(MEM_ARM_SUFFIX);
+            let chan8: String = channel_key.chars().take(8).collect();
+            frag != chan8
+        })
+        .unwrap_or(false);
+
+    let arm = store.groups().get_group_by_name(&pin).await?;
+    let arm_has_sub = match &arm {
+        Some(g) => store
+            .groups()
+            .list_members(&g.id)
+            .await?
+            .iter()
+            .any(|m| m.member_id == sub),
+        None => false,
+    };
+    let row_present = find_entry(global, &sub).await?.is_some();
+
+    let (state, detail) = if !arm_has_sub {
+        (
+            "missing_arm",
+            match &arm {
+                None => "pin arm absent — sync creates it + adds the sub".to_string(),
+                Some(_) => "pin arm exists but the sub is not a member — sync adds it".to_string(),
+            },
+        )
+    } else if stale_legacy {
+        (
+            "stale_key",
+            "a legacy mem-* arm recorded under an older key still exists — the DRAIN removes it, never the sync (additive-only)"
+                .to_string(),
+        )
+    } else if !row_present {
+        (
+            "missing_row",
+            "global directory entry missing for the sub — sync upserts it".to_string(),
+        )
+    } else {
+        ("ok", String::new())
+    };
+
+    Ok(DirectoryHealthRow {
+        identity_asset_id: asset.id.clone(),
+        name: Some(asset.title.clone()),
+        agent_id,
+        channel_key: Some(channel_key),
+        pin,
+        sub: Some(sub),
+        state: state.to_string(),
+        detail: (!detail.is_empty()).then_some(detail),
+    })
 }
 
 /// Find a directory entry asset by its principal tag and map it.
