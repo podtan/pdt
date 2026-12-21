@@ -5,6 +5,20 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.63] — 2026-12-21
+
+### Changed — the family walk is PARENT-FIRST (the workspace's own store joins the family)
+
+- The family-arm leg's store set now includes the workspace's OWN store
+  (parent-first, then the sorted sibling leaves) — pre-runbook workspaces
+  may hold their legacy arms in the workspace store itself, not only in
+  sibling leaves. The addressed store keeps priority; the cap and the
+  degrade-to-absent guards are unchanged. Live-proven through the full
+  handler path: a legacy arm + member seeded in the workspace store
+  resolves through the tocpi proxy sync (the pin arm created in the
+  addressed leaf, the directory row written, principal_sub backfilled,
+  verify-after honest).
+
 ## [0.3.62] — 2026-12-21
 
 ### Added — the FAMILY-ARM ladder leg (the Eynak-class cure; the owner's no-manual-backfill ruling)

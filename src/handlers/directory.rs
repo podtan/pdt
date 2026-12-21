@@ -308,41 +308,43 @@ async fn global_services(tx: &TenantState) -> Result<crate::service::Services> {
 
 /// The WORKSPACE FAMILY stores for the sub ladder (the One-Id
 /// amendment's "the mem-* binding where it exists" — the Eynak-class
-/// cure): the sibling stores sharing the addressed store's top-level
-/// workspace root (the fame store, the agent leaves), EXCLUDING the
-/// addressed store itself. Bounded (8) and degraded-loud: a sibling that
-/// fails to open is SKIPPED (never fails the health/sync) — the ladder
-/// simply loses that store's bindings, and the gap report stays honest.
-/// The global store (None) has no family.
+/// cure): the stores sharing the addressed store's top-level workspace
+/// root — the workspace's OWN store FIRST, then the sibling leaves (the
+/// fame store, the agent leaves) — EXCLUDING the addressed store itself.
+/// Bounded (8) and degraded-loud: a family store that fails to open is
+/// SKIPPED (never fails the health/sync) — the ladder simply loses that
+/// store's bindings, and the gap report stays honest. The global store
+/// (None) has no family.
 async fn family_services(tx: &TenantState) -> Vec<crate::service::Services> {
     const FAMILY_CAP: usize = 8;
     let Some(addressed) = tx.instance_id() else {
         return Vec::new();
     };
-    let root = tx
-        .pool
-        .list_instance_tree()
-        .into_iter()
+    let tree = tx.pool.list_instance_tree();
+    let root = tree
+        .iter()
         .find(|(_, child)| child.as_deref() == Some(addressed))
-        .map(|(ws, _)| ws);
+        .map(|(ws, _)| ws.clone());
     let Some(root) = root else {
-        return Vec::new(); // a top-level workspace: no sibling set to walk
+        return Vec::new(); // a top-level workspace: its own store IS the root — no separate family
     };
-    let mut siblings: Vec<String> = tx
-        .pool
-        .list_instance_tree()
-        .into_iter()
+    // Parent-first: the workspace's own store, then the sibling leaves
+    // (sorted for determinism), the addressed store excluded.
+    let mut family_ids: Vec<String> = vec![root.clone()];
+    let mut siblings: Vec<String> = tree
+        .iter()
         .filter(|(ws, _)| ws == &root)
-        .filter_map(|(_, child)| child)
+        .filter_map(|(_, child)| child.clone())
         .filter(|id| id != addressed)
         .collect();
     siblings.sort();
-    siblings.truncate(FAMILY_CAP);
+    family_ids.extend(siblings);
+    family_ids.truncate(FAMILY_CAP);
     let mut family = Vec::new();
-    for id in &siblings {
+    for id in &family_ids {
         match tx.pool.get_services(Some(id)).await {
             Ok(services) => family.push(services),
-            Err(_) => continue, // degraded loud: the sibling's bindings are lost to this run
+            Err(_) => continue, // degraded loud: the store's bindings are lost to this run
         }
     }
     family
