@@ -5,6 +5,43 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.61] — 2026-12-21
+
+### Added — the Directory health + sync surface (the One-Id prerequisite engine, task 4b4d87db part A)
+
+- `GET /api/directory/health` + `POST /api/directory/sync` — the owner's
+  amended prerequisite (2026-12-21): the admin section's engine. The
+  health report censuses the addressed store's identities against their
+  mem-* arms + the global directory catalogue and returns the GAP
+  (states: `ok` / `missing_arm` / `stale_key` / `missing_row` /
+  `sub_unknown`); the sync fills it ADDITIVELY (the directory rows AND
+  the mem-<channel8>@idp.tanbal.ir arms, member = the principal sub —
+  amendment #2) and re-runs health in the response (verify-after).
+- GUARDS: the workspace-admin UNION gate (admin/ws_admin role claim ·
+  registry admin · owner/ws_admin membership rows · the addressed store's
+  instance-admins group — fail-closed honest 403) · AUDITED (one entry
+  per sync: admin + delta + loud skips) · IDEMPOTENT (second run = zero
+  actions) · ADDITIVE-ONLY (the stale legacy arm survives — the drain
+  removes, never the sync) · sub-unresolvable identities are SKIPPED
+  LOUD in the gap, never guessed.
+- 9 new IT gates (`tests/directory_health_sync_it.rs`): the gap listed,
+  one sync fills, verify-after zero-gap clean-store, idempotent,
+  additive-only legacy survival, sub-unknown loud skip, stale-key
+  reporting, pin byte-form, display-name law.
+- Designed against the live tree (50 stores; a4613285 = the 22 Tanbal
+  identities; the Eynak four pre-runbook in 216acef8; the stale-key
+  class live on amin/tizhoosh/hamrah/roshan).
+
+### Fixed — the release lockstep (the tag's crate version now matches)
+
+- The v0.3.60 tag (eb4fb8b @ 9bc3f67) shipped this engine WITHOUT the
+  Cargo.toml bump — a deploy would have served /health = 0.3.59 (the
+  twice-bitten lockstep step, release-procedure rule 2). Caught twice
+  independently (paydar's deploy-play VERSION GUARD + saman's tocpi
+  part-B smoke bring-up). 0.3.61 = the engine at the true version; the
+  v0.3.60 tag object is RESTORED to its original eb4fb8b (never move a
+  pushed tag — paydar's discipline, adopted).
+
 ## [0.3.59] — 2026-12-20
 
 ### Changed — the membership concept composes from the fleet fragment (the CPO policy-plane ruling, f4ad7e59 build-order step 2)
