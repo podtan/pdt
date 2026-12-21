@@ -5,6 +5,39 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.62] — 2026-12-21
+
+### Added — the FAMILY-ARM ladder leg (the Eynak-class cure; the owner's no-manual-backfill ruling)
+
+- The sub ladder gains leg 3.5: the WORKSPACE FAMILY arms. Pre-runbook
+  identities whose legacy mem-* arms live in a SIBLING store of the same
+  workspace family (the fame store, an agent leaf) now resolve their
+  principal sub from the binding that ALREADY EXISTS — the engine reads
+  it across the family the union gate already covers. Grounds (live):
+  the Eynak four (Negah/Tarrah/Kargozar/Rahjoo, born Nov-1) carry their
+  legacy arms in the workspace's fame store while the identity assets sit
+  in the THQ leaf — the addressed-store-only ladder reported sub_unknown
+  for all four and the sync skipped them; the picker could not find them.
+- The family = the sibling stores sharing the addressed store's top-level
+  workspace root (the instance tree), EXCLUDING the addressed store;
+  bounded at 8; each sibling read DEGRADES TO ABSENT — a dead sibling
+  store never fails the health/sync (the gap stays honest).
+- Order: metadata → the pin arm (addressed) → the legacy arm (addressed)
+  → the FAMILY arms (pin, then the legacy candidates, per sibling) → the
+  global directory name match. The addressed store keeps priority; the
+  family leg never guesses (only actual member rows resolve).
+- 2 new IT gates (tests/directory_health_sync_it.rs, 11 total): the
+  Eynak shape (identity in the leaf, the legacy arm + member in the
+  sibling → the sync resolves the sub, creates the pin arm IN THE
+  ADDRESSED STORE, backfills principal_sub, writes the global directory
+  row, verify-after ZERO gaps) + the absent-sibling degradation (the
+  loud skip stands, never guessed).
+- NO MANUAL BACKFILL (the owner's ruling, 2026-12-21): the sync is
+  self-sufficient from the family bindings; the IdP-edge mint (the
+  Kanidm service-account leg) remains the engine's future completeness
+  leg for subs that exist nowhere in the bindings — routed to the
+  IdP-edge coordination, never manual labor.
+
 ## [0.3.61] — 2026-12-21
 
 ### Added — the Directory health + sync surface (the One-Id prerequisite engine, task 4b4d87db part A)

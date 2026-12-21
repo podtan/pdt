@@ -346,12 +346,13 @@ impl DirectoryService {
     pub async fn health(
         store: &Services,
         global: &Services,
+        family: &[&Services],
         store_id: Option<&str>,
     ) -> Result<DirectoryHealthReport> {
         let identities = census_identities(store).await?;
         let mut rows = Vec::new();
         for asset in &identities {
-            rows.push(health_row(store, global, asset).await?);
+            rows.push(health_row(store, global, family, asset).await?);
         }
         let ok = rows.iter().filter(|r| r.state == "ok").count();
         let gaps = rows
@@ -392,6 +393,7 @@ impl DirectoryService {
     pub async fn sync(
         store: &Services,
         global: &Services,
+        family: &[&Services],
         store_id: Option<&str>,
         user_id: &str,
     ) -> Result<DirectorySyncReport> {
@@ -430,7 +432,7 @@ impl DirectoryService {
             let pin = pin_name(&channel_key);
 
             // Sub ladder (1).
-            let sub = match resolve_identity_sub(store, global, asset, &pin).await? {
+            let sub = match resolve_identity_sub(store, global, family, asset, &pin).await? {
                 Some(s) => s,
                 None => {
                     skipped.push(DirectoryHealthRow {
@@ -518,7 +520,7 @@ impl DirectoryService {
         // Verify-after: the response re-runs health — the proof rides the
         // report (acceptance 3: re-run health = zero gaps, modulo the loud
         // skips which are named, never hidden).
-        let verify_after = Self::health(store, global, store_id).await?;
+        let verify_after = Self::health(store, global, family, store_id).await?;
         Ok(DirectorySyncReport {
             store: store_id.map(|s| s.to_string()),
             groups_created,
@@ -590,6 +592,7 @@ async fn census_identities(services: &Services) -> Result<Vec<crate::models::Ass
 async fn resolve_identity_sub(
     store: &Services,
     global: &Services,
+    family: &[&Services],
     asset: &crate::models::Asset,
     pin: &str,
 ) -> Result<Option<String>> {
@@ -627,6 +630,34 @@ async fn resolve_identity_sub(
             }
         }
     }
+    // 3.5 the FAMILY arms (the One-Id amendment's "the mem-* binding
+    // where it exists" — the Eynak-class cure): pre-runbook identities
+    // whose legacy arms live in a SIBLING store of the same workspace
+    // family (the fame store, an agent leaf). The binding is data that
+    // already exists; the engine reads it across the family the union
+    // gate already covers. Each sibling read degrades to absent — a dead
+    // sibling store never fails the resolution.
+    for family_store in family {
+        if let Some(group) = family_store.groups().get_group_by_name(pin).await? {
+            let members = family_store.groups().list_members(&group.id).await?;
+            if let Some(m) = members.first() {
+                return Ok(Some(m.member_id.clone()));
+            }
+        }
+        if let Some(legacy) = meta(MEMORY_GROUP_KEY) {
+            for candidate in [format!("{legacy}{MEM_ARM_SUFFIX}"), legacy.clone()] {
+                if candidate == pin {
+                    continue;
+                }
+                if let Some(group) = family_store.groups().get_group_by_name(&candidate).await? {
+                    let members = family_store.groups().list_members(&group.id).await?;
+                    if let Some(m) = members.first() {
+                        return Ok(Some(m.member_id.clone()));
+                    }
+                }
+            }
+        }
+    }
     // 4. the global directory by display-name match (exact ci).
     let want = display_name(&asset.title).to_lowercase();
     if !want.is_empty() {
@@ -658,6 +689,7 @@ async fn resolve_identity_sub(
 async fn health_row(
     store: &Services,
     global: &Services,
+    family: &[&Services],
     asset: &crate::models::Asset,
 ) -> Result<DirectoryHealthRow> {
     let meta = |key: &str| -> Option<String> {
@@ -686,7 +718,7 @@ async fn health_row(
         });
     };
     let pin = pin_name(&channel_key);
-    let sub = resolve_identity_sub(store, global, asset, &pin).await?;
+    let sub = resolve_identity_sub(store, global, family, asset, &pin).await?;
     let Some(sub) = sub else {
         return Ok(DirectoryHealthRow {
             identity_asset_id: asset.id.clone(),

@@ -135,7 +135,7 @@ async fn ac1_health_lists_the_gap_before_sync() {
     let services = setup_services().await;
     seed_identity_legacy(&services).await;
 
-    let report = DirectoryService::health(&services, &services, Some("test-store"))
+    let report = DirectoryService::health(&services, &services, &[], Some("test-store"))
         .await
         .expect("health");
     assert_eq!(report.identities_total, 1, "the identity is censused");
@@ -160,7 +160,7 @@ async fn ac2_sync_fills_the_gap_and_verify_after_is_clean() {
     let services = setup_services().await;
     seed_identity_legacy(&services).await;
 
-    let report = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+    let report = DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
         .await
         .expect("sync");
     assert_eq!(
@@ -232,7 +232,7 @@ async fn ac3_verify_after_zero_gaps_on_a_clean_store() {
     .await
     .expect("directory seed");
 
-    let before = DirectoryService::health(&services, &services, Some("test-store"))
+    let before = DirectoryService::health(&services, &services, &[], Some("test-store"))
         .await
         .expect("health before");
     assert_eq!(
@@ -241,7 +241,7 @@ async fn ac3_verify_after_zero_gaps_on_a_clean_store() {
         "missing arm + the sub resolves by name"
     );
 
-    let report = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+    let report = DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
         .await
         .expect("sync");
     assert!(
@@ -256,10 +256,10 @@ async fn ac5_second_sync_changes_nothing() {
     let services = setup_services().await;
     seed_identity_legacy(&services).await;
 
-    let first = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+    let first = DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
         .await
         .expect("sync 1");
-    let second = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+    let second = DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
         .await
         .expect("sync 2");
     assert!(second.groups_created.is_empty(), "idempotent: no re-create");
@@ -281,7 +281,7 @@ async fn ac7_additive_only_the_legacy_arm_survives() {
     seed_identity_legacy(&services).await;
     let legacy_name = format!("mem-{}", &LEGACY_LEAF[..8]);
 
-    DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+    DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
         .await
         .expect("sync");
 
@@ -324,7 +324,7 @@ async fn ac8_sub_unknown_is_skipped_loud_never_guessed() {
         .await
         .expect("ghost identity create");
 
-    let report = DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+    let report = DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
         .await
         .expect("sync");
     assert_eq!(report.skipped.len(), 1, "the ghost is skipped");
@@ -345,11 +345,11 @@ async fn stale_key_row_is_reported_and_the_pin_still_fills() {
     // pin arm exists; the sync fills the pin (the drain removes the legacy).
     let services = setup_services().await;
     let asset_id = seed_identity_legacy(&services).await;
-    DirectoryService::sync(&services, &services, Some("test-store"), ADMIN)
+    DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
         .await
         .expect("sync");
 
-    let report = DirectoryService::health(&services, &services, Some("test-store"))
+    let report = DirectoryService::health(&services, &services, &[], Some("test-store"))
         .await
         .expect("health 2");
     // The pin arm now exists with the sub; the LEGACY arm (a different key)
@@ -383,4 +383,151 @@ fn display_name_strips_entity_prefixes_never_fabricates() {
     assert_eq!(display_name("Identity: Agent: Bonyan"), "Bonyan");
     assert_eq!(display_name("Agent: payam"), "payam");
     assert_eq!(display_name("Bare Name"), "Bare Name");
+}
+
+// ─── THE FAMILY-ARM LEG (the Eynak-class cure, 2026-12-21) ──────────────
+// The One-Id amendment's "the mem-* binding where it exists": pre-runbook
+// identities whose legacy arms live in a SIBLING store of the same
+// workspace family. The binding is data that already exists — the engine
+// reads it across the family the union gate already covers. Live grounds:
+// the Eynak four (Negah/Tarrah/Kargozar/Rahjoo, born Nov-1) carry their
+// legacy arms in the workspace's fame store while the identity assets sit
+// in the THQ leaf — the addressed-store-only ladder reported sub_unknown
+// for all four (the owner's live screenshots) and the sync skipped them.
+
+#[tokio::test]
+async fn family_arm_resolves_the_sub_from_a_sibling_store() {
+    // The Eynak shape: the identity asset in the ADDRESSED store (the THQ
+    // leaf), the legacy arm WITH its member=sub in a SIBLING (the fame
+    // store). The family ladder resolves the sub; the sync then creates
+    // the pin arm IN THE ADDRESSED STORE, backfills principal_sub, and
+    // writes the global directory row — the agent becomes findable.
+    let addressed = setup_services().await;
+    let sibling = setup_services().await;
+    let global = setup_services().await;
+
+    // The identity in the addressed store: channel_address + the legacy
+    // memory_group name, NO principal_sub (the pre-runbook birth).
+    let channel = CHANNEL;
+    let legacy_name = format!("mem-{}@idp.tanbal.ir", &channel[..8]);
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        CHANNEL_ADDRESS_KEY.to_string(),
+        serde_json::Value::String(channel.to_string()),
+    );
+    metadata.insert(
+        MEMORY_GROUP_KEY.to_string(),
+        serde_json::Value::String(legacy_name.clone()),
+    );
+    let asset = addressed
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Agent: Tarrah".to_string(),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: "agent-identity".to_string(),
+                }],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("the identity asset");
+
+    // The legacy arm in the SIBLING store WITH the member (the binding
+    // that already exists — the datum the ladder could not reach before).
+    let arm = sibling
+        .groups()
+        .create_group(&legacy_name, "the pre-runbook legacy arm", ADMIN)
+        .await
+        .expect("the legacy arm");
+    sibling
+        .groups()
+        .add_member(&arm.id, SUB, ADMIN)
+        .await
+        .expect("the member binding");
+
+    let family = vec![&sibling];
+    let report = DirectoryService::sync(&addressed, &global, &family, Some("thq-leaf"), ADMIN)
+        .await
+        .expect("sync");
+
+    // The sub resolved FROM THE FAMILY — nothing skipped, the arm filled.
+    assert!(
+        report.skipped.is_empty(),
+        "the family binding resolves the sub: {:?}",
+        report.skipped
+    );
+    assert_eq!(
+        report.groups_created,
+        vec![pin_name(channel)],
+        "the pin arm is created IN THE ADDRESSED STORE"
+    );
+    assert_eq!(
+        report.members_added,
+        vec![format!("{}:{}", pin_name(channel), SUB)],
+        "the member is the family-sourced sub"
+    );
+    assert_eq!(
+        report.subs_backfilled,
+        vec![asset.id],
+        "principal_sub backfilled"
+    );
+
+    // The global directory row: the agent is now FINDABLE by name.
+    let resolved = DirectoryService::resolve_by_query(&global, "tarrah")
+        .await
+        .expect("resolve");
+    assert_eq!(resolved.principal_uuid, SUB);
+
+    // Verify-after: the identity reads ok (arm + member + row all exact).
+    assert_eq!(
+        report.verify_after.gaps.len(),
+        0,
+        "zero gaps after the fill"
+    );
+}
+
+#[tokio::test]
+async fn family_degrades_loud_when_a_sibling_is_absent() {
+    // A sibling store whose bindings don't cover the identity → the ladder
+    // falls through to sub_unknown and the sync SKIPS LOUD — the family
+    // leg never guesses and never fails the run.
+    let addressed = setup_services().await;
+    let sibling = setup_services().await; // empty: no arms at all
+    let global = setup_services().await;
+
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        CHANNEL_ADDRESS_KEY.to_string(),
+        serde_json::Value::String(CHANNEL.to_string()),
+    );
+    addressed
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Agent: Negah".to_string(),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: "agent-identity".to_string(),
+                }],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("the identity asset");
+
+    let family = vec![&sibling];
+    let report = DirectoryService::sync(&addressed, &global, &family, Some("thq-leaf"), ADMIN)
+        .await
+        .expect("sync still succeeds");
+    assert_eq!(report.skipped.len(), 1, "the loud skip stands");
+    assert_eq!(report.skipped[0].state, "sub_unknown");
+    assert!(report.groups_created.is_empty(), "never guessed");
 }

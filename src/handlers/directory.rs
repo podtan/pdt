@@ -306,6 +306,48 @@ async fn global_services(tx: &TenantState) -> Result<crate::service::Services> {
         .map_err(|e| ApiError::Internal(format!("global store resolution failed: {e}")))
 }
 
+/// The WORKSPACE FAMILY stores for the sub ladder (the One-Id
+/// amendment's "the mem-* binding where it exists" — the Eynak-class
+/// cure): the sibling stores sharing the addressed store's top-level
+/// workspace root (the fame store, the agent leaves), EXCLUDING the
+/// addressed store itself. Bounded (8) and degraded-loud: a sibling that
+/// fails to open is SKIPPED (never fails the health/sync) — the ladder
+/// simply loses that store's bindings, and the gap report stays honest.
+/// The global store (None) has no family.
+async fn family_services(tx: &TenantState) -> Vec<crate::service::Services> {
+    const FAMILY_CAP: usize = 8;
+    let Some(addressed) = tx.instance_id() else {
+        return Vec::new();
+    };
+    let root = tx
+        .pool
+        .list_instance_tree()
+        .into_iter()
+        .find(|(_, child)| child.as_deref() == Some(addressed))
+        .map(|(ws, _)| ws);
+    let Some(root) = root else {
+        return Vec::new(); // a top-level workspace: no sibling set to walk
+    };
+    let mut siblings: Vec<String> = tx
+        .pool
+        .list_instance_tree()
+        .into_iter()
+        .filter(|(ws, _)| ws == &root)
+        .filter_map(|(_, child)| child)
+        .filter(|id| id != addressed)
+        .collect();
+    siblings.sort();
+    siblings.truncate(FAMILY_CAP);
+    let mut family = Vec::new();
+    for id in &siblings {
+        match tx.pool.get_services(Some(id)).await {
+            Ok(services) => family.push(services),
+            Err(_) => continue, // degraded loud: the sibling's bindings are lost to this run
+        }
+    }
+    family
+}
+
 /// Directory HEALTH (read-only): the addressed store's identity census vs
 /// its mem-* arms + the global directory catalogue. UNION-gated.
 #[utoipa::path(
@@ -323,7 +365,10 @@ pub async fn directory_health(
 ) -> Result<Json<DirectoryHealthReport>> {
     health_sync_gate(&tx, &user).await?;
     let global = global_services(&tx).await?;
-    let report = DirectoryService::health(tx.services(), &global, tx.instance_id()).await?;
+    let family = family_services(&tx).await;
+    let family_refs: Vec<&crate::service::Services> = family.iter().collect();
+    let report =
+        DirectoryService::health(tx.services(), &global, &family_refs, tx.instance_id()).await?;
     Ok(Json(report))
 }
 
@@ -346,8 +391,16 @@ pub async fn directory_sync(
 ) -> Result<Json<DirectorySyncReport>> {
     health_sync_gate(&tx, &user).await?;
     let global = global_services(&tx).await?;
-    let report =
-        DirectoryService::sync(tx.services(), &global, tx.instance_id(), &user.user_id).await?;
+    let family = family_services(&tx).await;
+    let family_refs: Vec<&crate::service::Services> = family.iter().collect();
+    let report = DirectoryService::sync(
+        tx.services(),
+        &global,
+        &family_refs,
+        tx.instance_id(),
+        &user.user_id,
+    )
+    .await?;
     // THE AUDITED guard: one entry per sync naming the admin + the delta.
     let _ = tx
         .services()
