@@ -4,6 +4,7 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
+use base64::Engine as _;
 use futures::future::BoxFuture;
 use pep::{
     oidc::types::{JwtClaims, JwtValidationOptions},
@@ -12,6 +13,7 @@ use pep::{
 use std::{
     sync::Arc,
     task::{Context, Poll},
+    time::Instant,
 };
 use tower::{Layer, Service};
 
@@ -163,6 +165,7 @@ where
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
+            let started = Instant::now();
             if !config.enabled {
                 // If auth is disabled, we inject mock claims if dev_mode is true
                 if config.dev_mode {
@@ -180,7 +183,9 @@ where
                         req.extensions_mut().insert(AuthEnrichment::Enriched);
                         return inner.call(req).await;
                     }
-                    return Ok(AuthError::MissingToken.into_response());
+                    let resp = AuthError::MissingToken.into_response();
+                    log_rejection(&req, started, &resp, "-", "missing token", None);
+                    return Ok(resp);
                 }
             };
 
@@ -239,14 +244,32 @@ where
                                  answering 503 auth_degraded (issue 365be03f)",
                                 e
                             );
-                            return Ok(crate::error::ApiError::AuthDegraded.into_response());
+                            let resp = crate::error::ApiError::AuthDegraded.into_response();
+                            log_rejection(
+                                &req,
+                                started,
+                                &resp,
+                                &claims.sub,
+                                &format!("{e}"),
+                                Some(&token),
+                            );
+                            return Ok(resp);
                         }
                         tracing::warn!(
                             "Auth: userinfo enrichment FAILED — answering 401 with retry \
                              signal (default-role fallback removed, request fails loudly): {}",
                             e
                         );
-                        return Ok(AuthError::EnrichmentFailed(format!("{}", e)).into_response());
+                        let resp = AuthError::EnrichmentFailed(format!("{e}")).into_response();
+                        log_rejection(
+                            &req,
+                            started,
+                            &resp,
+                            &claims.sub,
+                            &format!("{e}"),
+                            Some(&token),
+                        );
+                        return Ok(resp);
                     }
                     // Layer 2 (defense in depth): pep >= 0.5.8 fails closed on
                     // userinfo HTTP errors, but a 200 response carrying no
@@ -265,10 +288,124 @@ where
                     req.extensions_mut().insert(claims);
                     inner.call(req).await
                 }
-                Err(e) => Ok(AuthError::PepError(e).into_response()),
+                Err(e) => {
+                    let err = AuthError::PepError(e);
+                    let reason = err.to_string();
+                    let resp = err.into_response();
+                    log_rejection(&req, started, &resp, "-", &reason, Some(&token));
+                    Ok(resp)
+                }
             }
         })
     }
+}
+
+/// The auth layer's REJECTION line — the 401 variant of the router access
+/// line (issue 25af7c4e, Kavosh #525): `request_duration_logger` sits INSIDE
+/// the auth layer, so a request the auth layer rejects never reaches it — a
+/// missing-token or expired-token read storm left ZERO request lines at
+/// every layer (the '-' caller branch of v0.3.65 is unreachable with auth
+/// on). This keeps the access grammar (`{method} {path} → {status} {ms}ms
+/// caller=…`) so ONE journal read counts every request, authenticated or
+/// not, and appends the rejection `reason` plus the token's UNVERIFIED
+/// self-description: `kid`/`iss` from the JWT header/payload (decoded
+/// without signature validation — a diagnostic naming the storm's source
+/// plane and key, never authorization material) and `token_sub` only when
+/// no verified caller exists. The token itself is never logged. WARN: a
+/// rejected request is this layer's anomaly class, the level its other
+/// rejections already speak.
+fn log_rejection(
+    req: &Request,
+    started: Instant,
+    resp: &Response,
+    caller: &str,
+    reason: &str,
+    token: Option<&str>,
+) {
+    tracing::warn!(
+        "{}",
+        rejection_line(
+            req.method(),
+            req.uri().path(),
+            resp.status().as_u16(),
+            started.elapsed().as_millis(),
+            caller,
+            reason,
+            token,
+        )
+    );
+}
+
+/// Compose the rejection line (pure — the unit-tested heart of
+/// `log_rejection`): the access grammar, then `kid`/`iss` whenever the token
+/// self-describes, `token_sub` only when no verified caller exists, and the
+/// reason LAST (it is free text from the wire contract).
+fn rejection_line(
+    method: &axum::http::Method,
+    path: &str,
+    status: u16,
+    ms: u128,
+    caller: &str,
+    reason: &str,
+    token: Option<&str>,
+) -> String {
+    let reason: String = reason
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let mut line = format!("{method} {path} → {status} {ms}ms caller={caller}");
+    if let Some(desc) = token.and_then(token_self_description) {
+        if let Some(kid) = desc.kid {
+            line.push_str(&format!(" kid={kid}"));
+        }
+        if let Some(iss) = desc.iss {
+            line.push_str(&format!(" iss={iss}"));
+        }
+        if caller == "-" {
+            if let Some(sub) = desc.sub {
+                line.push_str(&format!(" token_sub={sub}"));
+            }
+        }
+    }
+    line.push_str(&format!(" reason={reason}"));
+    line
+}
+
+/// The token's own header `kid` and payload `sub`/`iss` — what the token
+/// SAYS about itself, decoded WITHOUT verification (diagnostic only).
+#[derive(Debug, PartialEq, Eq, Default)]
+struct TokenSelfDescription {
+    kid: Option<String>,
+    sub: Option<String>,
+    iss: Option<String>,
+}
+
+/// Decode the UNVERIFIED self-description of a bearer: `None` unless the
+/// bearer is a three-segment JWT whose header and payload decode as JSON
+/// objects (garbage → honest absence, never a guess).
+fn token_self_description(token: &str) -> Option<TokenSelfDescription> {
+    let mut parts = token.split('.');
+    let header = parts.next()?;
+    let payload = parts.next()?;
+    if parts.next().is_none() {
+        return None;
+    }
+    let field = |segment: &str, key: &str| -> Option<String> {
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(segment)
+            .ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        value.get(key)?.as_str().map(str::to_string)
+    };
+    let desc = TokenSelfDescription {
+        kid: field(header, "kid"),
+        sub: field(payload, "sub"),
+        iss: field(payload, "iss"),
+    };
+    // A decodable three-segment shape with none of the three fields read is
+    // still a self-description (an honest "nothing named") — None is
+    // reserved for the not-a-JWT class.
+    Some(desc)
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -301,4 +438,118 @@ fn inject_mock_claims(req: &mut Request) {
         extra,
     };
     req.extensions_mut().insert(claims);
+}
+
+#[cfg(test)]
+mod rejection_line_tests {
+    use super::*;
+    use axum::http::Method;
+
+    fn b64(s: &str) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s)
+    }
+
+    fn jwt(header: &str, payload: &str) -> String {
+        format!("{}.{}.c2ln", b64(header), b64(payload))
+    }
+
+    /// Not-a-JWT bearers have no self-description (honest absence — the
+    /// garbage-bearer 401 names nothing it cannot read).
+    #[test]
+    fn garbage_token_has_no_self_description() {
+        assert!(token_self_description("garbage").is_none());
+        assert!(token_self_description("a.b").is_none());
+        assert!(token_self_description("").is_none());
+    }
+
+    /// kid/iss/sub are read from header/payload WITHOUT verification — the
+    /// signature segment is never consulted (the diagnostic contract).
+    #[test]
+    fn self_description_reads_kid_iss_sub_unverified() {
+        let t = jwt(
+            r#"{"alg":"RS256","kid":"78c615b57c4b"}"#,
+            r#"{"sub":"9f2a3bed-cf29","iss":"https://idp.tanbal.ir","aud":"pdt-api"}"#,
+        );
+        let d = token_self_description(&t).expect("decodable");
+        assert_eq!(d.kid.as_deref(), Some("78c615b57c4b"));
+        assert_eq!(d.iss.as_deref(), Some("https://idp.tanbal.ir"));
+        assert_eq!(d.sub.as_deref(), Some("9f2a3bed-cf29"));
+    }
+
+    /// A decodable shape with none of the three fields is an honest empty
+    /// description, not the not-a-JWT class.
+    #[test]
+    fn decodable_shape_without_fields_is_empty_not_absent() {
+        let d =
+            token_self_description(&jwt(r#"{"alg":"none"}"#, r#"{"aud":"x"}"#)).expect("decodable");
+        assert_eq!(d, TokenSelfDescription::default());
+    }
+
+    /// The missing-token line: the access grammar, caller='-', no token
+    /// fields, the reason last.
+    #[test]
+    fn missing_token_line_keeps_the_access_grammar() {
+        assert_eq!(
+            rejection_line(
+                &Method::GET,
+                "/api/assets",
+                401,
+                0,
+                "-",
+                "missing token",
+                None
+            ),
+            "GET /api/assets → 401 0ms caller=- reason=missing token"
+        );
+    }
+
+    /// token_sub rides ONLY when no verified caller exists; kid/iss ride
+    /// whenever decodable; the token itself never appears.
+    #[test]
+    fn token_sub_only_without_a_verified_caller_and_never_the_token() {
+        let t = jwt(
+            r#"{"alg":"RS256","kid":"k1"}"#,
+            r#"{"sub":"s1","iss":"https://idp.example"}"#,
+        );
+        assert_eq!(
+            rejection_line(&Method::GET, "/api/assets", 401, 3, "-", "PEP error: expired", Some(&t)),
+            "GET /api/assets → 401 3ms caller=- kid=k1 iss=https://idp.example token_sub=s1 reason=PEP error: expired"
+        );
+        assert_eq!(
+            rejection_line(
+                &Method::GET,
+                "/api/assets",
+                503,
+                3,
+                "s1",
+                "degraded",
+                Some(&t)
+            ),
+            "GET /api/assets → 503 3ms caller=s1 kid=k1 iss=https://idp.example reason=degraded"
+        );
+        let line = rejection_line(
+            &Method::GET,
+            "/api/assets",
+            401,
+            0,
+            "-",
+            "PEP error: Invalid JWT header",
+            Some("garbage"),
+        );
+        assert_eq!(
+            line,
+            "GET /api/assets → 401 0ms caller=- reason=PEP error: Invalid JWT header"
+        );
+        assert!(!rejection_line(&Method::GET, "/", 401, 0, "-", "x", Some(&t)).contains(&t));
+        assert!(!rejection_line(&Method::GET, "/", 401, 0, "-", "x", Some(&t)).contains("c2ln"));
+    }
+
+    /// A multi-line reason is flattened — one request, one line.
+    #[test]
+    fn reason_newlines_are_flattened() {
+        assert_eq!(
+            rejection_line(&Method::GET, "/api/assets", 401, 0, "-", "a\nb\rc", None),
+            "GET /api/assets → 401 0ms caller=- reason=a b c"
+        );
+    }
 }

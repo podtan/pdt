@@ -5,6 +5,27 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.66] — 2026-12-22
+
+### Fixed — the auth layer's rejection line (issue 25af7c4e, Kavosh #525)
+
+- Every request the auth layer REJECTS now leaves a line in the router
+  access grammar — `{method} {path} → {status} {ms}ms caller=… reason=…`
+  at WARN from `pdt::auth::middleware`. v0.3.65's caller field sits on a
+  logger INSIDE the auth layer, so missing-token / invalid-token /
+  expired-token requests (the 401 variant of the read-storm scenario)
+  left zero request lines at every layer. One journal read now counts
+  every request, authenticated or not.
+- The line carries what the token says about itself, decoded WITHOUT
+  verification (diagnostic only, never authorization material): `kid=` and
+  `iss=` from the JWT header/payload, and `token_sub=` only when no
+  verified caller exists. A missing-token line names nothing it cannot
+  read; the token itself is never logged. The two enrichment-rejection
+  sites (503 auth_degraded / 401 token_expired) already WARNed with the
+  cause — they now also carry this line with the VERIFIED caller, so a
+  token-expiry storm names its principals. No behaviour change: the wire
+  contract (statuses, bodies, WWW-Authenticate) is untouched.
+
 ## [0.3.65] — 2026-12-22
 
 ### Added — the caller field on the router access line (paydar's read-storm ask, block 451)

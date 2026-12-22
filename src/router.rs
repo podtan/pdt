@@ -44,8 +44,12 @@ use pep::cedar::CedarAuthorizer;
 /// authenticated principal's `sub` from the claims the auth layer already
 /// inserted — the crest's source names itself in one journal read instead
 /// of a cross-service inference hunt. `-` = no claims reached the logger
-/// (honest absence, never a guess). No behaviour change: a read of
-/// extensions, not a gate.
+/// (honest absence, never a guess; with auth on, the logger sits INSIDE the
+/// auth layer, so `-` here is reachable only when auth is off). Requests the
+/// auth layer REJECTS never reach this logger — the auth layer emits its
+/// own line in this same grammar, with `reason=` and the caller it could
+/// verify, at WARN (issue 25af7c4e): one journal read counts every request.
+/// No behaviour change: a read of extensions, not a gate.
 async fn request_duration_logger(
     req: axum::extract::Request,
     next: axum::middleware::Next,
