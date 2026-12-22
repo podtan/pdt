@@ -39,12 +39,24 @@ use pep::cedar::CedarAuthorizer;
 /// makes an O(store) read path VISIBLE per request instead of discoverable
 /// by inference (the Cedar-wave datum was reconstructed from load graphs;
 /// the next one names itself in the journal).
+///
+/// The line carries the CALLER (paydar's read-storm ask, block 451): the
+/// authenticated principal's `sub` from the claims the auth layer already
+/// inserted — the crest's source names itself in one journal read instead
+/// of a cross-service inference hunt. `-` = no claims reached the logger
+/// (honest absence, never a guess). No behaviour change: a read of
+/// extensions, not a gate.
 async fn request_duration_logger(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let caller = req
+        .extensions()
+        .get::<pep::oidc::types::JwtClaims>()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "-".to_string());
     let start = std::time::Instant::now();
     let resp = next.run(req).await;
     let elapsed = start.elapsed();
@@ -52,10 +64,10 @@ async fn request_duration_logger(
     let status = resp.status().as_u16();
     if elapsed >= std::time::Duration::from_millis(1000) {
         tracing::warn!(
-            "{method} {path} → {status} {ms}ms (SLOW — the O(store) read-path tell, 787505b7)"
+            "{method} {path} → {status} {ms}ms caller={caller} (SLOW — the O(store) read-path tell, 787505b7)"
         );
     } else {
-        tracing::info!("{method} {path} → {status} {ms}ms");
+        tracing::info!("{method} {path} → {status} {ms}ms caller={caller}");
     }
     resp
 }

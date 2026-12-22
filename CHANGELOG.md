@@ -5,6 +5,18 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.65] — 2026-12-22
+
+### Added — the caller field on the router access line (paydar's read-storm ask, block 451)
+
+- Every request-duration log line (INFO and the ≥1s SLOW WARN) now carries
+  `caller=<principal sub>` — read from the JWT claims the auth layer
+  already inserted; `-` when no claims reached the logger. No behaviour
+  change: a read of request extensions, not a gate. The read storm's
+  source (the ≈460 reads/min machine-poller floor and the by-id fan-out
+  crests) names itself in one journal read instead of a cross-service
+  inference hunt.
+
 ## [0.3.64] — 2026-12-21
 
 ### Added — the access explainer: GET /api/assets/{id}/access (D5 slice 1, task 638274c2)
