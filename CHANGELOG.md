@@ -5,6 +5,31 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.64] — 2026-12-21
+
+### Added — the access explainer: GET /api/assets/{id}/access (D5 slice 1, task 638274c2)
+
+- "Who can see this?" computed by the SAME Cedar evaluator the read path
+  enforces with: every listed viewer's View request runs through the
+  production evaluator with the candidate's server-resolvable
+  authorization inputs (native groups ∪ chain-resolved memberships ∪
+  seats). Read-only — the caller's own View gate runs first (the same
+  check `get_asset` runs; the audited admin bypass included).
+- The band entries are classified by how their membership resolves:
+  `group` (a PDT-native row; members enumerated), `sub` (the eda88e15
+  byte-exact principal entry — the sub IS the viewer), `platform_wide` /
+  `token_only` (membership rides the token claim — named in
+  `unenumerable`, never undercounted silently; the idm_all_accounts@…
+  form names its every-account blast radius).
+- `evaluate_view_noaudit`: the per-candidate evaluator — the audited
+  twin's decision logic WITHOUT the admin-bypass audit write (an
+  N-candidate enumeration must not own the audit journal; the caller's
+  own gate still audits). Parity with the audited twin pinned by IT.
+- IT gates (6): band classification (native/mirror/sub/platform-wide/
+  token-only), evaluator parity noaudit==audited across 8 input shapes,
+  the zero-audit law, via precedence (admin > creator > band > member >
+  mode), grandfathered/private honesty.
+
 ## [0.3.63] — 2026-12-21
 
 ### Changed — the family walk is PARENT-FIRST (the workspace's own store joins the family)

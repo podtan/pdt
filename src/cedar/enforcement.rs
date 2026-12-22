@@ -1194,6 +1194,40 @@ pub async fn check_permission_resolved(
     )
 }
 
+/// The access-explainer's per-candidate evaluation (D5 slice 1, task
+/// 638274c2) — the SAME resolution + evaluator as
+/// `check_permission_resolved`, WITHOUT the admin-bypass audit write:
+/// the explainer enumerates N candidates per click and the audited twin
+/// would write N admin-bypass journal rows per render (the warn-once
+/// flood class in reverse — a UI element must not own the audit
+/// journal). The CALLER's own View gate above still runs the audited
+/// path; only the per-candidate enumeration is silent, and it grants
+/// nothing — it reads.
+pub fn evaluate_view_noaudit(
+    authorizer: &CedarAuthorizer,
+    resolved: &ResolvedAuthz,
+    claims: &JwtClaims,
+    asset: &Asset,
+) -> Result<bool, ApiError> {
+    if !should_enforce_cedar(asset) {
+        return Ok(true); // Grandfathered — open access
+    }
+    if resolved.admin_bypass {
+        return Ok(true);
+    }
+    let member_flag =
+        resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
+    evaluate_permission_member(
+        authorizer,
+        claims,
+        &resolved.effective_groups,
+        member_flag,
+        &resolved.seat_workspaces,
+        "View",
+        asset,
+    )
+}
+
 /// Evaluate a Cedar authorization request for a specific asset.
 ///
 /// Returns `Ok(true)` if the action is allowed, `Ok(false)` if denied.

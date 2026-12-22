@@ -106,6 +106,13 @@ pub fn build_router(
             "/api/assets/{id}/auth-context",
             put(handlers::assets::update_auth_context),
         )
+        // Access explainer (D5 slice 1, task 638274c2) — "who can see
+        // this?" computed by the same Cedar evaluator; read-only, the
+        // caller's own View gate runs first.
+        .route(
+            "/api/assets/{id}/access",
+            get(handlers::assets::get_asset_access),
+        )
         // Adopt route (same-uuid materialization — CPO ruling 6d86ee70,
         // the Path A adopt's first-class path; platform-admin custody,
         // duplicate-barred, audited atomically)

@@ -12,10 +12,11 @@ use crate::auth::{AuthenticatedUser, Enrichment};
 use crate::cedar::enforcement::TenantState;
 use crate::error::{ApiError, Result};
 use crate::models::{
-    AddTagRequest, AdoptAssetRequest, Asset, CreateAssetRequest, MergeMetadataRequest,
-    PaginatedResponse, Tag, UpdateAssetRequest, UpdateAuthContextRequest,
+    AccessGrant, AccessViewer, AddTagRequest, AdoptAssetRequest, Asset, AssetAccessReport,
+    CreateAssetRequest, MergeMetadataRequest, PaginatedResponse, Tag, UnenumerableGrant,
+    UpdateAssetRequest, UpdateAuthContextRequest,
 };
-use crate::service::AssetService;
+use crate::service::{AssetService, DirectoryService};
 use crate::tenant::TenantPoolManager;
 
 /// The server-side page ceiling (LEG 2, 787505b7 — BOUNDED PAGES): the
@@ -296,6 +297,334 @@ pub async fn get_asset(
     }
 
     Ok(Json(asset))
+}
+
+/// The directory-walk cap for the access explainer's candidate universe
+/// (D5 slice 1, task 638274c2). The directory is small by design (the
+/// same bound family the picker's 500-cap walks); hitting the cap sets
+/// `truncated` — the report reads as the floor it is, never silently
+/// partial.
+const ACCESS_WALK_CAP: usize = 1000;
+
+/// The directory page size for the explainer's candidate walk.
+const ACCESS_WALK_PAGE: i64 = 200;
+
+/// Classify ONE band entry by how its membership resolves server-side.
+/// Order matters: a native group row wins (its members are enumerable
+/// even when the name is an IdP SPN form — the band mirrors); a bare
+/// principal-sub entry IS the viewer (the eda88e15 arm); the rest ride
+/// tokens and are named unenumerable rather than undercounted silently.
+pub async fn classify_band_entry(
+    services: &crate::service::Services,
+    entry: &str,
+) -> Result<(AccessGrant, Option<UnenumerableGrant>)> {
+    // A bare principal-sub entry (uuid form) — the eda88e15 byte-exact
+    // sub arm matches it directly against the principal's sub attribute.
+    if uuid::Uuid::parse_str(entry).is_ok() {
+        return Ok((
+            AccessGrant {
+                entry: entry.to_string(),
+                kind: "sub".to_string(),
+                members: None,
+            },
+            None,
+        ));
+    }
+    // A PDT-native group row — members enumerable from the store.
+    if let Some(group) = services.groups().get_group_by_name(entry).await? {
+        let members = services.groups().list_members(&group.id).await?.len();
+        return Ok((
+            AccessGrant {
+                entry: entry.to_string(),
+                kind: "group".to_string(),
+                members: Some(members),
+            },
+            None,
+        ));
+    }
+    // Platform-wide IdP form with no native row (idm_all_accounts@… is
+    // the 52c212e0 specimen): membership rides the token claim — every
+    // authenticated account for the all-accounts form. Named, never
+    // undercounted.
+    if crate::cedar::authz_mode::entry_is_platform_wide(entry) {
+        let reason = "platform-wide IdP group form with no PDT-native row — membership rides the token claim and is not enumerable server-side (for the all-accounts form: every authenticated account)".to_string();
+        return Ok((
+            AccessGrant {
+                entry: entry.to_string(),
+                kind: "platform_wide".to_string(),
+                members: None,
+            },
+            Some(UnenumerableGrant {
+                entry: entry.to_string(),
+                reason,
+            }),
+        ));
+    }
+    // Any other group name with no native row — token-side membership.
+    let reason =
+        "no PDT-native group row — membership rides the token claim and is not enumerable server-side"
+            .to_string();
+    Ok((
+        AccessGrant {
+            entry: entry.to_string(),
+            kind: "token_only".to_string(),
+            members: None,
+        },
+        Some(UnenumerableGrant {
+            entry: entry.to_string(),
+            reason,
+        }),
+    ))
+}
+
+/// The strongest named grant for an evaluator-allowed candidate, by
+/// precedence: admin > creator > band:<entry> > member > mode. The
+/// evaluator may admit through arms this classifier does not name (a
+/// future policy) — the honest "policy" fallback keeps the viewer listed
+/// rather than dropped.
+pub fn viewer_via(
+    resolved_admin_bypass: bool,
+    sub: &str,
+    asset: &Asset,
+    effective_groups: &[String],
+    member_flag: bool,
+    mode: &str,
+) -> String {
+    if resolved_admin_bypass {
+        return "admin".to_string();
+    }
+    if asset.created_by == sub {
+        return "creator".to_string();
+    }
+    if let Some(ctx) = &asset.auth_context {
+        if ctx.owner_groups.contains(&sub.to_string()) {
+            return format!("band:{}", sub);
+        }
+        let mut matched: Vec<&String> = effective_groups
+            .iter()
+            .filter(|g| ctx.owner_groups.contains(g))
+            .collect();
+        matched.sort();
+        matched.dedup();
+        if let Some(first) = matched.first() {
+            return format!("band:{}", first);
+        }
+    }
+    if member_flag {
+        return "member".to_string();
+    }
+    if mode == "grandfathered" || mode == "public" || mode == "org" {
+        return mode.to_string();
+    }
+    "policy".to_string()
+}
+
+/// The access explainer (D5 slice 1 — "who can see this?", task 638274c2).
+///
+/// Computed by the SAME Cedar evaluator the read path enforces with:
+/// every listed viewer's View request was run through the production
+/// evaluator with the candidate's server-resolvable authorization inputs
+/// (native groups ∪ chain-resolved memberships ∪ seats — the
+/// `resolve_instance_authz_chained` path; the token-claims half is not
+/// server-resolvable for other principals, so token-side memberships are
+/// NAMED in `unenumerable` instead of undercounted silently). Read-only:
+/// the caller must already hold View on the asset (the same gate
+/// `get_asset` runs, admin bypass included and audited there).
+#[utoipa::path(
+    get,
+    path = "/api/assets/{id}/access",
+    params(
+        ("id" = String, Path, description = "Asset ID (uuid or unique hex prefix)"),
+    ),
+    responses(
+        (status = 200, description = "Access report", body = AssetAccessReport),
+        (status = 403, description = "Caller cannot view the asset"),
+        (status = 404, description = "Asset not found"),
+    ),
+    tag = "assets",
+)]
+pub async fn get_asset_access(
+    tx: TenantState,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> Result<Json<AssetAccessReport>> {
+    // Prefix-resolving read — the same resolution get_asset serves.
+    let asset = AssetService::resolve(tx.services(), &id).await?;
+
+    // The caller's own gate: the SAME View check get_asset runs (audited
+    // admin bypass included). A caller who cannot see the asset gets the
+    // same 403 the asset surface gives — no new existence leak.
+    if let Some(authorizer) = tx.authorizer() {
+        if crate::cedar::enforcement::should_enforce_cedar(&asset) {
+            let claims = extract_claims(&user);
+            let resolved =
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+            crate::cedar::enforcement::check_permission_resolved(
+                tx.services(),
+                authorizer,
+                &claims,
+                &resolved,
+                tx.instance_id(),
+                "View",
+                &asset,
+            )
+            .await?;
+        }
+    }
+
+    // Mode: the stored visibility verbatim; the unbanded (grandfathered)
+    // state is NAMED, never normalized into a band word.
+    let (visibility, mode) = match &asset.auth_context {
+        None => (None, "grandfathered".to_string()),
+        Some(ctx) if ctx.visibility.is_empty() => (None, "grandfathered".to_string()),
+        Some(ctx) => (Some(ctx.visibility.clone()), ctx.visibility.clone()),
+    };
+
+    // Band classification.
+    let owner_groups: Vec<String> = asset
+        .auth_context
+        .as_ref()
+        .map(|ctx| ctx.owner_groups.clone())
+        .unwrap_or_default();
+    let mut grants = Vec::new();
+    let mut unenumerable = Vec::new();
+    for entry in &owner_groups {
+        let (grant, unenum) = classify_band_entry(tx.services(), entry).await?;
+        grants.push(grant);
+        if let Some(u) = unenum {
+            unenumerable.push(u);
+        }
+    }
+
+    // Candidate universe: the directory walk (bounded) ∪ the band's
+    // sub-form entries ∪ the creator — the last two even when the
+    // directory has no row for them (honest name-absence, never a
+    // dropped viewer).
+    let mut candidates: Vec<(String, Option<String>, String)> = Vec::new(); // (sub, name, kind)
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut truncated = false;
+    let mut cursor: Option<String> = None;
+    loop {
+        if candidates.len() >= ACCESS_WALK_CAP {
+            truncated = true;
+            break;
+        }
+        let page_cap = std::cmp::min(
+            ACCESS_WALK_PAGE,
+            (ACCESS_WALK_CAP - candidates.len()) as i64,
+        );
+        let (entries, next) =
+            DirectoryService::list(tx.services(), page_cap, cursor.as_deref()).await?;
+        for e in entries {
+            if seen.insert(e.uuid.clone()) {
+                candidates.push((
+                    e.uuid,
+                    e.name,
+                    e.kind.unwrap_or_else(|| "unknown".to_string()),
+                ));
+            }
+        }
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    if candidates.len() >= ACCESS_WALK_CAP {
+        truncated = true;
+    }
+    for entry in &owner_groups {
+        if uuid::Uuid::parse_str(entry).is_ok() && seen.insert(entry.clone()) {
+            candidates.push((entry.clone(), None, "unknown".to_string()));
+        }
+    }
+    if seen.insert(asset.created_by.clone()) {
+        candidates.push((asset.created_by.clone(), None, "unknown".to_string()));
+    }
+
+    // Per-candidate evaluation — the production evaluator with the
+    // candidate's server-resolvable inputs (no token-claims half; the
+    // residual class is named in `unenumerable`, not hidden).
+    let authorizer = match tx.authorizer() {
+        Some(a) => a,
+        None => {
+            return Err(ApiError::Internal(
+                "authorizer unavailable — cannot compute the access report".to_string(),
+            ))
+        }
+    };
+    let mut viewers: Vec<AccessViewer> = Vec::new();
+    for (sub, name, kind) in &candidates {
+        let claims = JwtClaims {
+            sub: sub.clone(),
+            ..JwtClaims::default()
+        };
+        let resolved =
+            crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+        let allowed = crate::cedar::enforcement::evaluate_view_noaudit(
+            authorizer, &resolved, &claims, &asset,
+        )?;
+        if !allowed {
+            continue;
+        }
+        let member_flag =
+            resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
+        let via = viewer_via(
+            resolved.admin_bypass,
+            sub,
+            &asset,
+            &resolved.effective_groups,
+            member_flag,
+            &mode,
+        );
+        viewers.push(AccessViewer {
+            sub: sub.clone(),
+            name: name.clone(),
+            kind: kind.clone(),
+            via,
+        });
+    }
+    viewers.sort_by(|a, b| {
+        a.name
+            .as_deref()
+            .unwrap_or("~")
+            .cmp(b.name.as_deref().unwrap_or("~"))
+            .then_with(|| a.sub.cmp(&b.sub))
+    });
+
+    // Standing caveats: the token-side membership class, named once.
+    let mut caveats = Vec::new();
+    if grants
+        .iter()
+        .any(|g| g.kind == "group" && g.entry.contains('@'))
+    {
+        caveats.push(
+            "IdP-mirror group rows enumerate their PDT-native members; humans whose membership \
+             rides only the IdP token claim (no native row) are not enumerable server-side"
+                .to_string(),
+        );
+    }
+    if !unenumerable.is_empty() {
+        caveats.push(
+            "the viewer list is the evaluator-verified FLOOR over the directory + band entries; \
+             the token-side grants named in `unenumerable` admit more — treat viewer_count as a \
+             lower bound while any unenumerable grant is present"
+                .to_string(),
+        );
+    }
+
+    Ok(Json(AssetAccessReport {
+        id: asset.id.clone(),
+        mode,
+        visibility,
+        grants,
+        viewer_count: viewers.len(),
+        viewers,
+        unenumerable,
+        candidates_evaluated: candidates.len(),
+        truncated,
+        caveats,
+        computed_at: chrono::Utc::now().to_rfc3339(),
+    }))
 }
 
 /// Update an asset

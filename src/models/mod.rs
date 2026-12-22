@@ -1,5 +1,6 @@
 //! Data models for PDT
 
+mod access;
 mod asset;
 mod audit;
 mod auth_context;
@@ -10,6 +11,7 @@ mod relation;
 pub mod roles;
 mod tag;
 
+pub use access::{AccessGrant, AccessViewer, AssetAccessReport, UnenumerableGrant};
 pub use asset::{
     generate_snippet, AdoptAssetRequest, Asset, CreateAssetRequest, MergeMetadataRequest,
     SearchIndexDrift, SearchResult, StalenessProbe, TagSummary, UpdateAssetRequest,

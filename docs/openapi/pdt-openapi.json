@@ -226,6 +226,45 @@
                 }
             }
         },
+        "/api/assets/{id}/access": {
+            "get": {
+                "tags": [
+                    "assets"
+                ],
+                "summary": "The access explainer (D5 slice 1 \u2014 \"who can see this?\", task 638274c2).",
+                "description": "Computed by the SAME Cedar evaluator the read path enforces with:\nevery listed viewer's View request was run through the production\nevaluator with the candidate's server-resolvable authorization inputs\n(native groups \u222a chain-resolved memberships \u222a seats \u2014 the\n`resolve_instance_authz_chained` path; the token-claims half is not\nserver-resolvable for other principals, so token-side memberships are\nNAMED in `unenumerable` instead of undercounted silently). Read-only:\nthe caller must already hold View on the asset (the same gate\n`get_asset` runs, admin bypass included and audited there).",
+                "operationId": "get_asset_access",
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "description": "Asset ID (uuid or unique hex prefix)",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Access report",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/AssetAccessReport"
+                                }
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Caller cannot view the asset"
+                    },
+                    "404": {
+                        "description": "Asset not found"
+                    }
+                }
+            }
+        },
         "/api/assets/{id}/adopt": {
             "post": {
                 "tags": [
@@ -965,6 +1004,23 @@
                 }
             }
         },
+        "/api/directory/health": {
+            "get": {
+                "tags": [
+                    "directory"
+                ],
+                "summary": "Directory HEALTH (read-only): the addressed store's identity census vs\nits mem-* arms + the global directory catalogue. UNION-gated.",
+                "operationId": "directory_health",
+                "responses": {
+                    "200": {
+                        "description": "The gap report (read-only; identities_total, ok, gaps with per-identity state)"
+                    },
+                    "403": {
+                        "description": "Caller fails the workspace-admin union gate (fail-closed)"
+                    }
+                }
+            }
+        },
         "/api/directory/resolve": {
             "get": {
                 "tags": [
@@ -1002,6 +1058,23 @@
                     },
                     "404": {
                         "description": "Loud unresolved marker \u2014 no directory entry matches q (never a guess)"
+                    }
+                }
+            }
+        },
+        "/api/directory/sync": {
+            "post": {
+                "tags": [
+                    "directory"
+                ],
+                "summary": "Directory SYNC (additive-only, idempotent, audited, verify-after): fill\nthe health gap from the authorities. UNION-gated. ONE audit entry per\nrun names the admin + the delta (the AUDITED guard); the response\nre-runs health (the VERIFY-AFTER guard).",
+                "operationId": "directory_sync",
+                "responses": {
+                    "200": {
+                        "description": "The sync report (delta + loud skips + the verify-after re-run)"
+                    },
+                    "403": {
+                        "description": "Caller fails the workspace-admin union gate (fail-closed)"
                     }
                 }
             }
@@ -2051,6 +2124,62 @@
     },
     "components": {
         "schemas": {
+            "AccessGrant": {
+                "type": "object",
+                "description": "One `owner_groups` band entry, classified by how its membership\nresolves server-side.",
+                "required": [
+                    "entry",
+                    "kind"
+                ],
+                "properties": {
+                    "entry": {
+                        "type": "string",
+                        "description": "The band entry verbatim."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "group        \u2014 a PDT-native group row; members enumerated from it.\nsub          \u2014 a byte-exact principal-sub entry (eda88e15 arm);\n               the sub IS the viewer.\nplatform_wide\u2014 a platform-wide IdP group name form with NO native\n               row (scope-guard list); membership rides the token\n               claim \u2014 NOT enumerable server-side.\ntoken_only   \u2014 a group name with no native row and no platform-wide\n               form; membership rides tokens \u2014 NOT enumerable."
+                    },
+                    "members": {
+                        "type": [
+                            "integer",
+                            "null"
+                        ],
+                        "description": "For kind=group: the native member count. Absent otherwise.",
+                        "minimum": 0
+                    }
+                }
+            },
+            "AccessViewer": {
+                "type": "object",
+                "description": "One viewer of the asset \u2014 evaluator-verified (the candidate's View\nrequest was run through the production evaluator, not inferred).",
+                "required": [
+                    "sub",
+                    "kind",
+                    "via"
+                ],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "description": "Directory kind: human | agent | service \u2014 \"unknown\" when absent."
+                    },
+                    "name": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "Directory display name \u2014 None when the principal has no directory\nrow (the 4474a038 law: never a fabricated name)."
+                    },
+                    "sub": {
+                        "type": "string",
+                        "description": "The principal sub (the token identity the evaluator saw)."
+                    },
+                    "via": {
+                        "type": "string",
+                        "description": "The strongest grant that admits this viewer, by precedence:\nadmin > creator > band:<entry> > member > public | org |\ngrandfathered."
+                    }
+                }
+            },
             "AddAssetRequest": {
                 "type": "object",
                 "description": "Request to add an asset to a collection",
@@ -2206,6 +2335,84 @@
                     },
                     "updated_by": {
                         "type": "string"
+                    }
+                }
+            },
+            "AssetAccessReport": {
+                "type": "object",
+                "description": "The access report.",
+                "required": [
+                    "_id",
+                    "mode",
+                    "grants",
+                    "viewers",
+                    "viewer_count",
+                    "unenumerable",
+                    "candidates_evaluated",
+                    "truncated",
+                    "caveats",
+                    "computed_at"
+                ],
+                "properties": {
+                    "_id": {
+                        "type": "string",
+                        "description": "The asset id (echoed; `_id`-form parity with the asset surface)."
+                    },
+                    "candidates_evaluated": {
+                        "type": "integer",
+                        "description": "How many candidates the evaluator ran (the walk's cost, disclosed).",
+                        "minimum": 0
+                    },
+                    "caveats": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Standing caveats (the token-side membership class)."
+                    },
+                    "computed_at": {
+                        "type": "string"
+                    },
+                    "grants": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/AccessGrant"
+                        },
+                        "description": "The stored band entries, classified (see AccessGrant.kind)."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "description": "The effective visibility mode: grandfathered (no auth_context \u2014\nopen access) | public | org | team | private | <verbatim unknown\nvalue> (honest passthrough, never normalized away)."
+                    },
+                    "truncated": {
+                        "type": "boolean",
+                        "description": "True when the directory walk hit its cap \u2014 the viewer list is a\ntruncated floor, never silently partial."
+                    },
+                    "unenumerable": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/UnenumerableGrant"
+                        },
+                        "description": "Band entries whose membership rides tokens \u2014 the named residual\nbetween this floor and the true viewer set."
+                    },
+                    "viewer_count": {
+                        "type": "integer",
+                        "description": "viewers.len() \u2014 the count the chip renders.",
+                        "minimum": 0
+                    },
+                    "viewers": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/AccessViewer"
+                        },
+                        "description": "Evaluator-verified viewers (the floor \u2014 see unenumerable)."
+                    },
+                    "visibility": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The stored visibility field verbatim (None when unbanded)."
                     }
                 }
             },
@@ -2529,6 +2736,104 @@
                     }
                 }
             },
+            "DirectoryHealthReport": {
+                "type": "object",
+                "description": "The directory-health report (GET /api/directory/health \u2014 read-only): the\naddressed store's identity census against its mem-* arms and the global\ndirectory catalogue.",
+                "required": [
+                    "identities_total",
+                    "ok",
+                    "gaps",
+                    "generated_at"
+                ],
+                "properties": {
+                    "gaps": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/DirectoryHealthRow"
+                        },
+                        "description": "The gap rows (every non-ok identity, state named)."
+                    },
+                    "generated_at": {
+                        "type": "string",
+                        "description": "Report generation instant (RFC 3339)."
+                    },
+                    "identities_total": {
+                        "type": "integer",
+                        "description": "Identities censused in the store.",
+                        "minimum": 0
+                    },
+                    "ok": {
+                        "type": "integer",
+                        "description": "Identities fully ok (arm + member + directory row all exact).",
+                        "minimum": 0
+                    },
+                    "store": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The addressed store (None = the global store itself)."
+                    }
+                }
+            },
+            "DirectoryHealthRow": {
+                "type": "object",
+                "description": "One identity's directory-health row (4b4d87db): the gap line for a THQ\nidentity \u2014 the pin it SHOULD have, the sub it resolves to, and the state.",
+                "required": [
+                    "identity_asset_id",
+                    "pin",
+                    "state"
+                ],
+                "properties": {
+                    "agent_id": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The fame leaf id (metadata.agent_id) \u2014 the memory-facade address."
+                    },
+                    "channel_key": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The CHANNEL KEY (metadata.channel_address, else agent_id) \u2014 the pin's\nauthority. First 8 hex = the mem-* name fragment."
+                    },
+                    "detail": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "Human-readable detail (what the sync would do, or why it skipped)."
+                    },
+                    "identity_asset_id": {
+                        "type": "string",
+                        "description": "The identity asset's id (the censused row)."
+                    },
+                    "name": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The identity's display name (the title, never a fabricated name)."
+                    },
+                    "pin": {
+                        "type": "string",
+                        "description": "The pin this identity SHOULD carry: `mem-<channel8>@idp.tanbal.ir`."
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "`ok` | `missing_arm` | `stale_key` | `missing_row` | `sub_unknown`."
+                    },
+                    "sub": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The principal sub \u2014 resolved from the ladder (metadata \u2192 arm member \u2192\nlegacy arm member \u2192 global directory name match). `None` = sub unknown\n(the loud skip class \u2014 never guessed)."
+                    }
+                }
+            },
             "DirectoryResolveAnswer": {
                 "type": "object",
                 "description": "The administer-gated resolve answer (e6aaacf0 cure, ADD549 ruling) \u2014\nidentifiers ONLY, never content. `asset_id` is the membership-write\nbridge: the user/agent asset carrying the entry's principal uuid as its\n`sub` tag. `None` when the principal is known to the directory but has\nno user/agent asset yet (the not-yet-logged-in stub case \u2014 the caller\ndecides, with the principal uuid already honest).",
@@ -2553,6 +2858,66 @@
                     "principal_uuid": {
                         "type": "string",
                         "description": "The principal uuid the query resolved to."
+                    }
+                }
+            },
+            "DirectorySyncReport": {
+                "type": "object",
+                "description": "The directory-sync report (POST /api/directory/sync): what changed\n(additive-only), what was skipped loud, and the verify-after re-run.",
+                "required": [
+                    "groups_created",
+                    "members_added",
+                    "entries_upserted",
+                    "subs_backfilled",
+                    "skipped",
+                    "verify_after"
+                ],
+                "properties": {
+                    "entries_upserted": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Directory entries UPSERTED (principal uuids, the global catalogue)."
+                    },
+                    "groups_created": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "mem-* groups CREATED (the pin names)."
+                    },
+                    "members_added": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Members ADDED to existing groups (`group:member` lines)."
+                    },
+                    "skipped": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/DirectoryHealthRow"
+                        },
+                        "description": "Identities SKIPPED loud (sub unresolvable \u2014 never guessed)."
+                    },
+                    "store": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The addressed store (None = the global store itself)."
+                    },
+                    "subs_backfilled": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "description": "Identity assets whose principal_sub metadata was backfilled (asset ids)."
+                    },
+                    "verify_after": {
+                        "$ref": "#/components/schemas/DirectoryHealthReport",
+                        "description": "The verify-after re-run of health (the response's own proof)."
                     }
                 }
             },
@@ -3281,6 +3646,22 @@
                         "type": "string"
                     },
                     "value": {
+                        "type": "string"
+                    }
+                }
+            },
+            "UnenumerableGrant": {
+                "type": "object",
+                "description": "A band entry whose full membership cannot be enumerated from\nserver-side data \u2014 named LOUD so the count reads as the floor it is\n(the 52c212e0 specimen: idm_all_accounts@\u2026 means every account, and\nthe explainer must say so, not undercount silently).",
+                "required": [
+                    "entry",
+                    "reason"
+                ],
+                "properties": {
+                    "entry": {
+                        "type": "string"
+                    },
+                    "reason": {
                         "type": "string"
                     }
                 }
