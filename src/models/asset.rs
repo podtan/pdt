@@ -55,6 +55,17 @@ pub struct CreateAssetRequest {
     /// default to the caller's cohort band (visibility="team" + caller's
     /// groups), or "private" (creator-only, loud WARN) when the caller has
     /// no groups claim. Explicit non-empty visibility is honored as-is.
+    ///
+    /// THE CREATE/PUT ASYMMETRY (by design, 0e583f06 + daeab94d; documented
+    /// at the API surface per rahnama's lean): on CREATE an EMPTY
+    /// visibility (`""`) is ACCEPTED — it is the ladder's input, never a
+    /// stored word — and a non-empty value outside
+    /// `public|org|team|private` is a 422 BAND_REFUSAL (nothing stored).
+    /// `confidentiality` is `internal|confidential|restricted` or empty.
+    /// The same `""` visibility on `PUT /api/assets/{id}/auth-context` is
+    /// REFUSED (422): a PUT stores what it is given and has no ladder to
+    /// compose a default from. Clients that mean "the default" OMIT the
+    /// band on create and never send `""` on a PUT.
     #[serde(default)]
     pub auth_context: Option<super::AuthContext>,
 }
@@ -109,10 +120,18 @@ pub struct MergeMetadataRequest {
 /// Request to update the authorization context of an asset
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct UpdateAuthContextRequest {
+    /// One of `public|org|team|private`. An EXPLICIT empty string is
+    /// REFUSED with 422 BAND_REFUSAL — unlike create, where `""` means
+    /// "compose the ruled default": a PUT stores what it is given and has
+    /// no ladder to fall back on; a stored `""` matches no authorization
+    /// arm. Omit the field to leave it unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
+    /// Native group NAMES the band grants (an empty list CLEARS the band).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_groups: Option<Vec<String>>,
+    /// One of `internal|confidential|restricted`, or empty (unclassified).
+    /// Any other non-empty word is a 422 BAND_REFUSAL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confidentiality: Option<String>,
     /// When true, cascade auth_context to all descendant assets via relation graph

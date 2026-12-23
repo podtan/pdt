@@ -70,6 +70,7 @@ pub struct ListAssetsParams {
     responses(
         (status = 200, description = "Asset created successfully", body = Asset),
         (status = 400, description = "Validation error"),
+        (status = 422, description = "Band refusal (BAND_REFUSAL): an inline auth_context carrying a non-empty visibility outside public|org|team|private, or a non-empty confidentiality outside internal|confidential|restricted — nothing stored. An EMPTY visibility is accepted on create (the ruled default ladder composes the band); the same value is refused on PUT /api/assets/{id}/auth-context."),
     ),
     tag = "assets",
 )]
@@ -1101,6 +1102,8 @@ pub async fn remove_tag(
     responses(
         (status = 200, description = "Auth context updated successfully", body = Asset),
         (status = 404, description = "Asset not found"),
+        (status = 403, description = "Edit denied by Cedar (a reband of a stamped asset requires the creator arm / team-edit band arm / admin bypass)"),
+        (status = 422, description = "Band refusal (BAND_REFUSAL): an explicit visibility of \"\" or outside public|org|team|private, or a confidentiality outside internal|confidential|restricted (empty allowed) — nothing stored. ASYMMETRY: create accepts an empty visibility (the default ladder composes the band); this PUT has no ladder and refuses it."),
     ),
     tag = "assets",
 )]
