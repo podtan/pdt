@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "pdt"
-version = "0.3.68"
+version = "0.3.69"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2240,9 +2240,9 @@ dependencies = [
 
 [[package]]
 name = "pep"
-version = "0.5.29"
+version = "0.5.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54a3e530e7cb8ce60f5c894ce50f952d8f727f6bfa1a038d00e20f4cab25e5ec"
+checksum = "45c3599e6659d842cc6a32ad1ca2c3da1c15604a810f5611979568187d6a0ed4"
 dependencies = [
  "anyhow",
  "axum",

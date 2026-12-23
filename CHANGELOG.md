@@ -5,6 +5,40 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.69] — 2026-12-23
+
+### Fixed — the rejection line's space class: token-sourced fields digest on a space too (issue 530c86fd, Kavosh #527)
+
+- The v0.3.67 cure digested a journal field only when it carried a
+  CONTROL or FORMAT character. An honest-CHARSET `kid` carrying spaces —
+  no control, no format char — therefore rendered RAW, and one
+  unauthenticated request planted a complete forged
+  `INFO pdt::router: … → 200 1ms caller=<attacker>` access record INSIDE
+  the rejection line: an unanchored census of the access grammar
+  (`→ [0-9]+ms caller=`) matched the 401 line (measured 1, was 0) —
+  "attacker chooses no byte" failed for the space class (the residual of
+  2bd087dc; the control/format classes were verified cured on the wire).
+- Now `kid`/`iss`/`token_sub` — the three attacker-chosen token-sourced
+  fields — route through `journal_token_field`: a SPACE sends the whole
+  field to the same fixed-size `digest:<16hex>:<n>ch` stand-in, so the
+  forged grammar never renders and the line carries exactly ONE access
+  grammar — its own head. Honest kid/iss/sub values never contain a space
+  (a key id · a URL · a uuid/SPN), so the digest costs the journal
+  nothing honest; the HONEST fields (path, caller, reason) keep spaces as
+  text — the stricter rule is scoped to the token-sourced fields.
+
+### Changed — the pep pin bumps 0.5.29 → 0.5.30 (ADD570, the same-train closure)
+
+- The fleet's shared policy library moves to pep 0.5.30, which ships the
+  error-text helper bounding what renders into `reason=` (rahnama's
+  datum: pep's error text rendered VERBATIM, unbounded). pdt's own side
+  was already covered (reason bounded 512 + control chars → digest);
+  0.5.30 closes pep's side. The pin rides the SAME train as the
+  2bd087dc/530c86fd cures per the CPO's ADD570 ruling — one leg, the
+  complete closure, no fleet cascade.
+- `tests/policy_fragment_drift_guard.rs` re-verified against 0.5.30's
+  fragment renders (the seed leg's render expectation unchanged).
+
 ## [0.3.68] — 2026-12-23
 
 ### Fixed — the band write surface validates its vocabulary (issue daeab94d, Kavosh #526)

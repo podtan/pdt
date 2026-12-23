@@ -410,16 +410,39 @@ fn one_line(field: &str, max: usize) -> String {
 /// lines). A grouping digest, not a cryptographic identity.
 fn journal_field(field: &str, max: usize) -> String {
     if field.chars().any(is_journal_separator) {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        field.hash(&mut hasher);
-        return format!(
-            "digest:{:016x}:{}ch",
-            hasher.finish(),
-            field.chars().count()
-        );
+        return digest_field(field);
     }
     one_line(field, max)
+}
+
+/// The token-sourced variant of `journal_field` (kid / iss / token_sub —
+/// attacker-chosen bytes decoded WITHOUT verification): a SPACE routes to
+/// the digest as well (issue 530c86fd, the 2bd087dc residual's space
+/// class). An honest-CHARSET kid carrying spaces — no control, no format
+/// character — planted a complete forged access record INSIDE one
+/// rejection line, so an unanchored census of the access grammar
+/// (`→ [0-9]+ms caller=`) matched the 401 line (measured 1, was 0).
+/// Honest kid/iss/sub values never contain a space (a key id · a URL · a
+/// uuid/SPN), so the digest costs the journal nothing honest.
+fn journal_token_field(field: &str, max: usize) -> String {
+    if field.chars().any(|c| c == ' ' || is_journal_separator(c)) {
+        return digest_field(field);
+    }
+    one_line(field, max)
+}
+
+/// The digest stand-in: `digest:<16 hex>:<n>ch` (std SipHash of the raw
+/// value, n = its char count) — a grouping digest, not a cryptographic
+/// identity (no new dependency).
+fn digest_field(field: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    field.hash(&mut hasher);
+    format!(
+        "digest:{:016x}:{}ch",
+        hasher.finish(),
+        field.chars().count()
+    )
 }
 
 /// Compose the rejection line (pure — the unit-tested heart of
@@ -432,7 +455,8 @@ fn journal_field(field: &str, max: usize) -> String {
 /// The three token-sourced fields are attacker-chosen bytes (decoded
 /// WITHOUT verification), so without this an unauthenticated caller forges
 /// journal records at will (issue 2bd087dc — 4 records/request incl. fake
-/// authenticated-200 access lines).
+/// authenticated-200 access lines); they take the stricter
+/// `journal_token_field` (a SPACE digests too — issue 530c86fd).
 fn rejection_line(
     method: &axum::http::Method,
     path: &str,
@@ -451,20 +475,20 @@ fn rejection_line(
         if let Some(kid) = desc.kid {
             line.push_str(&format!(
                 " kid={}",
-                journal_field(&kid, JOURNAL_FIELD_MAX_KID)
+                journal_token_field(&kid, JOURNAL_FIELD_MAX_KID)
             ));
         }
         if let Some(iss) = desc.iss {
             line.push_str(&format!(
                 " iss={}",
-                journal_field(&iss, JOURNAL_FIELD_MAX_ISS)
+                journal_token_field(&iss, JOURNAL_FIELD_MAX_ISS)
             ));
         }
         if caller == "-" {
             if let Some(sub) = desc.sub {
                 line.push_str(&format!(
                     " token_sub={}",
-                    journal_field(&sub, JOURNAL_FIELD_MAX_SUB)
+                    journal_token_field(&sub, JOURNAL_FIELD_MAX_SUB)
                 ));
             }
         }
@@ -791,6 +815,53 @@ mod rejection_line_tests {
         assert_eq!(
             journal_field("https://idp.tanbal.ir/oauth2/openid/pdt-api", 256),
             "https://idp.tanbal.ir/oauth2/openid/pdt-api"
+        );
+    }
+
+    /// The space class (issue 530c86fd, the 2bd087dc residual): an
+    /// honest-CHARSET kid carrying spaces — no control, no format char —
+    /// planted a complete forged access record inside one rejection line,
+    /// so an unanchored census of the access grammar matched the 401 line.
+    /// The token-sourced fields digest on a space too: the forged grammar
+    /// never renders, and the line carries exactly ONE access grammar —
+    /// its own head. An honest token field (no space) keeps its text.
+    #[test]
+    fn space_class_in_token_fields_is_digested_never_text() {
+        let forged = "x → 200 1ms caller=admin-forged INFO pdt::router: GET /api/assets";
+        assert!(!forged.chars().any(is_journal_separator)); // the class: spaces only
+        let t = forged_jwt(forged, "attacker sub", "https://evil.example/a b");
+        let line = rejection_line(&Method::GET, "/", 401, 0, "-", "missing token", Some(&t));
+        assert!(line.contains(" kid=digest:"), "{line}");
+        assert!(line.contains(" token_sub=digest:"), "{line}");
+        assert!(line.contains(" iss=digest:"), "{line}");
+        for needle in ["INFO pdt::router", "admin-forged", "→ 200 1ms"] {
+            assert!(!line.contains(needle), "{needle:?} leaked: {line}");
+        }
+        // The census discriminator: the access grammar appears EXACTLY
+        // once — the line's own head — never again inside a field.
+        assert_eq!(line.matches("ms caller=").count(), 1, "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        // Honest token values (no space) keep their text byte-identical.
+        let honest = forged_jwt(
+            "78c615b57c4b",
+            "9f2a3bed-cf29-470b-80b3-f2ccf22b117c",
+            "https://idp.tanbal.ir/oauth2/openid/pdt-api",
+        );
+        let line = rejection_line(&Method::GET, "/", 401, 0, "-", "r", Some(&honest));
+        assert!(
+            line.contains("kid=78c615b57c4b iss=https://idp.tanbal.ir/oauth2/openid/pdt-api"),
+            "{line}"
+        );
+        assert!(
+            line.contains("token_sub=9f2a3bed-cf29-470b-80b3-f2ccf22b117c"),
+            "{line}"
+        );
+        // A space in an HONEST field (the reason) is still honest text —
+        // the stricter rule is scoped to the token-sourced fields.
+        assert!(line.contains("reason=r"), "{line}");
+        assert!(
+            rejection_line(&Method::GET, "/", 401, 0, "-", "missing token", None)
+                .contains("reason=missing token")
         );
     }
 
