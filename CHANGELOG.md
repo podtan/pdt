@@ -5,6 +5,29 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.70] — 2026-12-23
+
+### Fixed — the reason inherits the token's hostility: a hostile token digests the rejection reason with it (issue 530c86fd's s528 residual, Kavosh #528)
+
+- kavosh's s528 wire proof at v0.3.69: the forged kid re-rendered RAW
+  inside the rejection line THROUGH `reason=` — pep's error text embeds
+  the UNVERIFIED kid/iss/sub (bounded ≤64B and escaped by pep 0.5.30's
+  `render_unverified_kid`, but still attacker-chosen text), and pdt
+  cannot re-verify pep's rendering. The token fields digested; the reason
+  carried the forgery through.
+- Now: when an UNVERIFIED caller's token self-describes with a hostile
+  field (the space/control/format classes `journal_token_field`
+  digests), the reason is a DIGEST too — the forged text leaves the
+  journal ENTIRELY, not just the token fields. An HONEST token's reason
+  keeps its text: the rotation-lag diagnostic ("No key found for kid:
+  <honest-kid>", the #648 datum class) is real operational value. A
+  VERIFIED caller's token passed signature validation (IdP-minted fields,
+  not attacker-chosen) → text. No token → text (the missing-token line
+  stays byte-identical to v0.3.66).
+- pep's own journal lines (2 INFO + 1 WARN per request) still carry the
+  bounded echo — pep's render sites, the 0.5.31 half (bonyan's lane);
+  the CPO's both-journals close reads them as designed.
+
 ## [0.3.69] — 2026-12-23
 
 ### Fixed — the rejection line's space class: token-sourced fields digest on a space too (issue 530c86fd, Kavosh #527)

@@ -415,6 +415,14 @@ fn journal_field(field: &str, max: usize) -> String {
     one_line(field, max)
 }
 
+/// A token-sourced field is HOSTILE when it carries a space or any
+/// record-shaping character — the classes `journal_token_field` digests.
+/// Honest kid/iss/sub values never contain a space (a key id · a URL · a
+/// uuid/SPN), so hostility is a faithful attacker-marker.
+fn is_token_field_hostile(field: &str) -> bool {
+    field.chars().any(|c| c == ' ' || is_journal_separator(c))
+}
+
 /// The token-sourced variant of `journal_field` (kid / iss / token_sub —
 /// attacker-chosen bytes decoded WITHOUT verification): a SPACE routes to
 /// the digest as well (issue 530c86fd, the 2bd087dc residual's space
@@ -425,7 +433,7 @@ fn journal_field(field: &str, max: usize) -> String {
 /// Honest kid/iss/sub values never contain a space (a key id · a URL · a
 /// uuid/SPN), so the digest costs the journal nothing honest.
 fn journal_token_field(field: &str, max: usize) -> String {
-    if field.chars().any(|c| c == ' ' || is_journal_separator(c)) {
+    if is_token_field_hostile(field) {
         return digest_field(field);
     }
     one_line(field, max)
@@ -493,9 +501,37 @@ fn rejection_line(
             }
         }
     }
+    // THE REASON INHERITS THE TOKEN'S HOSTILITY (issue 530c86fd's s528
+    // residual, kavosh's wire proof: at v0.3.69 the forged kid re-rendered
+    // RAW inside this line THROUGH reason= — pep's error text embeds the
+    // UNVERIFIED kid/iss/sub, bounded and escaped but still attacker-chosen
+    // text, and pdt cannot re-verify pep's rendering). So when an
+    // UNVERIFIED caller's token self-describes with a hostile field (the
+    // space/control/format classes `journal_token_field` digests), the
+    // reason digests with it — the forged text leaves the journal
+    // ENTIRELY, not just the token fields. An HONEST token's reason keeps
+    // its text: the rotation-lag diagnostic ("No key found for kid:
+    // <honest-kid>", the #648 datum class) is real operational value. A
+    // VERIFIED caller's token passed signature validation (IdP-minted
+    // fields, not attacker-chosen) → text. No token → text (the
+    // missing-token line stays byte-identical to v0.3.66).
+    let reason_hostile = caller == "-"
+        && token
+            .and_then(token_self_description)
+            .map(|d| {
+                [&d.kid, &d.iss, &d.sub]
+                    .into_iter()
+                    .flatten()
+                    .any(|f| is_token_field_hostile(f))
+            })
+            .unwrap_or(false);
     line.push_str(&format!(
         " reason={}",
-        journal_field(reason, JOURNAL_FIELD_MAX_REASON)
+        if reason_hostile {
+            digest_field(reason)
+        } else {
+            journal_field(reason, JOURNAL_FIELD_MAX_REASON)
+        }
     ));
     line
 }
@@ -755,10 +791,14 @@ mod rejection_line_tests {
         assert_eq!(
             line,
             format!(
-                "GET /api/assets → 401 0ms caller=- kid={} iss={} token_sub={} reason=PEP error: No key found for kid: FORGED",
+                "GET /api/assets → 401 0ms caller=- kid={} iss={} token_sub={} reason={}",
                 digest_shape(&kid),
                 digest_shape(&iss),
-                digest_shape(&sub)
+                digest_shape(&sub),
+                // The s528 residual: the reason embeds the UNVERIFIED kid's
+                // bytes ("...kid: FORGED") — a hostile token digests the
+                // reason with it, so the attacker's text enters NOWHERE.
+                digest_shape("PEP error: No key found for kid: FORGED")
             )
         );
         // None of the attacker's text — not even flattened — reaches the record.
@@ -789,10 +829,14 @@ mod rejection_line_tests {
         assert_eq!(
             line,
             format!(
-                "GET /api/assets → 401 0ms caller=- kid={} iss={} token_sub={} reason=x",
+                "GET /api/assets → 401 0ms caller=- kid={} iss={} token_sub={} reason={}",
                 digest_shape(kid),
                 digest_shape(iss),
-                digest_shape(sub)
+                digest_shape(sub),
+                // The s528 rule: an unverified caller's hostile token
+                // digests the reason with it — pep's error text may embed
+                // the hostile bytes, and pdt cannot re-verify pep's render.
+                digest_shape("x")
             )
         );
         assert!(line.contains(":17ch "), "{line}");
@@ -926,6 +970,79 @@ mod rejection_line_tests {
         assert!(!line.contains('…'), "{line}");
         // The marker's own text is never a record separator.
         assert!(!"…[+1]".chars().any(is_journal_separator));
+    }
+
+    /// The s528 residual (kavosh's wire proof at v0.3.69): the forged kid
+    /// re-rendered raw INSIDE the rejection line THROUGH reason= — pep's
+    /// error text embeds the UNVERIFIED kid, bounded and escaped but still
+    /// attacker-chosen text. The reason now inherits the token's hostility:
+    /// an unverified caller's hostile token digests the reason with it, so
+    /// the forged text leaves the journal ENTIRELY. An HONEST token's
+    /// reason keeps its text (the rotation-lag diagnostic — the #648 datum
+    /// class); a VERIFIED caller's token passed signature validation →
+    /// text; no token → text (the missing-token line stays byte-identical
+    /// to v0.3.66).
+    #[test]
+    fn a_hostile_token_digests_the_reason_with_it() {
+        // pep's echo form: the error text carries the (bounded, escaped) kid.
+        let echo = "PEP error: JWT validation error: No key found for kid: x \\u{2192} 200 1ms \
+                    caller=admin-forged INFO pdt::router: GET ... (JWKS has 1 keys)";
+        let t = forged_jwt(
+            "x → 200 1ms caller=admin-forged INFO pdt::router: GET /api/assets",
+            "attacker sub",
+            "https://evil.example/a b",
+        );
+        let line = rejection_line(&Method::GET, "/api/assets", 401, 62, "-", echo, Some(&t));
+        assert!(line.contains(" reason=digest:"), "{line}");
+        for needle in ["INFO pdt::router", "admin-forged", "No key found"] {
+            assert!(!line.contains(needle), "{needle:?} leaked: {line}");
+        }
+        assert_eq!(line.matches("ms caller=").count(), 1, "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        // An HONEST token (no space anywhere): the reason keeps its text —
+        // the rotation-lag diagnostic survives.
+        let honest = forged_jwt(
+            "78c615b57c4b",
+            "9f2a3bed",
+            "https://idp.tanbal.ir/oauth2/openid/pdt-api",
+        );
+        let echo =
+            "PEP error: JWT validation error: No key found for kid: 78c615b57c4b (JWKS has 1 keys)";
+        let line = rejection_line(
+            &Method::GET,
+            "/api/assets",
+            401,
+            62,
+            "-",
+            echo,
+            Some(&honest),
+        );
+        assert!(line.contains(&format!(" reason={echo}")), "{line}");
+        // A VERIFIED caller with a hostile token (test-only shape — the wire
+        // cannot produce it): the token passed signature validation, so the
+        // reason keeps its text.
+        let hostile = forged_jwt("k1", "s1\nFORGED", "https://idp.example");
+        let line = rejection_line(
+            &Method::GET,
+            "/api/assets",
+            503,
+            3,
+            "s1",
+            "degraded",
+            Some(&hostile),
+        );
+        assert!(line.ends_with(" reason=degraded"), "{line}");
+        // No token: the missing-token line is byte-identical to v0.3.66.
+        let line = rejection_line(
+            &Method::GET,
+            "/api/assets",
+            401,
+            0,
+            "-",
+            "missing token",
+            None,
+        );
+        assert!(line.ends_with(" reason=missing token"), "{line}");
     }
 
     /// The verified-caller path is bounded too (defense in depth — the
