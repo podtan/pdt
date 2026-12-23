@@ -5,6 +5,37 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.67] — 2026-12-23
+
+### Fixed — the rejection line's one-record guarantee (issue 2bd087dc, Kavosh #526)
+
+- v0.3.66's rejection line flattened CR/LF only in `reason`; `kid=`,
+  `iss=` and `token_sub=` were rendered raw from the bearer's UNVERIFIED
+  header/payload — so an UNAUTHENTICATED caller presenting a 3-segment
+  JWT-shaped bearer could forge journal records (4 per request, including
+  fake authenticated-200 access lines with an attacker-chosen `caller=`,
+  byte-shaped like the lines the read-storm instrument greps). CWE-117.
+- Every variable field of the line — path, caller, kid, iss, token_sub,
+  reason — now passes through one `journal_field()` guarantee. A field that
+  carries ANY record-shaping character (Cc controls incl. TAB/ESC/CR/LF,
+  the Unicode line/paragraph separators, the Cf format characters: BOM,
+  zero-width, bidi controls, soft hyphen) NEVER enters the journal as text:
+  a fixed-size digest stands in — `digest:<16 hex>:<n>ch` (std SipHash of
+  the raw value, n = its char count; a grouping digest, not a cryptographic
+  identity) — so a storm's forged values still group while the attacker
+  chooses no byte of the record, not even flattened text (a flattened
+  forgery inside one record still fooled a substring census of
+  authenticated lines). Honest fields keep their text byte-identical,
+  bounded by chars (path 512 · caller 128 · kid 128 · iss 256 ·
+  token_sub 128 · reason 512); a truncated field ends in `…[+N]` naming the
+  dropped count — a bound is visible, never silent.
+- Pinned by unit tests: the filed forged shape yields exactly ONE record
+  with none of the attacker's text in it; every separator class routes to
+  a digest; the digest is deterministic and names the length; every bound
+  carries its marker; the verified-caller line keeps its v0.3.66 shape; an
+  honest reason keeps its text. No behaviour change on the wire (statuses,
+  bodies, WWW-Authenticate untouched).
+
 ## [0.3.66] — 2026-12-22
 
 ### Fixed — the auth layer's rejection line (issue 25af7c4e, Kavosh #525)

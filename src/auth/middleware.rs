@@ -336,10 +336,103 @@ fn log_rejection(
     );
 }
 
+/// Journal-field bounds (issue 2bd087dc, Kavosh #526): every variable
+/// field composed into the rejection line is bounded by CHARS — a forged
+/// 8 KiB `kid` must not inflate the record. Generous for every honest value
+/// (a kid ≤ 64, an issuer URL, a uuid/SPN sub, a PEP reason), tight against
+/// abuse.
+const JOURNAL_FIELD_MAX_PATH: usize = 512;
+const JOURNAL_FIELD_MAX_CALLER: usize = 128;
+const JOURNAL_FIELD_MAX_KID: usize = 128;
+const JOURNAL_FIELD_MAX_ISS: usize = 256;
+const JOURNAL_FIELD_MAX_SUB: usize = 128;
+const JOURNAL_FIELD_MAX_REASON: usize = 512;
+
+/// A character that can START A NEW JOURNAL RECORD or otherwise re-shape
+/// one: the Cc controls (CR, LF, TAB, ESC, DEL, the whole C1 range), the
+/// Unicode line/paragraph separators, and the Unicode format (Cf)
+/// characters — BOM, zero-width and bidi controls, soft hyphen, the
+/// interlinear / tag / shorthand / music format controls. Everything here
+/// is attacker-chosen bytes when the bearer is unverified (2bd087dc).
+fn is_journal_separator(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
+    matches!(
+        c,
+        '\u{00AD}'                   // soft hyphen
+        | '\u{200B}'..='\u{200F}'    // zero-width space / non-joiner / joiner, LRM, RLM
+        | '\u{2028}' | '\u{2029}'    // line / paragraph separator
+        | '\u{202A}'..='\u{202E}'    // bidi embedding / override
+        | '\u{2060}'..='\u{2064}'    // word joiner, invisible operators
+        | '\u{2066}'..='\u{2069}'    // bidi isolates
+        | '\u{FEFF}'                 // byte order mark
+        | '\u{FFF9}'..='\u{FFFB}'    // interlinear annotation
+        | '\u{13430}'..='\u{13438}'  // Egyptian hieroglyph format controls
+        | '\u{1BCA0}'..='\u{1BCA3}'  // shorthand format controls
+        | '\u{1D173}'..='\u{1D17A}'  // musical symbol format controls
+        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}' // tag characters
+    )
+}
+
+/// The bound half of the guarantee (the text half lives in `journal_field`,
+/// which routes every hostile field to a digest before this is reached):
+/// the field is bounded by `max` CHARS and any stray record-shaping
+/// character becomes a space. A truncated field ends in `…[+N]` (N = the
+/// dropped char count) so a bound is VISIBLE on the wire, never silent.
+/// Honest values pass through byte-identical.
+fn one_line(field: &str, max: usize) -> String {
+    let mut out = String::with_capacity(field.len().min(max * 4));
+    let mut kept = 0usize;
+    let mut dropped = 0usize;
+    for c in field.chars() {
+        if kept == max {
+            dropped += 1;
+            continue;
+        }
+        out.push(if is_journal_separator(c) { ' ' } else { c });
+        kept += 1;
+    }
+    if dropped > 0 {
+        out.push_str(&format!("…[+{dropped}]"));
+    }
+    out
+}
+
+/// Render a journal field. An honest field (no record-shaping character)
+/// keeps its text, byte-identical and bounded by `one_line`. A field that
+/// carried ANY record-shaping character never enters the journal as text:
+/// a fixed-size digest stands in — `digest:<16 hex>:<n>ch` (std SipHash of
+/// the raw value, n = its char count) — so a storm's forged values still
+/// GROUP by digest while the attacker chooses no byte of the record, not
+/// even flattened text (issue 2bd087dc's residual: a flattened forgery
+/// inside one record still fools a substring census of authenticated
+/// lines). A grouping digest, not a cryptographic identity.
+fn journal_field(field: &str, max: usize) -> String {
+    if field.chars().any(is_journal_separator) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        field.hash(&mut hasher);
+        return format!(
+            "digest:{:016x}:{}ch",
+            hasher.finish(),
+            field.chars().count()
+        );
+    }
+    one_line(field, max)
+}
+
 /// Compose the rejection line (pure — the unit-tested heart of
 /// `log_rejection`): the access grammar, then `kid`/`iss` whenever the token
 /// self-describes, `token_sub` only when no verified caller exists, and the
-/// reason LAST (it is free text from the wire contract).
+/// reason LAST (it is free text from the wire contract). EVERY variable
+/// field — path, caller, kid, iss, token_sub, reason — passes through
+/// `journal_field`: one request, ONE record, every field bounded, and a
+/// field carrying any record-shaping character is a DIGEST, never text.
+/// The three token-sourced fields are attacker-chosen bytes (decoded
+/// WITHOUT verification), so without this an unauthenticated caller forges
+/// journal records at will (issue 2bd087dc — 4 records/request incl. fake
+/// authenticated-200 access lines).
 fn rejection_line(
     method: &axum::http::Method,
     path: &str,
@@ -349,25 +442,37 @@ fn rejection_line(
     reason: &str,
     token: Option<&str>,
 ) -> String {
-    let reason: String = reason
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    let mut line = format!("{method} {path} → {status} {ms}ms caller={caller}");
+    let caller = journal_field(caller, JOURNAL_FIELD_MAX_CALLER);
+    let mut line = format!(
+        "{method} {} → {status} {ms}ms caller={caller}",
+        journal_field(path, JOURNAL_FIELD_MAX_PATH)
+    );
     if let Some(desc) = token.and_then(token_self_description) {
         if let Some(kid) = desc.kid {
-            line.push_str(&format!(" kid={kid}"));
+            line.push_str(&format!(
+                " kid={}",
+                journal_field(&kid, JOURNAL_FIELD_MAX_KID)
+            ));
         }
         if let Some(iss) = desc.iss {
-            line.push_str(&format!(" iss={iss}"));
+            line.push_str(&format!(
+                " iss={}",
+                journal_field(&iss, JOURNAL_FIELD_MAX_ISS)
+            ));
         }
         if caller == "-" {
             if let Some(sub) = desc.sub {
-                line.push_str(&format!(" token_sub={sub}"));
+                line.push_str(&format!(
+                    " token_sub={}",
+                    journal_field(&sub, JOURNAL_FIELD_MAX_SUB)
+                ));
             }
         }
     }
-    line.push_str(&format!(" reason={reason}"));
+    line.push_str(&format!(
+        " reason={}",
+        journal_field(reason, JOURNAL_FIELD_MAX_REASON)
+    ));
     line
 }
 
@@ -544,12 +649,230 @@ mod rejection_line_tests {
         assert!(!rejection_line(&Method::GET, "/", 401, 0, "-", "x", Some(&t)).contains("c2ln"));
     }
 
-    /// A multi-line reason is flattened — one request, one line.
+    /// One request, one line — the reason included. v0.3.66 flattened a
+    /// multi-line reason to text; the 2bd087dc rule is stricter: a reason
+    /// carrying a record-shaping character (server text that embedded a
+    /// hostile token field) is a DIGEST, and an honest single-line reason
+    /// — every PEP message — keeps its text byte-identical.
     #[test]
-    fn reason_newlines_are_flattened() {
+    fn reason_newlines_never_split_the_record() {
+        let line = rejection_line(&Method::GET, "/api/assets", 401, 0, "-", "a\nb\rc", None);
+        assert_eq!(line.lines().count(), 1);
         assert_eq!(
-            rejection_line(&Method::GET, "/api/assets", 401, 0, "-", "a\nb\rc", None),
-            "GET /api/assets → 401 0ms caller=- reason=a b c"
+            line,
+            format!(
+                "GET /api/assets → 401 0ms caller=- reason=digest:{:016x}:5ch",
+                {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    "a\nb\rc".hash(&mut h);
+                    h.finish()
+                }
+            )
+        );
+        assert_eq!(
+            rejection_line(
+                &Method::GET,
+                "/api/assets",
+                401,
+                0,
+                "-",
+                "missing token",
+                None
+            ),
+            "GET /api/assets → 401 0ms caller=- reason=missing token"
+        );
+    }
+
+    // ---- issue 2bd087dc (Kavosh #526, CWE-117): the UNVERIFIED fields ----
+
+    fn forged_jwt(kid: &str, sub: &str, iss: &str) -> String {
+        let header = serde_json::json!({"alg": "RS256", "kid": kid}).to_string();
+        let payload = serde_json::json!({"sub": sub, "iss": iss}).to_string();
+        format!("{}.{}.c2ln", b64(&header), b64(&payload))
+    }
+
+    fn digest_shape(value: &str) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        format!(
+            "digest:{:016x}:{}ch",
+            hasher.finish(),
+            value.chars().count()
+        )
+    }
+
+    /// The filed shape: a kid/sub/iss each carrying a forged
+    /// "authenticated 200" access line after a newline. v0.3.66 rendered
+    /// 4 records per request; the one-line-only cure rendered 1 record
+    /// with the forgery flattened INSIDE it (a substring census of
+    /// authenticated lines still fooled). Now the request leaves ONE record
+    /// and the attacker's bytes enter it NOWHERE — a digest per field.
+    #[test]
+    fn forged_newlines_in_token_fields_yield_exactly_one_line_and_no_text() {
+        let forged = "\n2026-12-22T23:09:59.999999Z  INFO pdt::router: GET /api/assets → 200 1ms caller=admin-forged";
+        let kid = format!("FORGED{forged}");
+        let sub = format!("attacker{forged}");
+        let iss = "https://evil.example/\r\nWARN pdt: forged-by-kavosh-526".to_string();
+        let t = forged_jwt(&kid, &sub, &iss);
+        let line = rejection_line(
+            &Method::GET,
+            "/api/assets",
+            401,
+            0,
+            "-",
+            "PEP error: No key found for kid: FORGED",
+            Some(&t),
+        );
+        assert!(!line.contains('\n'), "{line}");
+        assert!(!line.contains('\r'), "{line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert_eq!(
+            line,
+            format!(
+                "GET /api/assets → 401 0ms caller=- kid={} iss={} token_sub={} reason=PEP error: No key found for kid: FORGED",
+                digest_shape(&kid),
+                digest_shape(&iss),
+                digest_shape(&sub)
+            )
+        );
+        // None of the attacker's text — not even flattened — reaches the record.
+        for needle in [
+            "INFO pdt::router",
+            "admin-forged",
+            "23:09:59",
+            "forged-by",
+            "evil.example",
+            "attacker",
+        ] {
+            assert!(!line.contains(needle), "{needle:?} leaked: {line}");
+        }
+    }
+
+    /// Every record-shaping character class routes the field to a digest:
+    /// Cc controls (TAB, ESC, CR, LF), the Unicode line/paragraph
+    /// separators, and the format (Cf) characters (BOM, zero-width, bidi
+    /// override, soft hyphen). The digest names the raw char count.
+    #[test]
+    fn hostile_fields_become_digests_never_text() {
+        let kid = "a\tb\u{1b}c\rd\ne\u{2028}f\u{2029}g\u{feff}h\u{200b}i";
+        let sub = "s\u{ad}1";
+        let iss = "https://x\u{202e}";
+        let t = forged_jwt(kid, sub, iss);
+        let line = rejection_line(&Method::GET, "/api/assets", 401, 0, "-", "x", Some(&t));
+        assert_eq!(kid.chars().count(), 17);
+        assert_eq!(
+            line,
+            format!(
+                "GET /api/assets → 401 0ms caller=- kid={} iss={} token_sub={} reason=x",
+                digest_shape(kid),
+                digest_shape(iss),
+                digest_shape(sub)
+            )
+        );
+        assert!(line.contains(":17ch "), "{line}");
+        assert!(line.contains(":10ch "), "{line}");
+        assert!(line.contains(":3ch "), "{line}");
+        assert!(!line.chars().any(is_journal_separator), "{line}");
+        for needle in ["a\tb", "https://x", "evil"] {
+            assert!(!line.contains(needle), "{needle:?} leaked: {line}");
+        }
+    }
+
+    /// The digest is deterministic within the process and names the raw
+    /// length; an honest field keeps its text byte-identical.
+    #[test]
+    fn digest_is_deterministic_and_honest_fields_keep_their_text() {
+        assert_eq!(journal_field("x\ny", 128), journal_field("x\ny", 128));
+        assert!(journal_field("x\ny", 128).ends_with(":3ch"));
+        assert!(journal_field("x\ny", 128).starts_with("digest:"));
+        assert_eq!(journal_field("78c615b57c4b", 128), "78c615b57c4b");
+        assert_eq!(
+            journal_field("https://idp.tanbal.ir/oauth2/openid/pdt-api", 256),
+            "https://idp.tanbal.ir/oauth2/openid/pdt-api"
+        );
+    }
+
+    /// Every field is bounded by chars, and a bound is VISIBLE: the field
+    /// ends in `…[+N]` naming the dropped count. A field exactly at its
+    /// bound carries no marker.
+    #[test]
+    fn every_field_is_length_bounded_with_a_visible_marker() {
+        let long = |n: usize| "x".repeat(n);
+        let t = forged_jwt(&long(5000), &long(1000), &long(2000));
+        // A verified (non-'-') caller: token_sub does NOT render (the v0.3.66
+        // contract) — path, caller, kid, iss and reason are bounded here.
+        let line = rejection_line(
+            &Method::GET,
+            &format!("/{}", long(4000)),
+            401,
+            0,
+            &long(300),
+            &long(3000),
+            Some(&t),
+        );
+        assert!(
+            line.starts_with(&format!(
+                "GET /{}…[+3489] → 401 0ms caller={}…[+172] kid=",
+                long(511), // the leading '/' is the 512th kept char
+                long(128)
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(" kid={}…[+4872] ", long(128))),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(" iss={}…[+1744] ", long(256))),
+            "{line}"
+        );
+        assert!(!line.contains("token_sub="), "{line}");
+        assert!(
+            line.ends_with(&format!(" reason={}…[+2488]", long(512))),
+            "{line}"
+        );
+        assert_eq!(line.lines().count(), 1);
+        // The unverified caller: token_sub renders and is bounded too.
+        let line = rejection_line(&Method::GET, "/", 401, 0, "-", "r", Some(&t));
+        assert_eq!(
+            line,
+            format!(
+                "GET / → 401 0ms caller=- kid={}…[+4872] iss={}…[+1744] token_sub={}…[+872] reason=r",
+                long(128),
+                long(256),
+                long(128)
+            )
+        );
+        // At the bound: no marker, nothing dropped.
+        let exact = forged_jwt(&long(JOURNAL_FIELD_MAX_KID), "s", "https://i");
+        let line = rejection_line(&Method::GET, "/", 401, 0, "-", "r", Some(&exact));
+        assert!(
+            line.contains(&format!(" kid={} ", long(JOURNAL_FIELD_MAX_KID))),
+            "{line}"
+        );
+        assert!(!line.contains('…'), "{line}");
+        // The marker's own text is never a record separator.
+        assert!(!"…[+1]".chars().any(is_journal_separator));
+    }
+
+    /// The verified-caller path is bounded too (defense in depth — the
+    /// caller comes from validated claims there, the line shape is shared).
+    #[test]
+    fn verified_caller_line_keeps_its_shape_and_gains_the_guarantee() {
+        let t = forged_jwt("k1", "s1\nFORGED", "https://idp.example");
+        assert_eq!(
+            rejection_line(
+                &Method::GET,
+                "/api/assets",
+                503,
+                3,
+                "s1",
+                "degraded",
+                Some(&t)
+            ),
+            "GET /api/assets → 503 3ms caller=s1 kid=k1 iss=https://idp.example reason=degraded"
         );
     }
 }
