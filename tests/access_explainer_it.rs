@@ -25,7 +25,9 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use pdt::cedar::enforcement::{check_permission_resolved, evaluate_view_noaudit, ResolvedAuthz};
-use pdt::handlers::assets::{classify_band_entry, viewer_via};
+use pdt::handlers::assets::{
+    build_candidate_universe, classify_band_entry, report_mode, viewer_via,
+};
 use pdt::models::{Asset, AuthContext, Tag};
 use pdt::repository::{
     SqliteAssetRepository, SqliteAuditRepository, SqliteCollectionRepository,
@@ -41,6 +43,9 @@ const MEMBER_SUB: &str = "22222222-2222-3333-4444-555555555555";
 const ADMIN_SUB: &str = "33333333-2222-3333-4444-555555555555";
 const STRANGER_SUB: &str = "44444444-2222-3333-4444-555555555555";
 const BAND_SUB: &str = "55555555-2222-3333-4444-555555555555";
+/// A native-group member with NO directory row — the 4e121dd1 discriminating
+/// case: only the group row names them.
+const GROUP_ONLY_SUB: &str = "66666666-2222-3333-4444-555555555555";
 
 async fn setup_sqlite() -> SqlitePool {
     let pool = SqlitePoolOptions::new()
@@ -490,5 +495,113 @@ async fn grandfathered_and_private_modes_classify_honestly() {
     assert!(
         evaluate_view_noaudit(&authorizer, &creator_resolved, &creator, &private).unwrap(),
         "private admits the creator"
+    );
+}
+
+/// Issue 4e121dd1 (Kavosh #526): a banded PDT-native group's MEMBERS enter
+/// the candidate universe even with no directory row (prod omitted 18
+/// members of plt-agents@idp.tanbal.ir, candidates_evaluated 1), and the
+/// band arm names the member once evaluated (`via band:<group>`).
+#[tokio::test]
+async fn native_group_members_enter_the_candidate_universe() {
+    let services = setup_services().await;
+    seed(&services).await;
+    let team_ops = services
+        .groups()
+        .get_group_by_name("team-ops")
+        .await
+        .expect("lookup")
+        .expect("team-ops seeded");
+    services
+        .groups()
+        .add_member(&team_ops.id, GROUP_ONLY_SUB, "test")
+        .await
+        .expect("group-only member added");
+
+    let asset = team_asset(
+        CREATOR_SUB,
+        AuthContext {
+            visibility: "team".to_string(),
+            owner_groups: vec!["team-ops".to_string()],
+            confidentiality: String::new(),
+        },
+    );
+    let (candidates, truncated) = build_candidate_universe(&services, &asset)
+        .await
+        .expect("universe");
+    assert!(!truncated);
+    let subs: Vec<&str> = candidates.iter().map(|(s, _, _)| s.as_str()).collect();
+    assert!(
+        subs.contains(&GROUP_ONLY_SUB),
+        "the banded native group's member is a candidate: {subs:?}"
+    );
+    assert!(subs.contains(&MEMBER_SUB), "the directory row still rides");
+    assert!(subs.contains(&CREATOR_SUB), "the creator still rides");
+    assert_eq!(
+        subs.iter().filter(|s| **s == GROUP_ONLY_SUB).count(),
+        1,
+        "deduped"
+    );
+    // The band arm names the member once evaluated.
+    assert_eq!(
+        viewer_via(
+            false,
+            GROUP_ONLY_SUB,
+            &asset,
+            &["team-ops".to_string()],
+            true,
+            "team"
+        ),
+        "band:team-ops"
+    );
+    // A group with no native row contributes nothing (token-only stays named).
+    let ghost = team_asset(
+        CREATOR_SUB,
+        AuthContext {
+            visibility: "team".to_string(),
+            owner_groups: vec!["ghost-group@idp.tanbal.ir".to_string()],
+            confidentiality: String::new(),
+        },
+    );
+    let (ghost_candidates, ghost_truncated) = build_candidate_universe(&services, &ghost)
+        .await
+        .expect("universe");
+    assert!(!ghost_truncated);
+    // A group with no native row adds NOTHING beyond the directory + the
+    // creator (the baseline an empty-banded asset gets) — token-only
+    // membership stays named `unenumerable`, never invented as candidates.
+    let baseline = team_asset(CREATOR_SUB, AuthContext::default());
+    let (baseline_candidates, _) = build_candidate_universe(&services, &baseline)
+        .await
+        .expect("baseline");
+    assert_eq!(ghost_candidates.len(), baseline_candidates.len());
+    let ghost_subs: Vec<&str> = ghost_candidates
+        .iter()
+        .map(|(s, _, _)| s.as_str())
+        .collect();
+    assert!(!ghost_subs.contains(&GROUP_ONLY_SUB));
+}
+
+/// Issue daeab94d (Kavosh #526): a STORED empty visibility reads "invalid"
+/// — present-but-unmatched, enforcement denies — never "grandfathered"
+/// (the open label). The unbanded row keeps its honest "grandfathered".
+#[test]
+fn stored_empty_visibility_reads_invalid_not_grandfathered() {
+    let empty = team_asset(
+        CREATOR_SUB,
+        AuthContext {
+            visibility: String::new(),
+            owner_groups: vec![],
+            confidentiality: String::new(),
+        },
+    );
+    assert_eq!(report_mode(&empty), (None, "invalid".to_string()));
+    let mut open = team_asset(CREATOR_SUB, AuthContext::default());
+    open.auth_context = None;
+    assert_eq!(report_mode(&open), (None, "grandfathered".to_string()));
+    let team = team_asset(CREATOR_SUB, specimen_band());
+    assert_eq!(
+        report_mode(&team),
+        (Some("team".to_string()), "team".to_string())
     );
 }

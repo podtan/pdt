@@ -5,6 +5,41 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.68] — 2026-12-23
+
+### Fixed — the band write surface validates its vocabulary (issue daeab94d, Kavosh #526)
+
+- `PUT /api/assets/{id}/auth-context` persisted ANY visibility /
+  confidentiality string with 200 — "", "everyone", "PRIVATE", made-up
+  words. The Cedar arms match exact literals, so an unknown value silently
+  stripped every non-creator's access, and a stored EMPTY visibility was
+  present-but-unmatched (enforcement denies) while the access report
+  labelled it "grandfathered" (open). The D5 slice-2 selector writes
+  through this exact PUT.
+- Now: an explicit visibility outside {public|org|team|private} — the
+  empty string included — is a 422 `BAND_REFUSAL` naming the value; a
+  confidentiality outside {internal|confidential|restricted} or empty is
+  a 422. Nothing is stored on refusal. A create's INLINE band refuses
+  unknown non-empty words the same way; the empty band keeps the ruled
+  0e583f06 semantics (the ladder composes the caller-cohort default).
+- The report's mode for a LEGACY stored empty visibility is `invalid`
+  with a caveat naming the enforcement consequence — never "grandfathered".
+
+### Fixed — the access explainer's candidate universe includes banded native groups' members (issue 4e121dd1, Kavosh #526)
+
+- A band entry naming a PDT-native group was classified `kind:"group"`
+  with `members:N` ("enumerated from it" per the model doc) while none of
+  those members was ever a candidate — viewer_count omitted them all with
+  no caveat (prod: plt-agents@idp.tanbal.ir, 18 members,
+  candidates_evaluated 1).
+- The members of every banded native group now enter the candidate
+  universe (deduped; bounded by the same cap, truncation loud) and ride the
+  same evaluator; the member's server-resolved groups let the band arm name
+  it (`via band:<group>`). Groups with no native row add nothing — their
+  token-side membership stays named `unenumerable`.
+- The universe builder and the mode derivation are extracted
+  (`build_candidate_universe`, `report_mode`) and pinned by IT tests.
+
 ## [0.3.67] — 2026-12-23
 
 ### Fixed — the rejection line's one-record guarantee (issue 2bd087dc, Kavosh #526)

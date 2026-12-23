@@ -75,6 +75,15 @@ pub enum ApiError {
     /// + the owning-scope rule.
     #[error("Scope guard refusal: {0}")]
     ScopeGuardRefusal(String),
+
+    /// The band-value REFUSAL at the write surface (issue daeab94d, Kavosh
+    /// #526): a visibility/confidentiality outside the vocabulary the Cedar
+    /// arms match by exact literal — 422 loud, naming the value; nothing
+    /// is stored (a stored unknown value strips access silently under a
+    /// 200; a stored empty visibility is present-but-unmatched while the
+    /// explainer would have labelled it open).
+    #[error("Band refusal: {0}")]
+    BandRefusal(String),
 }
 
 /// Error response format
@@ -165,6 +174,11 @@ impl IntoResponse for ApiError {
             ApiError::ScopeGuardRefusal(msg) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "SCOPE_GUARD_REFUSAL",
+                msg.clone(),
+            ),
+            ApiError::BandRefusal(msg) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "BAND_REFUSAL",
                 msg.clone(),
             ),
             ApiError::AuthDegraded => {

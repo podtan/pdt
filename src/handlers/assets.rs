@@ -94,6 +94,17 @@ pub async fn create_asset(
     // born-empty honest-private semantics stand untouched. The global
     // store (no X-Instance-Id) is never configured: the grant is a
     // per-workspace, explicitly-administered policy, never global.
+    // An INLINE band's non-empty words are validated at the write surface
+    // (issue daeab94d): an unknown visibility/confidentiality is a 422 —
+    // never a stored value that matches no arm. The EMPTY band keeps the
+    // ruled 0e583f06 semantics (the ladder composes the caller-cohort
+    // default).
+    if let Some(ctx) = &request.auth_context {
+        if let Err(msg) = crate::models::AuthContext::check_inline(ctx) {
+            return Err(ApiError::BandRefusal(msg));
+        }
+    }
+
     let ws_default = if crate::service::workspace_default_applies(
         request.auth_context.as_ref(),
         asset_type.as_deref(),
@@ -419,6 +430,100 @@ pub fn viewer_via(
     "policy".to_string()
 }
 
+/// The report's `(visibility, mode)`: the stored visibility verbatim; the
+/// unbanded (grandfathered) state is NAMED, never normalized into a band
+/// word. A STORED empty visibility is NOT grandfathered (issue daeab94d,
+/// Kavosh #526): the Cedar entity carries `visibility = ""` — present, so
+/// the `!(resource has visibility)` open arm does NOT match and
+/// enforcement denies every non-creator — the label must say so. Such a
+/// row is unstoreable since the write-surface cure; this branch serves the
+/// legacy rows honestly.
+pub fn report_mode(asset: &Asset) -> (Option<String>, String) {
+    match &asset.auth_context {
+        None => (None, "grandfathered".to_string()),
+        Some(ctx) if ctx.visibility.is_empty() => (None, "invalid".to_string()),
+        Some(ctx) => (Some(ctx.visibility.clone()), ctx.visibility.clone()),
+    }
+}
+
+/// The explainer's candidate universe: the directory walk (bounded) ∪ the
+/// band's sub-form entries ∪ the MEMBERS of every banded PDT-native group
+/// ∪ the creator — the last three even when the directory has no row for
+/// them (honest name-absence, never a dropped viewer). Issue 4e121dd1
+/// (Kavosh #526): a native group grant is classified `kind:"group"` with
+/// `members:N` — "enumerated from it" per the model doc — yet its members
+/// were never candidates, so viewer_count omitted every one of them with
+/// no caveat (prod: plt-agents@idp.tanbal.ir, 18 members). Each member now
+/// rides the same evaluator as every other candidate; the member's
+/// server-resolved groups let the band arm name it (`via band:<group>`).
+/// Bounded by the same cap — a group past the remaining budget truncates
+/// LOUD (`truncated`), never silently.
+pub async fn build_candidate_universe(
+    services: &crate::service::Services,
+    asset: &Asset,
+) -> Result<(Vec<(String, Option<String>, String)>, bool)> {
+    let owner_groups: Vec<String> = asset
+        .auth_context
+        .as_ref()
+        .map(|ctx| ctx.owner_groups.clone())
+        .unwrap_or_default();
+    let mut candidates: Vec<(String, Option<String>, String)> = Vec::new(); // (sub, name, kind)
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut truncated = false;
+    let mut cursor: Option<String> = None;
+    loop {
+        if candidates.len() >= ACCESS_WALK_CAP {
+            truncated = true;
+            break;
+        }
+        let page_cap = std::cmp::min(
+            ACCESS_WALK_PAGE,
+            (ACCESS_WALK_CAP - candidates.len()) as i64,
+        );
+        let (entries, next) = DirectoryService::list(services, page_cap, cursor.as_deref()).await?;
+        for e in entries {
+            if seen.insert(e.uuid.clone()) {
+                candidates.push((
+                    e.uuid,
+                    e.name,
+                    e.kind.unwrap_or_else(|| "unknown".to_string()),
+                ));
+            }
+        }
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    if candidates.len() >= ACCESS_WALK_CAP {
+        truncated = true;
+    }
+    for entry in &owner_groups {
+        if uuid::Uuid::parse_str(entry).is_ok() && seen.insert(entry.clone()) {
+            candidates.push((entry.clone(), None, "unknown".to_string()));
+        }
+    }
+    // The banded native groups' members (4e121dd1) — the directory may
+    // hold no row for them; the group row is the authority for its own.
+    for entry in &owner_groups {
+        if let Some(group) = services.groups().get_group_by_name(entry).await? {
+            for member in services.groups().list_members(&group.id).await? {
+                if candidates.len() >= ACCESS_WALK_CAP {
+                    truncated = true;
+                    break;
+                }
+                if seen.insert(member.member_id.clone()) {
+                    candidates.push((member.member_id, None, "unknown".to_string()));
+                }
+            }
+        }
+    }
+    if seen.insert(asset.created_by.clone()) {
+        candidates.push((asset.created_by.clone(), None, "unknown".to_string()));
+    }
+    Ok((candidates, truncated))
+}
+
 /// The access explainer (D5 slice 1 — "who can see this?", task 638274c2).
 ///
 /// Computed by the SAME Cedar evaluator the read path enforces with:
@@ -472,13 +577,8 @@ pub async fn get_asset_access(
         }
     }
 
-    // Mode: the stored visibility verbatim; the unbanded (grandfathered)
-    // state is NAMED, never normalized into a band word.
-    let (visibility, mode) = match &asset.auth_context {
-        None => (None, "grandfathered".to_string()),
-        Some(ctx) if ctx.visibility.is_empty() => (None, "grandfathered".to_string()),
-        Some(ctx) => (Some(ctx.visibility.clone()), ctx.visibility.clone()),
-    };
+    // Mode: the stored visibility verbatim (report_mode — IT-pinned).
+    let (visibility, mode) = report_mode(&asset);
 
     // Band classification.
     let owner_groups: Vec<String> = asset
@@ -496,50 +596,9 @@ pub async fn get_asset_access(
         }
     }
 
-    // Candidate universe: the directory walk (bounded) ∪ the band's
-    // sub-form entries ∪ the creator — the last two even when the
-    // directory has no row for them (honest name-absence, never a
-    // dropped viewer).
-    let mut candidates: Vec<(String, Option<String>, String)> = Vec::new(); // (sub, name, kind)
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut truncated = false;
-    let mut cursor: Option<String> = None;
-    loop {
-        if candidates.len() >= ACCESS_WALK_CAP {
-            truncated = true;
-            break;
-        }
-        let page_cap = std::cmp::min(
-            ACCESS_WALK_PAGE,
-            (ACCESS_WALK_CAP - candidates.len()) as i64,
-        );
-        let (entries, next) =
-            DirectoryService::list(tx.services(), page_cap, cursor.as_deref()).await?;
-        for e in entries {
-            if seen.insert(e.uuid.clone()) {
-                candidates.push((
-                    e.uuid,
-                    e.name,
-                    e.kind.unwrap_or_else(|| "unknown".to_string()),
-                ));
-            }
-        }
-        match next {
-            Some(c) => cursor = Some(c),
-            None => break,
-        }
-    }
-    if candidates.len() >= ACCESS_WALK_CAP {
-        truncated = true;
-    }
-    for entry in &owner_groups {
-        if uuid::Uuid::parse_str(entry).is_ok() && seen.insert(entry.clone()) {
-            candidates.push((entry.clone(), None, "unknown".to_string()));
-        }
-    }
-    if seen.insert(asset.created_by.clone()) {
-        candidates.push((asset.created_by.clone(), None, "unknown".to_string()));
-    }
+    // Candidate universe: directory ∪ sub-form band entries ∪ banded native
+    // groups' members ∪ creator (build_candidate_universe — IT-pinned).
+    let (candidates, truncated) = build_candidate_universe(tx.services(), &asset).await?;
 
     // Per-candidate evaluation — the production evaluator with the
     // candidate's server-resolvable inputs (no token-claims half; the
@@ -600,6 +659,15 @@ pub async fn get_asset_access(
         caveats.push(
             "IdP-mirror group rows enumerate their PDT-native members; humans whose membership \
              rides only the IdP token claim (no native row) are not enumerable server-side"
+                .to_string(),
+        );
+    }
+    if mode == "invalid" {
+        caveats.push(
+            "the stored visibility is an EMPTY string — present on the Cedar entity and matched \
+             by NO authorization arm: enforcement denies every non-creator/non-admin while this \
+             label once read 'grandfathered' (open); re-band the asset (PUT /auth-context with a \
+             vocabulary word) to restore access"
                 .to_string(),
         );
     }
@@ -1073,6 +1141,19 @@ pub async fn update_auth_context(
             )
             .await?;
         }
+    }
+
+    // Band VALUES are validated at the write surface (issue daeab94d,
+    // Kavosh #526): the Cedar arms match exact literals, so an unknown or
+    // empty visibility stored with a 200 silently strips every
+    // non-creator's access while the explainer labels it — and the slice-2
+    // selector writes through this exact PUT. 422 naming the value, loud;
+    // nothing is stored.
+    if let Err(msg) = crate::models::AuthContext::check_write(
+        request.visibility.as_deref(),
+        request.confidentiality.as_deref(),
+    ) {
+        return Err(ApiError::BandRefusal(msg));
     }
 
     // The scope guard (c8ad40e3 §4): the band's owner_groups ENTRIES are

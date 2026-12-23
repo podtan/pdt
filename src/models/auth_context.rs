@@ -31,6 +31,80 @@ pub struct AuthContext {
 }
 
 impl AuthContext {
+    /// The visibility VOCABULARY — the exact literals the Cedar View arms
+    /// match (rbac.cedar: "public" / "org" / "team"; "private" = creator +
+    /// admin). Any other value matches NO arm: fail-closed for everyone but
+    /// creator/admin while the write says 200 (issue daeab94d, Kavosh
+    /// #526 — the silent-access-loss trap under the slice-2 selector).
+    pub const VISIBILITIES: &'static [&'static str] = &["public", "org", "team", "private"];
+
+    /// The confidentiality VOCABULARY (exact literals); empty =
+    /// unclassified — the honest default on every birth.
+    pub const CONFIDENTIALITIES: &'static [&'static str] =
+        &["internal", "confidential", "restricted"];
+
+    pub fn is_valid_visibility(v: &str) -> bool {
+        Self::VISIBILITIES.contains(&v)
+    }
+
+    pub fn is_valid_confidentiality(c: &str) -> bool {
+        c.is_empty() || Self::CONFIDENTIALITIES.contains(&c)
+    }
+
+    /// PUT /auth-context: an EXPLICIT value is validated WHOLE — an empty
+    /// visibility is a refusal too. The PUT has no default to fall back to
+    /// (the create ladder composes one; a PUT stores what it is given), and
+    /// a stored "" is present-but-unmatched: enforcement denies every
+    /// non-creator/non-admin while the report once labelled it
+    /// "grandfathered" (open). Nothing is stored on refusal.
+    pub fn check_write(
+        visibility: Option<&str>,
+        confidentiality: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(v) = visibility {
+            if !Self::is_valid_visibility(v) {
+                return Err(format!(
+                    "visibility {:?} is not one of {} — an unknown or empty value matches no \
+                     authorization arm and would silently strip access; nothing was stored",
+                    v,
+                    Self::VISIBILITIES.join("|")
+                ));
+            }
+        }
+        if let Some(c) = confidentiality {
+            if !Self::is_valid_confidentiality(c) {
+                return Err(format!(
+                    "confidentiality {:?} is not one of {} (or empty); nothing was stored",
+                    c,
+                    Self::CONFIDENTIALITIES.join("|")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A create's INLINE band: the non-empty words are validated the same
+    /// way; the EMPTY band stays the ruled 0e583f06 input (the guard ladder
+    /// composes the caller-cohort default — never a stored empty word).
+    pub fn check_inline(ctx: &AuthContext) -> Result<(), String> {
+        if !ctx.visibility.is_empty() && !Self::is_valid_visibility(&ctx.visibility) {
+            return Err(format!(
+                "visibility {:?} is not one of {} — an unknown value matches no authorization \
+                 arm and would silently strip access; nothing was stored",
+                ctx.visibility,
+                Self::VISIBILITIES.join("|")
+            ));
+        }
+        if !Self::is_valid_confidentiality(&ctx.confidentiality) {
+            return Err(format!(
+                "confidentiality {:?} is not one of {} (or empty); nothing was stored",
+                ctx.confidentiality,
+                Self::CONFIDENTIALITIES.join("|")
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new AuthContext with default values
     pub fn new() -> Self {
         Self::default()
@@ -122,5 +196,39 @@ mod tests {
         assert_eq!(deserialized.visibility, "team");
         assert_eq!(deserialized.owner_groups.len(), 2);
         assert_eq!(deserialized.confidentiality, "confidential");
+    }
+
+    /// The write-surface vocabulary (issue daeab94d): the PUT refuses an
+    /// empty OR unknown visibility and an unknown confidentiality; omitted
+    /// fields pass (unchanged semantics); the inline create check keeps the
+    /// ruled empty band and refuses unknown words.
+    #[test]
+    fn write_surface_refuses_unknown_and_empty_values() {
+        for v in ["public", "org", "team", "private"] {
+            assert!(AuthContext::check_write(Some(v), None).is_ok(), "{v}");
+        }
+        for v in ["", "everyone", "PRIVATE", "Privat", "tem", "made-up-level"] {
+            let err = AuthContext::check_write(Some(v), None).expect_err("must refuse");
+            assert!(err.contains(&format!("{v:?}")), "{err}");
+        }
+        assert!(AuthContext::check_write(None, Some("")).is_ok());
+        for c in ["internal", "confidential", "restricted"] {
+            assert!(AuthContext::check_write(None, Some(c)).is_ok(), "{c}");
+        }
+        assert!(AuthContext::check_write(None, Some("made-up-level")).is_err());
+        assert!(AuthContext::check_write(None, None).is_ok());
+
+        let inline = |v: &str, c: &str| AuthContext {
+            visibility: v.to_string(),
+            owner_groups: vec![],
+            confidentiality: c.to_string(),
+        };
+        assert!(
+            AuthContext::check_inline(&inline("", "")).is_ok(),
+            "the ruled empty band composes a default"
+        );
+        assert!(AuthContext::check_inline(&inline("team", "")).is_ok());
+        assert!(AuthContext::check_inline(&inline("everyone", "")).is_err());
+        assert!(AuthContext::check_inline(&inline("team", "made-up-level")).is_err());
     }
 }
