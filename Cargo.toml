@@ -1,6 +1,6 @@
 [package]
 name = "pdt"
-version = "0.3.70"
+version = "0.3.71"
 edition = "2021"
 description = "Asset store API with relation graphs, tagging, full-text search, multi-instance SQLite tenancy, OIDC auth and Cedar authorization"
 license = "MIT OR Apache-2.0"
@@ -39,16 +39,17 @@ sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "chrono"
 # Authentication & Authorization
 cedar-policy = "4"
 
-# PEP library — the fleet's shared policy library. PINNED 0.5.30 (the
-# ADD570 same-train pin bump: pep 0.5.30 ships the error-text helper that
-# bounds what renders into reason=; the fleet agrees on the pep version —
-# version drift is a bug, applied to policy): the membership-concept
-# composition point (the CPO policy-plane ruling, f4ad7e59) — the shipped
-# member-arm permit + schema attribute lines are renders of
-# pep::cedar::fragments, byte-exact-pinned by
+# PEP library — the fleet's shared policy library. PINNED 0.5.31 (the
+# Ruling-S required leg, Ruling R GO: pep 0.5.31 escapes every character
+# outside [A-Za-z0-9_-] at pep's OWN render sites — the pep half of the
+# 2bd087dc reason= class, where 0.5.30 only bounded the echo; the fleet
+# agrees on the pep version — version drift is a bug, applied to policy):
+# the membership-concept composition point (the CPO policy-plane ruling,
+# f4ad7e59) — the shipped member-arm permit + schema attribute lines are
+# renders of pep::cedar::fragments, byte-exact-pinned by
 # tests/policy_fragment_drift_guard.rs. Bump this pin ONLY together with
 # that guard.
-pep = { version = "0.5.30", features = ["cedar", "oidc-resource-server", "config", "axum"] }
+pep = { version = "0.5.31", features = ["cedar", "oidc-resource-server", "config", "axum"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4", "serde"] }

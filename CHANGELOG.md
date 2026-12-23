@@ -5,6 +5,33 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.71] — 2026-12-23
+
+### Changed — the pep pin 0.5.30 → 0.5.31: the reason= class's pep half lands (Ruling R; the 2bd087dc / 530c86fd class)
+
+- v0.3.70 closed the pdt side (a hostile token digests the rejection
+  reason with it). The residual lived in pep's OWN render sites: pep's
+  kid-miss lines and the error text it hands to `reason=` rendered every
+  printable ASCII character as itself, so a SPACE still spelled a forged
+  record inside pep's lines (the 530c86fd class). pep 0.5.31 (bonyan,
+  07:44Z Dec-23; Ruling R GO) is the one-match-arm fix read first-hand in
+  the published source: ONLY the URL-safe set `[A-Za-z0-9_-]` stands as
+  itself, every other character is escaped (`\x20` for a space, `\x3a`
+  for `:`), still bounded ≤64B with the `...` cut; no API change.
+- This tag carries the pin and nothing else — no source file changes;
+  pdt's behaviour is byte-identical to v0.3.70. The
+  `tests/policy_fragment_drift_guard.rs` gate re-run green at 0.5.31 (the
+  shipped member-arm permit + schema attribute lines are unchanged
+  renders of pep::cedar::fragments).
+- Wire proof (scratch Mode A, AUTH on, IdP-reachable): a JWT-shaped bogus
+  bearer whose kid carries the forged-record grammar (`INFO pdt::router:
+  GET … caller=admin-forged`) → pep's three kid lines render
+  `INFO\x20pdt\x3a\x3arouter\x3a\x20GET\x20\x2fapi\x2fassets\x20...`; the
+  401 body carries the same escaped form; pdt's rejection line is
+  unchanged (`kid=digest:…:63ch`, `reason=digest:…:274ch`); the no-token
+  line and the garbage-bearer line byte-identical to v0.3.70; the forged
+  text absent from the journal in both its raw and its space-spelled form.
+
 ## [0.3.70] — 2026-12-23
 
 ### Fixed — the reason inherits the token's hostility: a hostile token digests the rejection reason with it (issue 530c86fd's s528 residual, Kavosh #528)
