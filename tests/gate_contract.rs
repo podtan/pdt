@@ -28,6 +28,11 @@ use pdt::tenant::TenantPoolManager;
 use pep::oidc_resource_server::ResourceServerClient;
 use tower::ServiceExt;
 
+/// The OpenAPI operation set — the pin's path-item comparison key.
+const METHODS: [&str; 8] = [
+    "get", "post", "put", "patch", "delete", "options", "head", "trace",
+];
+
 async fn sqlite_services() -> Services {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -128,6 +133,108 @@ async fn swagger_ui_gate_401_without_token() {
         status_of(app, "/api-docs/openapi.json").await,
         StatusCode::UNAUTHORIZED,
         "/api-docs/openapi.json must be gated"
+    );
+}
+
+/// THE DOCUMENT-IS-THE-SURFACE LAW (procedure 54993533 law 2; the owner's
+/// PIN LAW: "the surface is curation, not authz") — the OpenAPI document
+/// is served WHOLE to every caller the gate admits. Authz is per CALL,
+/// never per reader: a backend that Cedar-filters its document by reader
+/// produces a spec copy that SHRANK, and a shrunk copy is a stale render
+/// or a defect, never a credential ask (the aether shrink class — pdt's
+/// own copy 3d084bcc94cf was v0.3.60's 40/53 render).
+///
+/// THE PIN: the document route is driven with a PLAIN authenticated caller
+/// — a principal carrying NO role and NO group, the viewer default (never
+/// admin) — and the served document is compared PATH FOR PATH against the
+/// generated `ApiDoc`. A reader-filtered document answers a SUBSET and the
+/// set comparison fails naming the dropped paths; a Cedar layer on the
+/// document route answers 403 for exactly this caller and the status
+/// assertion fails first. Both halves bite.
+#[tokio::test]
+async fn the_openapi_document_is_whole_for_a_plain_authenticated_caller() {
+    use utoipa::OpenApi as _;
+
+    // Auth DISABLED + dev_mode OFF: the auth layer passes the request
+    // through untouched (no mock claims injected), so the principal below
+    // is the ONLY identity the router sees — a plain viewer, the exact
+    // subject a reader filter would discriminate against.
+    let app = router_with(false, false).await;
+
+    let plain = pep::oidc::types::JwtClaims {
+        sub: "plain-viewer".to_string(),
+        iss: "http://127.0.0.1:1".to_string(),
+        aud: None,
+        exp: 9999999999,
+        iat: None,
+        email: Some("plain@example.com".to_string()),
+        name: None,
+        preferred_username: None,
+        extra: std::collections::HashMap::new(),
+    };
+    let mut req = Request::builder()
+        .uri("/api-docs/openapi.json")
+        .body(Body::empty())
+        .expect("request");
+    req.extensions_mut().insert(plain);
+
+    let response = app.oneshot(req).await.expect("response");
+    let status = response.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the document route serves a plain authenticated caller — a 403 here IS a reader filter"
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let served: serde_json::Value = serde_json::from_slice(&body).expect("served spec is JSON");
+
+    // THE WHOLE-DOCUMENT ASSERTION: the served path set == the generated
+    // path set, and every path item carries the same operations.
+    let generated = pdt::openapi::ApiDoc::openapi();
+    let generated_json = serde_json::to_value(&generated).expect("generated spec serializes");
+    let generated_paths = generated_json["paths"]
+        .as_object()
+        .expect("generated spec carries paths");
+    let served_paths = served["paths"]
+        .as_object()
+        .expect("served spec carries paths");
+
+    let mut generated_set: Vec<&String> = generated_paths.keys().collect();
+    generated_set.sort();
+    let mut served_set: Vec<&String> = served_paths.keys().collect();
+    served_set.sort();
+    assert_eq!(
+        generated_set, served_set,
+        "the served document is WHOLE — a reader-filtered copy drops paths (the aether shrink class)"
+    );
+    for (path, item) in generated_paths {
+        let served_item = served_paths
+            .get(path)
+            .expect("path present in the served document");
+        let generated_ops: Vec<&String> = item
+            .as_object()
+            .expect("path item is an object")
+            .keys()
+            .filter(|m| METHODS.contains(&m.as_str()))
+            .collect();
+        let served_ops: Vec<&String> = served_item
+            .as_object()
+            .expect("served path item is an object")
+            .keys()
+            .filter(|m| METHODS.contains(&m.as_str()))
+            .collect();
+        assert_eq!(
+            generated_ops, served_ops,
+            "the operations on {path} are served whole"
+        );
+    }
+    // The document is not merely equal in path count — it IS the generated
+    // document (no field-level pruning of the surface).
+    assert_eq!(
+        generated_json, served,
+        "the served document equals the generated document — the surface is never curated per reader"
     );
 }
 

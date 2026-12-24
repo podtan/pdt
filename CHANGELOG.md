@@ -5,6 +5,40 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.74] — 2026-12-24
+
+### Fixed — the collection's OWN id lane (Kavosh's 2026-12-24 datum: the last lane the v0.3.72 normalization missed)
+
+- **`CollectionService::{get, update, delete}` canonicalize the collection's
+  own id** at the service boundary (RFC 4122 case). v0.3.72's normalization
+  reached `AssetService`, `RelationService` and the collection ASSET ids
+  (`add_asset`/`remove_asset`) but not this lane: `collections().get_by_id`
+  was called on the RAW path string, so an UPPERCASE collection id 404'd
+  here while the asset lane's uppercase GET resolved to the same row. A
+  non-UUID passes through UNCHANGED, so the honest answers (404 absence)
+  are byte-identical.
+- **The stale `docs/openapi/pdt-openapi.yaml` is DELETED** (77,607 B ·
+  40/53 · a v0.3.55-era render, referenced by NO code in this repository).
+  The loader PREFERS yaml over json (the LOADED-SPEC LAW), so a stale yaml
+  beside the current json is a landmine: the next loader to pick it up
+  would serve a three-month-old surface as the contract. One JSON file per
+  API, never a yaml — the aether spec-source map's own law.
+- **THE DOCUMENT-IS-THE-SURFACE LAW is now PINNED** (`gate_contract`):
+  the OpenAPI document is served WHOLE to every caller the gate admits —
+  authz is per CALL, never per reader. The pin drives the document route
+  with a PLAIN authenticated caller (no role, no groups — the viewer
+  default, never admin) and compares the served document path-for-path and
+  operation-for-operation against the generated `ApiDoc`, then asserts
+  deep equality. Mutation-proven twice: a reader filter that 403s the
+  plain caller fails the status assertion ("a 403 here IS a reader
+  filter"); a SHRINK filter that serves a subset fails the path-set
+  assertion naming every dropped path (the aether shrink class — a stale
+  or filtered copy is never a credential ask).
+- Tests: suite 366 passed / 0 failed / 1 pre-existing ignored (sqlite-backend
+  tier; 365 + the new pin). The OpenAPI render is BYTE-IDENTICAL to
+  v0.3.73's (163,741 B · 43 paths · 56 ops): no handler signature moved,
+  so the surface did not.
+
 ## [0.3.73] — 2026-12-24
 
 ### Changed — the ACTIVITY clock rides the COMPACT search lane (the board-ordering liar-absence class; paydar's 2026-12-24 nghr datum)

@@ -43,8 +43,16 @@ impl CollectionService {
     }
 
     /// Get collection by ID
+    ///
+    /// The collection's OWN id is normalized at this boundary (RFC 4122
+    /// case, kavosh's 2026-12-24 datum): v0.3.72's normalization reached
+    /// AssetService, RelationService and the collection ASSET ids but not
+    /// this lane — an UPPERCASE collection id 404'd here while the asset
+    /// lane's uppercase GET resolved. A non-UUID passes through UNCHANGED
+    /// so the honest answers (404 absence) are byte-identical.
     pub async fn get(services: &Services, id: &str) -> Result<Collection> {
-        services.collections().get_by_id(id).await
+        let id = crate::service::canonical_uuid_input(id);
+        services.collections().get_by_id(&id).await
     }
 
     /// Update a collection
@@ -60,6 +68,12 @@ impl CollectionService {
                 return Err(ApiError::Validation("Name cannot be empty".to_string()));
             }
         }
+
+        // The collection's OWN id, canonicalized at the boundary — the same
+        // row is addressed through either case spelling, and the audit entry
+        // names the row the substrate resolved (never the caller's raw text).
+        let id = crate::service::canonical_uuid_input(id);
+        let id: &str = &id;
 
         // Get current state for audit
         let old_collection = services.collections().get_by_id(id).await?;
@@ -96,6 +110,11 @@ impl CollectionService {
 
     /// Delete a collection
     pub async fn delete(services: &Services, id: &str, user_id: &str) -> Result<()> {
+        // The collection's OWN id, canonicalized at the boundary (kavosh's
+        // 2026-12-24 datum — the last lane the v0.3.72 normalization missed).
+        let id = crate::service::canonical_uuid_input(id);
+        let id: &str = &id;
+
         // Verify collection exists
         services.collections().get_by_id(id).await?;
 

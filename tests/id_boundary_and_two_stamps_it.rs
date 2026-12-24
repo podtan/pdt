@@ -149,6 +149,82 @@ async fn an_uppercase_uuid_is_the_same_asset_on_every_id_lane() {
     );
 }
 
+/// KAVOSH'S COLLECTIONS DATUM (2026-12-24, via rahnama): the collection's
+/// OWN id lane was the last one the v0.3.72 normalization missed —
+/// `CollectionService::get` called `collections().get_by_id` on the RAW
+/// path string, so an UPPERCASE collection id 404'd while the asset lane's
+/// uppercase GET resolved to the same row. The cure is at the SERVICE
+/// boundary (the layer every collection handler crosses), so `get`,
+/// `update` and `delete` all address one row through either case spelling.
+#[tokio::test]
+async fn an_uppercase_collection_id_is_the_same_collection_on_every_lane() {
+    use pdt::models::{CreateCollectionRequest, UpdateCollectionRequest};
+    use pdt::service::CollectionService;
+
+    let services = setup_services().await;
+    let created = CollectionService::create(
+        &services,
+        CreateCollectionRequest {
+            name: "the collection".to_string(),
+            description: Some("born lowercase".to_string()),
+            tags: Vec::new(),
+        },
+        "tester",
+    )
+    .await
+    .expect("create");
+    let upper = created.id.to_uppercase();
+    assert_ne!(
+        upper, created.id,
+        "the fixture must actually differ in case"
+    );
+
+    // GET — the lane the datum named.
+    let by_upper = CollectionService::get(&services, &upper)
+        .await
+        .expect("the uppercase collection id resolves");
+    assert_eq!(
+        by_upper.id, created.id,
+        "get canonicalizes the collection's own id"
+    );
+
+    // UPDATE — the same row is written through the uppercase id, and the
+    // lowercase read sees the write.
+    let updated = CollectionService::update(
+        &services,
+        &upper,
+        UpdateCollectionRequest {
+            name: Some("the collection (written uppercase)".to_string()),
+            description: None,
+        },
+        "tester",
+    )
+    .await
+    .expect("update through the uppercase id");
+    assert_eq!(updated.id, created.id);
+    let reread = CollectionService::get(&services, &created.id)
+        .await
+        .expect("re-read by the canonical id");
+    assert_eq!(reread.name, "the collection (written uppercase)");
+
+    // DELETE — through the uppercase id; the row is gone for BOTH spellings.
+    CollectionService::delete(&services, &upper, "tester")
+        .await
+        .expect("delete through the uppercase id");
+    for id in [&created.id, upper.as_str()] {
+        let err = CollectionService::get(&services, id)
+            .await
+            .expect_err("deleted is absent under either spelling");
+        assert!(matches!(err, pdt::error::ApiError::NotFound(_)), "{err:?}");
+    }
+
+    // A non-UUID passes through UNCHANGED — the honest answer is unmoved.
+    let err = CollectionService::get(&services, "not-a-uuid")
+        .await
+        .expect_err("a non-uuid stays absent");
+    assert!(matches!(err, pdt::error::ApiError::NotFound(_)), "{err:?}");
+}
+
 #[tokio::test]
 async fn relation_endpoints_are_stored_canonical_and_the_parent_gets_the_second_stamp() {
     let services = setup_services().await;
