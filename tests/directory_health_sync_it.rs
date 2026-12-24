@@ -156,6 +156,19 @@ async fn ac1_health_lists_the_gap_before_sync() {
         "the sub resolves via the legacy arm"
     );
     assert_eq!(gap.state, "missing_arm", "the pin arm is absent");
+    // ★ THE "MISSING" HALF OF THE DRIFT REPORT (acceptance (d)): this
+    // identity carries NO recorded principal_sub (the pre-runbook birth
+    // form) — the row is otherwise healthy, so it is COUNTED as
+    // unrecorded rather than filed as a gap. The sync backfills it.
+    assert_eq!(gap.recorded_sub, None, "no recorded sub on this row");
+    assert_eq!(
+        report.sub_unrecorded, 1,
+        "the missing recorded sub is counted in the drift report"
+    );
+    assert!(
+        report.drift.is_empty(),
+        "a MISSING recorded sub is not drift (nothing to disagree with)"
+    );
 }
 
 #[tokio::test]
@@ -252,6 +265,10 @@ async fn ac3_verify_after_zero_gaps_on_a_clean_store() {
         "zero gaps after one sync"
     );
     assert_eq!(report.verify_after.ok, 1);
+    assert!(
+        report.verify_after.drift.is_empty(),
+        "a clean store reports an EMPTY drift section"
+    );
 }
 
 #[tokio::test]
@@ -533,4 +550,313 @@ async fn family_degrades_loud_when_a_sibling_is_absent() {
     assert_eq!(report.skipped.len(), 1, "the loud skip stands");
     assert_eq!(report.skipped[0].state, "sub_unknown");
     assert!(report.groups_created.is_empty(), "never guessed");
+}
+
+// ─── THE DRIFT REPORT (e517da0a acceptance (d)) ─────────────────────────
+// THE CLASS: a RECORDED `principal_sub` that DISAGREES with the mem-*
+// binding. The resolution ladder prefers the recorded value (correct for
+// resolution), so a stale recorded sub silently OVERRIDES the arm's
+// key→sub binding — and the sync would then add that stale sub as a
+// SECOND member of the pin arm, forking the authorization the evaluator
+// string-matches. Health must NAME the drift (never `ok`, never a
+// `missing_arm` that invites the sync to "fix" it) and the sync must
+// SKIP it loud, writing nothing.
+
+use pdt::models::directory::PRINCIPAL_SUB_KEY;
+
+const SUB_STALE: &str = "00000000-dead-beef-0000-000000000000";
+
+/// Seed the drift shape: an identity whose RECORDED principal_sub is the
+/// stale value while the LEGACY arm carries the true binding (SUB).
+async fn seed_identity_drift(services: &Services) -> String {
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        CHANNEL_ADDRESS_KEY.to_string(),
+        serde_json::Value::String(CHANNEL.to_string()),
+    );
+    metadata.insert(
+        PRINCIPAL_SUB_KEY.to_string(),
+        serde_json::Value::String(SUB_STALE.to_string()),
+    );
+    // The legacy arm must be DISCOVERABLE by the binding ladder: it is
+    // named by the identity's memory_group metadata (the deprecated
+    // fame-id-derived form still carries the key→sub binding).
+    metadata.insert(
+        MEMORY_GROUP_KEY.to_string(),
+        serde_json::Value::String(format!("mem-{}", &LEGACY_LEAF[..8])),
+    );
+    let asset = services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Agent: Drift".to_string(),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: "agent-identity".to_string(),
+                }],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("identity create");
+    // The binding: the legacy arm carries the TRUE sub (SUB).
+    let legacy_group = GroupService::create(
+        services,
+        &format!("mem-{}", &LEGACY_LEAF[..8]),
+        "legacy arm carrying the true binding",
+        ADMIN,
+    )
+    .await
+    .expect("legacy arm create");
+    GroupService::add_member(services, &legacy_group.id, SUB, ADMIN)
+        .await
+        .expect("legacy member add");
+    asset.id
+}
+
+#[tokio::test]
+async fn drift_report_names_a_recorded_sub_that_disagrees_with_the_binding() {
+    let services = setup_services().await;
+    let asset_id = seed_identity_drift(&services).await;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("test-store"))
+        .await
+        .expect("health");
+    assert_eq!(report.ok, 0, "a drifting row is NEVER ok");
+    assert_eq!(report.gaps.len(), 1, "the drift is the one gap");
+    let gap = &report.gaps[0];
+    assert_eq!(gap.identity_asset_id, asset_id);
+    assert_eq!(gap.state, "sub_drift", "the drift class is NAMED");
+    assert_eq!(
+        gap.recorded_sub.as_deref(),
+        Some(SUB_STALE),
+        "the recorded (stale) value is served verbatim — never resolved away"
+    );
+    assert_eq!(
+        gap.sub.as_deref(),
+        Some(SUB),
+        "the BINDING (the authority) is the served sub"
+    );
+    assert!(
+        gap.detail.as_deref().unwrap_or("").contains("DISAGREES"),
+        "the detail names the disagreement"
+    );
+    // ★ THE DRIFT REPORT IS ITS OWN SECTION (acceptance (d)): a consumer
+    // never re-derives it by filtering the gaps.
+    assert_eq!(
+        report.drift.len(),
+        1,
+        "the drift section lists every disagreeing row"
+    );
+    assert_eq!(report.drift[0].state, "sub_drift");
+    assert_eq!(report.drift[0].recorded_sub.as_deref(), Some(SUB_STALE));
+    assert_eq!(
+        report.sub_unrecorded, 0,
+        "a recorded-and-drifting row is not counted as unrecorded"
+    );
+}
+
+#[tokio::test]
+async fn drift_is_skipped_loud_and_never_propagated_into_the_pin_arm() {
+    // THE DANGEROUS HALF: the sync must refuse to write. Without the guard
+    // the ladder hands the RECORDED (stale) sub to the arm step, which
+    // adds it as a SECOND member of the pin arm — one arm, two subs.
+    let services = setup_services().await;
+    seed_identity_drift(&services).await;
+
+    let report = DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
+        .await
+        .expect("sync");
+    assert_eq!(report.skipped.len(), 1, "the drift row is skipped");
+    assert_eq!(report.skipped[0].state, "sub_drift");
+    assert!(
+        report.groups_created.is_empty(),
+        "nothing created: the pin arm is not born from a drifting row"
+    );
+    assert!(
+        report.members_added.is_empty(),
+        "THE FORK IS REFUSED: the stale sub is never added to any arm"
+    );
+    assert!(
+        report.entries_upserted.is_empty(),
+        "no directory row is written for a drifting sub"
+    );
+    assert!(
+        report.subs_backfilled.is_empty(),
+        "the recorded value is never re-written by the sync"
+    );
+    // The pin arm does not exist at all — the drift was not "repaired".
+    let pin_arm = services
+        .groups()
+        .get_group_by_name(&pin_name(CHANNEL))
+        .await
+        .expect("pin lookup");
+    assert!(
+        pin_arm.is_none(),
+        "the pin arm was never created — the binding is not forked"
+    );
+    // The legacy arm still carries exactly ONE member: the TRUE sub.
+    let legacy = services
+        .groups()
+        .get_group_by_name(&format!("mem-{}", &LEGACY_LEAF[..8]))
+        .await
+        .expect("legacy lookup")
+        .expect("the legacy arm survives");
+    let members = services
+        .groups()
+        .list_members(&legacy.id)
+        .await
+        .expect("members");
+    assert_eq!(members.len(), 1, "the legacy arm's membership is unmoved");
+    assert_eq!(members[0].member_id, SUB, "and it is still the TRUE sub");
+    // Verify-after still names it — the skip is loud, never hidden.
+    let drift_gap = report
+        .verify_after
+        .gaps
+        .iter()
+        .find(|g| g.state == "sub_drift")
+        .expect("the verify-after names the drift");
+    assert_eq!(drift_gap.recorded_sub.as_deref(), Some(SUB_STALE));
+}
+
+#[tokio::test]
+async fn a_recorded_sub_that_agrees_with_the_binding_is_not_drift() {
+    // THE CONTRAST LEG (a pin that cannot see its own false positives is
+    // not a pin): recorded == binding → the row is NOT drift, and the
+    // ordinary fill proceeds exactly as before.
+    let services = setup_services().await;
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        CHANNEL_ADDRESS_KEY.to_string(),
+        serde_json::Value::String(CHANNEL.to_string()),
+    );
+    metadata.insert(
+        PRINCIPAL_SUB_KEY.to_string(),
+        serde_json::Value::String(SUB.to_string()),
+    );
+    metadata.insert(
+        MEMORY_GROUP_KEY.to_string(),
+        serde_json::Value::String(format!("mem-{}", &LEGACY_LEAF[..8])),
+    );
+    services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Agent: Agreeing".to_string(),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: "agent-identity".to_string(),
+                }],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("identity create");
+    let legacy_group = GroupService::create(
+        &services,
+        &format!("mem-{}", &LEGACY_LEAF[..8]),
+        "legacy arm",
+        ADMIN,
+    )
+    .await
+    .expect("legacy arm create");
+    GroupService::add_member(&services, &legacy_group.id, SUB, ADMIN)
+        .await
+        .expect("legacy member add");
+
+    let health = DirectoryService::health(&services, &services, &[], Some("test-store"))
+        .await
+        .expect("health");
+    assert!(
+        health.gaps.iter().all(|g| g.state != "sub_drift"),
+        "recorded == binding is NOT drift (gaps: {:?})",
+        health
+            .gaps
+            .iter()
+            .map(|g| g.state.clone())
+            .collect::<Vec<_>>()
+    );
+
+    let report = DirectoryService::sync(&services, &services, &[], Some("test-store"), ADMIN)
+        .await
+        .expect("sync");
+    assert!(
+        report.skipped.iter().all(|g| g.state != "sub_drift"),
+        "the agreeing row is not skipped as drift"
+    );
+    assert_eq!(
+        report.groups_created,
+        vec![pin_name(CHANNEL)],
+        "the ordinary fill proceeds — the pin arm is created"
+    );
+}
+
+#[tokio::test]
+async fn drift_is_detected_against_the_family_binding_too() {
+    // The Eynak-class shape: the binding lives in a SIBLING store. The
+    // recorded sub on the addressed-store identity disagrees with it.
+    let addressed = setup_services().await;
+    let sibling = setup_services().await;
+    let global = setup_services().await;
+
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        CHANNEL_ADDRESS_KEY.to_string(),
+        serde_json::Value::String(CHANNEL.to_string()),
+    );
+    metadata.insert(
+        PRINCIPAL_SUB_KEY.to_string(),
+        serde_json::Value::String(SUB_STALE.to_string()),
+    );
+    metadata.insert(
+        MEMORY_GROUP_KEY.to_string(),
+        serde_json::Value::String(format!("mem-{}", &LEGACY_LEAF[..8])),
+    );
+    addressed
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Agent: FamDrift".to_string(),
+                content: None,
+                tags: vec![AddTagRequest {
+                    category: "type".to_string(),
+                    value: "agent-identity".to_string(),
+                }],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("identity create");
+    // The TRUE binding in the sibling.
+    let legacy_name = format!("mem-{}", &LEGACY_LEAF[..8]);
+    let arm = GroupService::create(&sibling, &legacy_name, "sibling arm", ADMIN)
+        .await
+        .expect("sibling arm");
+    GroupService::add_member(&sibling, &arm.id, SUB, ADMIN)
+        .await
+        .expect("sibling member");
+
+    let family = vec![&sibling];
+    let report = DirectoryService::sync(&addressed, &global, &family, Some("thq-leaf"), ADMIN)
+        .await
+        .expect("sync");
+    let drift = report
+        .skipped
+        .iter()
+        .find(|g| g.state == "sub_drift")
+        .expect("the family binding is an authority too");
+    assert_eq!(drift.recorded_sub.as_deref(), Some(SUB_STALE));
+    assert_eq!(drift.sub.as_deref(), Some(SUB));
+    assert!(
+        report.members_added.is_empty(),
+        "the stale sub is never written into the addressed store's arm"
+    );
 }

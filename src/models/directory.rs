@@ -62,10 +62,12 @@ pub struct DirectoryHealthRow {
     /// The identity's display name (the title, never a fabricated name).
     pub name: Option<String>,
     /// The fame leaf id (metadata.agent_id) — the memory-facade address.
+    #[schema(nullable = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     /// The CHANNEL KEY (metadata.channel_address, else agent_id) — the pin's
     /// authority. First 8 hex = the mem-* name fragment.
+    #[schema(nullable = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_key: Option<String>,
     /// The pin this identity SHOULD carry: `mem-<channel8>@idp.tanbal.ir`.
@@ -73,11 +75,24 @@ pub struct DirectoryHealthRow {
     /// The principal sub — resolved from the ladder (metadata → arm member →
     /// legacy arm member → global directory name match). `None` = sub unknown
     /// (the loud skip class — never guessed).
+    #[schema(nullable = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
-    /// `ok` | `missing_arm` | `stale_key` | `missing_row` | `sub_unknown`.
+    /// The sub RECORDED on the identity (`metadata.principal_sub` — the
+    /// Phase-1 ADD fill), verbatim. The drift report's discriminator
+    /// (e517da0a): `None` while `sub` is `Some` = the recorded sub is
+    /// MISSING (backfillable); `Some(x)` while `sub` is `Some(y)` and x ≠ y =
+    /// the recorded sub DISAGREES with the mem-* binding (`state =
+    /// "sub_drift"`). Never substituted with the resolved value.
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_sub: Option<String>,
+    /// `ok` | `missing_arm` | `stale_key` | `missing_row` | `sub_unknown` |
+    /// `sub_drift` (the recorded `principal_sub` disagrees with the mem-*
+    /// binding — the sync SKIPS it loud, never adds a second member).
     pub state: String,
     /// Human-readable detail (what the sync would do, or why it skipped).
+    #[schema(nullable = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -88,6 +103,7 @@ pub struct DirectoryHealthRow {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DirectoryHealthReport {
     /// The addressed store (None = the global store itself).
+    #[schema(nullable = false)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
     /// Identities censused in the store.
@@ -96,6 +112,17 @@ pub struct DirectoryHealthReport {
     pub ok: usize,
     /// The gap rows (every non-ok identity, state named).
     pub gaps: Vec<DirectoryHealthRow>,
+    /// ★ THE DRIFT REPORT (e517da0a acceptance (d) — read-only): every
+    /// identity whose RECORDED `principal_sub` DISAGREES with its mem-*
+    /// binding. Served as its own section so a consumer never has to
+    /// re-derive it by filtering `gaps` — the drift class is the one the
+    /// sync must refuse to propagate, so it is named on its own. Empty
+    /// when the recorded subs agree with the bindings.
+    pub drift: Vec<DirectoryHealthRow>,
+    /// Identities whose recorded `principal_sub` is MISSING (backfillable
+    /// by the sync — the "missing" half of the drift report; the row is
+    /// otherwise healthy, so it is counted here rather than filed as a gap).
+    pub sub_unrecorded: usize,
     /// Report generation instant (RFC 3339).
     pub generated_at: String,
 }

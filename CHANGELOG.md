@@ -5,6 +5,55 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.75] — 2026-12-24
+
+### Fixed — THE DRIFT REPORT (One Id Phases 1+2, the PDT leg — task e517da0a, acceptance (d))
+
+- **THE DRIFT CLASS IS NAMED, AND THE SYNC CAN NO LONGER PROPAGATE IT.**
+  A recorded `principal_sub` that DISAGREES with the mem-* binding was
+  invisible: the resolution ladder prefers the RECORDED value (correct for
+  resolution), so a stale recorded sub silently OVERRODE the arm's key→sub
+  binding — and `POST /api/directory/sync` would then add that stale sub
+  as a SECOND member of the pin arm, forking the authorization the
+  evaluator string-matches (one arm, two subs). The ladder is now split:
+  `recorded_sub` (the identity's own claim) and `binding_sub` (the
+  authority: pin arm → legacy arm → family arms → directory by name).
+- **`GET /api/directory/health` serves a `drift` section** — every identity
+  whose recorded `principal_sub` disagrees with its mem-* binding, state
+  `sub_drift`, with BOTH values served verbatim (`recorded_sub` = the stale
+  claim, `sub` = the binding). Served as its own section so a consumer
+  never re-derives it by filtering `gaps`. The report also carries
+  `sub_unrecorded` — the count of identities whose recorded sub is MISSING
+  (backfillable), the "missing" half of the drift report.
+- **`DirectoryHealthRow` gains `recorded_sub`** — the recorded value
+  verbatim, never substituted with the resolved one. `None` while `sub` is
+  `Some` = missing; `Some(x)` ≠ `sub` = drift.
+- **`POST /api/directory/sync` REFUSES to propagate a drift**: a drifting
+  row is SKIPPED LOUD (`state: "sub_drift"`, nothing written — no arm
+  created, no member added, no directory row, no metadata backfill). The
+  binding is the authority; the drain re-keys the recorded value.
+- **THE COMMITTED-ARTIFACT DRIFT PIN** (`gate_contract`): the committed
+  `docs/openapi/pdt-openapi.json` — the release artifact the deploy copies
+  from the checkout (the aether spec-check reads THIS file) — is now
+  compared against the document the code derives. A committed artifact that
+  disagrees with the code is a document that lies about the surface and
+  ships silently (the served document is generated at runtime and stays
+  honest, so nothing on the wire revealed it). Compared semantically
+  (parsed trees), never by byte hash: the committed form is a
+  serialization artifact (L9). The failure names the offending schema.
+- **THE DOCUMENT NO LONGER ADVERTISES A NULL THE WIRE NEVER SENDS** (L6):
+  `DirectoryHealthRow::{agent_id, channel_key, sub, recorded_sub, detail}`
+  and `DirectoryHealthReport::store` carry `#[schema(nullable = false)]` —
+  they are `skip_serializing_if`, so the wire OMITS the key; the schema now
+  declares `type: string` and stays out of `required`. `name` is untouched
+  (no skip — the wire genuinely sends `null`).
+
+### Changed
+
+- `GET /api/directory/health` — additive: `drift` (array), `sub_unrecorded`
+  (integer); `DirectoryHealthRow.recorded_sub` (string, optional). Paths 43
+  · operations 56 UNCHANGED — no handler signature moved.
+
 ## [0.3.74] — 2026-12-24
 
 ### Fixed — the collection's OWN id lane (Kavosh's 2026-12-24 datum: the last lane the v0.3.72 normalization missed)

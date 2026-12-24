@@ -238,6 +238,80 @@ async fn the_openapi_document_is_whole_for_a_plain_authenticated_caller() {
     );
 }
 
+/// THE COMMITTED-ARTIFACT DRIFT PIN (the document-is-the-surface law's
+/// third face, banked with the e517da0a drift report): the committed
+/// `docs/openapi/pdt-openapi.json` IS the release artifact the deploy
+/// copies from the checkout (paydar's block-464 copy-from-checkout design —
+/// the aether spec-check reads THIS file, never a live pull). A committed
+/// artifact that disagrees with what the code derives is a document that
+/// lies about the surface, and it ships silently: the served document is
+/// generated at runtime and stays honest, so nothing on the wire reveals
+/// the drift. This pin compares the COMMITTED file against the generated
+/// document — semantically (parsed trees equal), never by byte hash: the
+/// committed form is a pretty-printed serialization and the byte form is
+/// an artifact of the writer, not of the document (L9).
+///
+/// WHEN THIS FAILS: regenerate (`cargo run -q --features sqlite-backend
+/// --bin generate-openapi`), re-serialize in the committed form
+/// (`json.dumps(indent=4, ensure_ascii=True) + "\n"`), and re-run. Never
+/// hand-edit the artifact.
+#[test]
+fn the_committed_artifact_equals_the_generated_document() {
+    use utoipa::OpenApi as _;
+
+    let committed: serde_json::Value = {
+        let raw = include_str!("../docs/openapi/pdt-openapi.json");
+        serde_json::from_str(raw).expect("the committed artifact is valid JSON")
+    };
+    let generated =
+        serde_json::to_value(pdt::openapi::ApiDoc::openapi()).expect("generated spec serializes");
+
+    // Path-level first: the failure message a maintainer needs.
+    let committed_paths: Vec<&String> = committed["paths"]
+        .as_object()
+        .expect("committed artifact carries paths")
+        .keys()
+        .collect();
+    let generated_paths: Vec<&String> = generated["paths"]
+        .as_object()
+        .expect("generated spec carries paths")
+        .keys()
+        .collect();
+    assert_eq!(
+        committed_paths, generated_paths,
+        "the COMMITTED artifact's path set drifted from the generated document"
+    );
+
+    // Schema-level: the whole document, field for field. A nullable-lie or a
+    // dropped property fails HERE, with the offending schema named.
+    let committed_schemas = committed["components"]["schemas"]
+        .as_object()
+        .expect("committed artifact carries schemas");
+    let generated_schemas = generated["components"]["schemas"]
+        .as_object()
+        .expect("generated spec carries schemas");
+    assert_eq!(
+        committed_schemas.len(),
+        generated_schemas.len(),
+        "the COMMITTED artifact's schema count drifted from the generated document"
+    );
+    for (name, generated_schema) in generated_schemas {
+        let committed_schema = committed_schemas.get(name).unwrap_or_else(|| {
+            panic!("schema {name} is generated but MISSING from the committed artifact")
+        });
+        assert_eq!(
+            committed_schema, generated_schema,
+            "schema {name} in the COMMITTED artifact disagrees with the generated document"
+        );
+    }
+
+    // The whole document, as the final word.
+    assert_eq!(
+        committed, generated,
+        "the COMMITTED artifact equals the generated document — the release artifact is never stale"
+    );
+}
+
 #[tokio::test]
 async fn health_stays_public_load_bearing() {
     // Ruled contract bbc5b79f: health checks are the allowlisted

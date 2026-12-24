@@ -2760,9 +2760,18 @@
                     "identities_total",
                     "ok",
                     "gaps",
+                    "drift",
+                    "sub_unrecorded",
                     "generated_at"
                 ],
                 "properties": {
+                    "drift": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/DirectoryHealthRow"
+                        },
+                        "description": "\u2605 THE DRIFT REPORT (e517da0a acceptance (d) \u2014 read-only): every\nidentity whose RECORDED `principal_sub` DISAGREES with its mem-*\nbinding. Served as its own section so a consumer never has to\nre-derive it by filtering `gaps` \u2014 the drift class is the one the\nsync must refuse to propagate, so it is named on its own. Empty\nwhen the recorded subs agree with the bindings."
+                    },
                     "gaps": {
                         "type": "array",
                         "items": {
@@ -2785,11 +2794,13 @@
                         "minimum": 0
                     },
                     "store": {
-                        "type": [
-                            "string",
-                            "null"
-                        ],
+                        "type": "string",
                         "description": "The addressed store (None = the global store itself)."
+                    },
+                    "sub_unrecorded": {
+                        "type": "integer",
+                        "description": "Identities whose recorded `principal_sub` is MISSING (backfillable\nby the sync \u2014 the \"missing\" half of the drift report; the row is\notherwise healthy, so it is counted here rather than filed as a gap).",
+                        "minimum": 0
                     }
                 }
             },
@@ -2803,24 +2814,15 @@
                 ],
                 "properties": {
                     "agent_id": {
-                        "type": [
-                            "string",
-                            "null"
-                        ],
+                        "type": "string",
                         "description": "The fame leaf id (metadata.agent_id) \u2014 the memory-facade address."
                     },
                     "channel_key": {
-                        "type": [
-                            "string",
-                            "null"
-                        ],
+                        "type": "string",
                         "description": "The CHANNEL KEY (metadata.channel_address, else agent_id) \u2014 the pin's\nauthority. First 8 hex = the mem-* name fragment."
                     },
                     "detail": {
-                        "type": [
-                            "string",
-                            "null"
-                        ],
+                        "type": "string",
                         "description": "Human-readable detail (what the sync would do, or why it skipped)."
                     },
                     "identity_asset_id": {
@@ -2838,15 +2840,16 @@
                         "type": "string",
                         "description": "The pin this identity SHOULD carry: `mem-<channel8>@idp.tanbal.ir`."
                     },
+                    "recorded_sub": {
+                        "type": "string",
+                        "description": "The sub RECORDED on the identity (`metadata.principal_sub` \u2014 the\nPhase-1 ADD fill), verbatim. The drift report's discriminator\n(e517da0a): `None` while `sub` is `Some` = the recorded sub is\nMISSING (backfillable); `Some(x)` while `sub` is `Some(y)` and x \u2260 y =\nthe recorded sub DISAGREES with the mem-* binding (`state =\n\"sub_drift\"`). Never substituted with the resolved value."
+                    },
                     "state": {
                         "type": "string",
-                        "description": "`ok` | `missing_arm` | `stale_key` | `missing_row` | `sub_unknown`."
+                        "description": "`ok` | `missing_arm` | `stale_key` | `missing_row` | `sub_unknown` |\n`sub_drift` (the recorded `principal_sub` disagrees with the mem-*\nbinding \u2014 the sync SKIPS it loud, never adds a second member)."
                     },
                     "sub": {
-                        "type": [
-                            "string",
-                            "null"
-                        ],
+                        "type": "string",
                         "description": "The principal sub \u2014 resolved from the ladder (metadata \u2192 arm member \u2192\nlegacy arm member \u2192 global directory name match). `None` = sub unknown\n(the loud skip class \u2014 never guessed)."
                     }
                 }

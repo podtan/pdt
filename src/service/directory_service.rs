@@ -355,6 +355,17 @@ impl DirectoryService {
             rows.push(health_row(store, global, family, asset).await?);
         }
         let ok = rows.iter().filter(|r| r.state == "ok").count();
+        // ★ THE DRIFT REPORT (e517da0a acceptance (d)): the disagreeing rows
+        // served as their own section — never re-derived by a consumer.
+        let drift = rows
+            .iter()
+            .filter(|r| r.state == "sub_drift")
+            .cloned()
+            .collect::<Vec<_>>();
+        let sub_unrecorded = rows
+            .iter()
+            .filter(|r| r.recorded_sub.is_none() && r.sub.is_some())
+            .count();
         let gaps = rows
             .into_iter()
             .filter(|r| r.state != "ok")
@@ -364,6 +375,8 @@ impl DirectoryService {
             identities_total: identities.len(),
             ok,
             gaps,
+            drift,
+            sub_unrecorded,
             generated_at: chrono::Utc::now().to_rfc3339(),
         })
     }
@@ -421,6 +434,7 @@ impl DirectoryService {
                     channel_key: None,
                     pin: "(no channel key)".to_string(),
                     sub: None,
+                    recorded_sub: None,
                     state: "sub_unknown".to_string(),
                     detail: Some(
                         "identity carries neither channel_address nor agent_id — cannot derive the pin"
@@ -430,6 +444,36 @@ impl DirectoryService {
                 continue;
             };
             let pin = pin_name(&channel_key);
+
+            // ★ THE DRIFT GUARD (e517da0a) — BEFORE anything is written: a
+            // recorded `principal_sub` that DISAGREES with the mem-*
+            // binding is the drift class. Resolving through the ladder
+            // would hand the RECORDED (stale) value to every write below
+            // and add it as a SECOND member of the pin arm — corrupting the
+            // key→sub binding the evaluator string-matches (one arm, two
+            // subs = an authorization fork). The drift row is SKIPPED LOUD
+            // and named; the drain re-keys it. Never propagated.
+            let recorded = recorded_sub(asset);
+            if let Some(binding) = binding_sub(store, global, family, asset, &pin).await? {
+                if let Some(recorded) = recorded.as_deref() {
+                    if recorded != binding {
+                        skipped.push(DirectoryHealthRow {
+                            identity_asset_id: asset.id.clone(),
+                            name: Some(asset.title.clone()),
+                            agent_id: meta(AGENT_ID_KEY),
+                            channel_key: Some(channel_key.clone()),
+                            pin: pin.clone(),
+                            sub: Some(binding.clone()),
+                            recorded_sub: Some(recorded.to_string()),
+                            state: "sub_drift".to_string(),
+                            detail: Some(format!(
+                                "recorded principal_sub {recorded} DISAGREES with the mem-* binding {binding} — SKIPPED loud, nothing written (the binding is the authority; the drain re-keys the recorded value)"
+                            )),
+                        });
+                        continue;
+                    }
+                }
+            }
 
             // Sub ladder (1).
             let sub = match resolve_identity_sub(store, global, family, asset, &pin).await? {
@@ -442,6 +486,7 @@ impl DirectoryService {
                         channel_key: Some(channel_key.clone()),
                         pin: pin.clone(),
                         sub: None,
+                        recorded_sub: meta(PRINCIPAL_SUB_KEY),
                         state: "sub_unknown".to_string(),
                         detail: Some(
                             "sub unresolvable from metadata, arms, and the global directory — SKIPPED loud, never guessed (sync it after the IdP-edge mint lands)"
@@ -589,7 +634,44 @@ async fn census_identities(services: &Services) -> Result<Vec<crate::models::Ass
 ///    the deprecated fame-id-derived form still carries the binding);
 /// 4. the global directory by display-name match (the name-form law).
 /// `None` = sub unknown — the caller SKIPS loud, never guesses.
+///
+/// ★ THE DRIFT CAVEAT (e517da0a): step 1 makes the RECORDED sub win, which
+/// is correct for resolution but means a stale recorded sub silently
+/// overrides the arm's binding. `binding_sub` is the same ladder WITHOUT
+/// step 1 — the authority the recorded value is checked AGAINST by
+/// `health_row` (the `sub_drift` state) and by `sync` (which refuses to
+/// propagate a disagreeing sub into the pin arm).
 async fn resolve_identity_sub(
+    store: &Services,
+    global: &Services,
+    family: &[&Services],
+    asset: &crate::models::Asset,
+    pin: &str,
+) -> Result<Option<String>> {
+    if let Some(sub) = recorded_sub(asset) {
+        return Ok(Some(sub));
+    }
+    binding_sub(store, global, family, asset, pin).await
+}
+
+/// The RECORDED `principal_sub` metadata (the Phase-1 ADD fill) — the
+/// identity's own claim, never the resolved value. `None` when absent or
+/// blank (the backfillable case).
+fn recorded_sub(asset: &crate::models::Asset) -> Option<String> {
+    asset
+        .metadata
+        .get(PRINCIPAL_SUB_KEY)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// The mem-* BINDING for one identity — the authority the recorded
+/// `principal_sub` is drift-checked against. The resolution ladder WITHOUT
+/// its metadata step: the pin arm's member, the legacy arm's member, the
+/// family arms' member, the global directory by display-name match.
+/// `None` = no binding exists to disagree with.
+async fn binding_sub(
     store: &Services,
     global: &Services,
     family: &[&Services],
@@ -603,12 +685,6 @@ async fn resolve_identity_sub(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
     };
-    // 1. metadata.
-    if let Some(sub) = meta(PRINCIPAL_SUB_KEY) {
-        if !sub.trim().is_empty() {
-            return Ok(Some(sub));
-        }
-    }
     // 2. the pin arm's member.
     if let Some(group) = store.groups().get_group_by_name(pin).await? {
         let members = store.groups().list_members(&group.id).await?;
@@ -710,6 +786,7 @@ async fn health_row(
             channel_key: None,
             pin: "(no channel key)".to_string(),
             sub: None,
+            recorded_sub: None,
             state: "sub_unknown".to_string(),
             detail: Some(
                 "identity carries neither channel_address nor agent_id — cannot derive the pin"
@@ -718,20 +795,50 @@ async fn health_row(
         });
     };
     let pin = pin_name(&channel_key);
-    let sub = resolve_identity_sub(store, global, family, asset, &pin).await?;
-    let Some(sub) = sub else {
-        return Ok(DirectoryHealthRow {
-            identity_asset_id: asset.id.clone(),
-            name: Some(asset.title.clone()),
-            agent_id,
-            channel_key: Some(channel_key),
-            pin,
-            sub: None,
-            state: "sub_unknown".to_string(),
-            detail: Some(
-                "sub unresolvable from metadata, arms, and the global directory".to_string(),
-            ),
-        });
+    let recorded = recorded_sub(asset);
+    let binding = binding_sub(store, global, family, asset, &pin).await?;
+
+    // ★ THE DRIFT LEG (e517da0a acceptance (d) — the drift report): the
+    // RECORDED `principal_sub` is checked AGAINST the mem-* binding. A
+    // disagreement is the drift class — the recorded value is stale (a
+    // re-key at the IdP, a hand-edit, a bad backfill) and the binding is
+    // the authority the evaluator string-matches. It must be NAMED, never
+    // silently resolved away — and the sync must never propagate it.
+    if let (Some(recorded), Some(binding)) = (recorded.as_deref(), binding.as_deref()) {
+        if recorded != binding {
+            return Ok(DirectoryHealthRow {
+                identity_asset_id: asset.id.clone(),
+                name: Some(asset.title.clone()),
+                agent_id,
+                channel_key: Some(channel_key),
+                pin,
+                sub: Some(binding.to_string()),
+                recorded_sub: Some(recorded.to_string()),
+                state: "sub_drift".to_string(),
+                detail: Some(format!(
+                    "recorded principal_sub {recorded} DISAGREES with the mem-* binding {binding} — the binding is the authority; the recorded value is stale (the drain re-keys it, the sync never propagates it)"
+                )),
+            });
+        }
+    }
+
+    let sub = match binding.clone().or(recorded.clone()) {
+        Some(sub) => sub,
+        None => {
+            return Ok(DirectoryHealthRow {
+                identity_asset_id: asset.id.clone(),
+                name: Some(asset.title.clone()),
+                agent_id,
+                channel_key: Some(channel_key),
+                pin,
+                sub: None,
+                recorded_sub: None,
+                state: "sub_unknown".to_string(),
+                detail: Some(
+                    "sub unresolvable from metadata, arms, and the global directory".to_string(),
+                ),
+            });
+        }
     };
 
     // Stale legacy arm: the recorded memory_group's key fragment differs
@@ -790,6 +897,7 @@ async fn health_row(
         channel_key: Some(channel_key),
         pin,
         sub: Some(sub),
+        recorded_sub: recorded,
         state: state.to_string(),
         detail: (!detail.is_empty()).then_some(detail),
     })
