@@ -388,6 +388,12 @@ pub async fn search(
                         .collect(),
                     updated_at: a.updated_at,
                     created_at: a.created_at,
+                    // The activity clock rides the compact lane (paydar's
+                    // 2026-12-24 nghr datum): a board sorting on activity
+                    // needs it WITHOUT a per-row read — the N+1 fan-out
+                    // class (787505b7). `None` for an asset with no
+                    // recorded activity; readers coalesce to updated_at.
+                    last_activity_at: a.last_activity_at,
                 }
             })
             .collect();

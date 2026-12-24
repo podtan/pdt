@@ -3585,6 +3585,11 @@
                         "format": "date-time",
                         "description": "Birth-stamp \u2014 added v0.3.10 (fame bbb4882c): list consumers project\ncreated_at from search results; the compact shape previously dropped\nit, forcing downstream projections to fabricate updated_at into the\ncreated_at field."
                     },
+                    "last_activity_at": {
+                        "type": "string",
+                        "format": "date-time",
+                        "description": "The ACTIVITY clock (ratified (c), v0.3.72): the stamp a relation\nCREATE moves on its from-asset (the parent), while `updated_at`\nstays the CONTENT clock. Carried on the compact lane so list\nconsumers (boards) can sort on activity without a per-row read \u2014\nABSENT from the object (never serialized as `null`) for an asset\nwith no recorded activity: every pre-cut asset, and any asset never\nreferenced. Readers COALESCE to `updated_at` rather than\nsubstituting it (the bbb4882c projection-fabrication class: never\nmap two field names to one value)."
+                    },
                     "snippet": {
                         "type": [
                             "string",

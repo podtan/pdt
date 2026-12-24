@@ -456,3 +456,139 @@ async fn search_total_false_skips_count_keeps_page_identical() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// GATE THREE — THE COMPACT LANE CARRIES THE ACTIVITY CLOCK (pdt v0.3.73;
+/// paydar's 2026-12-24 nghr datum: the board-ordering liar-absence class).
+///
+/// The ratified (c) stamp existed only on FULL asset reads, so a list
+/// consumer sorting on activity had to read every row (the 787505b7
+/// fan-out) or fall back to `updated_at`. This pin holds the wire contract
+/// that closes it: `/api/search` (compact, the default lane) serves
+/// `last_activity_at` on a row whose parent was stamped by a relation
+/// CREATE, and OMITS the key entirely on a row with no recorded activity
+/// (never `null` — a reader must tell "no activity" from "activity at the
+/// epoch"; the bbb4882c class).
+///
+/// Both rows carry the SAME tag and the SAME `updated_at`, so the ONLY
+/// discriminator on the wire is the activity stamp — a handler that serves
+/// `None` for every row (the mutation this pin exists to catch) cannot
+/// pass, and a handler that fabricates the stamp from `updated_at` cannot
+/// pass either.
+#[tokio::test]
+async fn compact_lane_carries_the_activity_clock_and_omits_it_when_absent() {
+    let dir = std::env::temp_dir().join(format!("pdt_compact_activity_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (app, tenant_manager, band) = wire_router(dir.clone()).await;
+
+    let db_path = dir.join(&band).join("pdt.db");
+    std::fs::create_dir_all(db_path.parent().expect("band dir")).expect("band dir");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("band db connects");
+    for m in [
+        include_str!("../migrations/sqlite/001_initial.sql"),
+        include_str!("../migrations/sqlite/002_groups.sql"),
+        include_str!("../migrations/sqlite/003_assets_listing_sort_index.sql"),
+        include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql"),
+    ] {
+        sqlx::raw_sql(m)
+            .execute(&pool)
+            .await
+            .expect("migration runs");
+    }
+    pdt::repository::ensure_last_activity_at_column(&pool)
+        .await
+        .expect("activity-column migration (005)");
+
+    let now = chrono::Utc::now();
+    // IDENTICAL updated_at on both rows: the stamp is the only discriminator.
+    let content_clock = (now - chrono::Duration::hours(2)).to_rfc3339();
+    let activity_clock = now.to_rfc3339();
+
+    let stamped_id = uuid::Uuid::new_v4().to_string();
+    let unstamped_id = uuid::Uuid::new_v4().to_string();
+
+    for id in [&stamped_id, &unstamped_id] {
+        sqlx::query(
+            "INSERT INTO assets (id, title, content, created_at, updated_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups)
+             VALUES (?, 'activity specimen', 'body', ?, ?, 'seed', 'seed', NULL, 'public', '', '[]')",
+        )
+        .bind(id)
+        .bind(&content_clock)
+        .bind(&content_clock)
+        .execute(&pool)
+        .await
+        .expect("asset insert");
+        sqlx::query(
+            "INSERT INTO tags (id, asset_id, category, value, added_by, added_at)
+             VALUES (?, ?, 'type', 'activity-seed', 'seed', ?)",
+        )
+        .bind(format!("t-{id}"))
+        .bind(id)
+        .bind(&content_clock)
+        .execute(&pool)
+        .await
+        .expect("tag insert");
+    }
+
+    // ONE row stamped by a relation create; the other left with no activity.
+    sqlx::query("UPDATE assets SET last_activity_at = ? WHERE id = ?")
+        .bind(&activity_clock)
+        .bind(&stamped_id)
+        .execute(&pool)
+        .await
+        .expect("activity stamp");
+    pool.close().await;
+
+    let (status, body) = get_search(
+        &app,
+        &band,
+        "tag=type:activity-seed&limit=100&snippet=false",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the search answers 200: {body}");
+    let rows = body["data"].as_array().expect("data array");
+    assert_eq!(rows.len(), 2, "both rows on one page: {body}");
+
+    let by_id: std::collections::HashMap<&str, &serde_json::Value> = rows
+        .iter()
+        .map(|r| (r["_id"].as_str().expect("_id"), r))
+        .collect();
+
+    let stamped = by_id
+        .get(stamped_id.as_str())
+        .expect("the stamped row is served");
+    assert_eq!(
+        stamped["last_activity_at"].as_str(),
+        Some(activity_clock.as_str()),
+        "a parent stamped by a relation CREATE carries the stamp on the COMPACT lane: {stamped}"
+    );
+
+    let unstamped = by_id
+        .get(unstamped_id.as_str())
+        .expect("the unstamped row is served");
+    assert!(
+        unstamped.get("last_activity_at").is_none(),
+        "no recorded activity => the KEY IS ABSENT (never null, never a copy of updated_at): {unstamped}"
+    );
+    assert_eq!(
+        unstamped["updated_at"].as_str(),
+        Some(content_clock.as_str()),
+        "the content clock is served untouched on the unstamped row"
+    );
+
+    // The two clocks are DISTINCT fields on the wire — never one value
+    // mapped onto two names (the bbb4882c class).
+    assert_ne!(
+        stamped["last_activity_at"], stamped["updated_at"],
+        "the activity stamp and the content clock are different values"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -7,6 +7,7 @@ use utoipa::ToSchema;
 
 use super::auth_context::AuthContext;
 use super::datetime_format;
+use super::opt_datetime_format;
 use super::Tag;
 
 // Note: Asset types are handled through the tagging system using TagCategory::AssetType
@@ -217,6 +218,22 @@ pub struct SearchResult {
     /// created_at field.
     #[serde(with = "datetime_format")]
     pub created_at: DateTime<Utc>,
+    /// The ACTIVITY clock (ratified (c), v0.3.72): the stamp a relation
+    /// CREATE moves on its from-asset (the parent), while `updated_at`
+    /// stays the CONTENT clock. Carried on the compact lane so list
+    /// consumers (boards) can sort on activity without a per-row read —
+    /// ABSENT from the object (never serialized as `null`) for an asset
+    /// with no recorded activity: every pre-cut asset, and any asset never
+    /// referenced. Readers COALESCE to `updated_at` rather than
+    /// substituting it (the bbb4882c projection-fabrication class: never
+    /// map two field names to one value).
+    #[schema(nullable = false)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_datetime_format"
+    )]
+    pub last_activity_at: Option<DateTime<Utc>>,
 }
 
 /// Tag without internal metadata — suitable for list/search views

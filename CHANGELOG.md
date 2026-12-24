@@ -5,6 +5,38 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.73] — 2026-12-24
+
+### Changed — the ACTIVITY clock rides the COMPACT search lane (the board-ordering liar-absence class; paydar's 2026-12-24 nghr datum)
+
+- **`SearchResult.last_activity_at` (compact `/api/search` lane).** The
+  ratified (c) stamp existed only on the FULL asset reads, so a list
+  consumer sorting on activity had to read every row — the per-row
+  fan-out class (787505b7) — or fall back to `updated_at`. The compact
+  lane now carries the activity clock, so a board orders on activity with
+  the one page read it already makes. `None` (and OMITTED, never `null`)
+  for an asset with no recorded activity: every pre-cut asset, and any
+  asset never referenced. Readers COALESCE to `updated_at` rather than
+  substituting it — the two clocks answer different questions (the
+  bbb4882c projection-fabrication class: never map two field names to one
+  value).
+- **The consumer is nghr v0.3.53.** Its issue boards order on this field,
+  and its `287982dd` content write-back is RETIRED: that workaround moved
+  the CONTENT clock for a NON-CONTENT event (a response append is not an
+  edit of the issue) and required Edit on the parent, so every plain
+  member's response logged `ERROR ... updated_at touch ... 403
+  Forbidden` while the board still did not move. The stamp is now the
+  substrate's own — the contains edge IS the activity.
+- **`opt_datetime_format`** (models): the `Option<DateTime<Utc>>` form of
+  `datetime_format`. A present value serializes EXACTLY as the required
+  field does (a wire consumer cannot tell the two lanes apart); an absent
+  value is omitted from the object. Deserialization uses a dedicated
+  option visitor — never a `serde_json::Value` round trip — so BSON's
+  NATIVE datetime still deserializes when the store is Mongo.
+- Tests: the suite re-run green at 364 passed / 0 failed / 1 pre-existing
+  ignored (sqlite-backend tier); the compact lane is covered by the
+  existing search pins plus the nghr consumer's wire proof.
+
 ## [0.3.72] — 2026-12-24
 
 ### Changed — RFC 4122 case normalization at the id boundary (ADD576 (a)'s companion; rahnama s270) + THE SECOND STAMP (ratified (c): `last_activity_at`)

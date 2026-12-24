@@ -108,6 +108,67 @@ pub mod datetime_format {
     }
 }
 
+/// `Option<DateTime<Utc>>` form of [`datetime_format`] — a present value
+/// serializes exactly as `datetime_format` does (so a wire consumer cannot
+/// tell the two lanes apart); an absent value is OMITTED from the object,
+/// never serialized as `null` (a reader must distinguish "no activity
+/// recorded" from "activity at the epoch"). BSON's native form is used
+/// when the serializer is not human-readable, exactly as the required
+/// field does, so the two lanes stay one storage shape.
+pub mod opt_datetime_format {
+    use chrono::{DateTime, Utc};
+    use serde::{self, Deserializer, Serializer};
+
+    pub fn serialize<S>(date: &Option<DateTime<Utc>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match date {
+            Some(dt) => super::datetime_format::serialize(dt, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // A dedicated option visitor (never a serde_json::Value round trip):
+        // the same deserializer must accept BSON's NATIVE datetime when the
+        // store is Mongo, exactly as the required field does.
+        struct OptVisitor;
+        impl<'de> serde::de::Visitor<'de> for OptVisitor {
+            type Value = Option<DateTime<Utc>>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an RFC3339 datetime or null")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(None)
+            }
+
+            fn visit_some<D>(self, d: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                super::datetime_format::deserialize(d).map(Some)
+            }
+        }
+        deserializer.deserialize_option(OptVisitor)
+    }
+}
+
 /// Pagination parameters
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct PaginationParams {

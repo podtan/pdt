@@ -353,10 +353,12 @@ fn compact_row_to_asset(row: &AssetCompactRow, tags: Vec<Tag>) -> Asset {
         metadata,
         created_at: parse_datetime(&row.created_at),
         updated_at: parse_datetime(&row.updated_at),
-        // The compact lanes do not read the activity column; the DTOs built
-        // from these rows (search results, authz rows) do not carry it. The
-        // full-row hydrator is the lane that serves the stamp.
-        last_activity_at: None,
+        // The compact lane serves the activity clock (v0.3.73) — the
+        // column was read since v0.3.72 but mapped to None here, which
+        // forced every list consumer sorting on activity into a per-row
+        // read (the 787505b7 fan-out class). NULL stays None: never a
+        // fabricated copy of `updated_at`.
+        last_activity_at: row.last_activity_at.as_ref().map(|s| parse_datetime(s)),
         created_by: row.created_by.clone(),
         updated_by: row.updated_by.clone(),
         deleted_at: row.deleted_at.as_ref().map(|s| parse_datetime(s)),
@@ -1550,6 +1552,10 @@ struct AssetCompactRow {
     title: String,
     created_at: String,
     updated_at: String,
+    /// The ACTIVITY clock (v0.3.73): the compact SELECT already read this
+    /// column; the row now carries it so the compact lane can serve it
+    /// (paydar's board-ordering datum). Nullable, never fabricated.
+    last_activity_at: Option<String>,
     created_by: String,
     updated_by: String,
     deleted_at: Option<String>,
