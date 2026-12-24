@@ -127,6 +127,9 @@ async fn main() -> anyhow::Result<()> {
                 .execute(&pool)
                 .await
                 .context("Failed to run owner-groups side-table migration (004)")?;
+            pdt::repository::ensure_last_activity_at_column(&pool)
+                .await
+                .context("Failed to run activity-column migration (005)")?;
             tracing::info!("SQLite migrations applied");
 
             // Rebuild FTS index for any pre-existing data (e.g. from migration script)

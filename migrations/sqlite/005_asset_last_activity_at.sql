@@ -1,0 +1,17 @@
+-- 005_asset_last_activity_at.sql
+-- THE SECOND STAMP (draft ruling (c), ADD576 — "two stamps"): an asset's
+-- ACTIVITY clock, separate from the CONTENT clock `updated_at`.
+--   * `updated_at`      moves on a write to the asset itself (unchanged).
+--   * `last_activity_at` moves when a child lands under the asset through a
+--                       relation CREATE whose from-asset is the asset
+--                       (RelationService::create) — a board orders by it, a
+--                       staleness probe turns conservative on it, never lying.
+-- Nullable, NO backfill: every pre-cut row reads NULL and every reader
+-- COALESCES to `updated_at` (no fabricated stamp, no lying ordering).
+--
+-- SQLite has no `ADD COLUMN IF NOT EXISTS` and this codebase applies every
+-- migration file on every boot, so the ALTER itself is issued by
+-- repository::sqlite_asset_repository::ensure_last_activity_at_column after
+-- a PRAGMA table_info check (idempotent by construction). This file is the
+-- schema's record of the column and its contract; the statement it documents:
+--   ALTER TABLE assets ADD COLUMN last_activity_at TEXT;

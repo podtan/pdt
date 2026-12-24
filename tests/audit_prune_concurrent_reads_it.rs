@@ -59,6 +59,9 @@ async fn instance_shape_services(
         .execute(&pool)
         .await
         .expect("failed to run owner-groups side-table migration (004)");
+    pdt::repository::ensure_last_activity_at_column(&pool)
+        .await
+        .expect("failed to run activity-column migration (005)");
 
     let services = Services::from_repositories(
         SqliteAssetRepository::new(pool.clone()),

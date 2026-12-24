@@ -58,6 +58,9 @@ async fn sqlite_services() -> Services {
         .execute(&pool)
         .await
         .expect("failed to run owner-groups side-table migration (004)");
+    pdt::repository::ensure_last_activity_at_column(&pool)
+        .await
+        .expect("failed to run activity-column migration (005)");
 
     Services::from_repositories(
         SqliteAssetRepository::new(pool.clone()),
@@ -202,6 +205,9 @@ async fn audit_prune_sample_and_count_are_index_driven() {
         .execute(&pool)
         .await
         .expect("failed to run owner-groups side-table migration (004)");
+    pdt::repository::ensure_last_activity_at_column(&pool)
+        .await
+        .expect("failed to run activity-column migration (005)");
 
     // A few backdated rows — the PLAN is the assertion, not the volume.
     for i in 0..5 {

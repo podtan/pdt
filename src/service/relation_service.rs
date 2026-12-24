@@ -17,6 +17,15 @@ impl RelationService {
         request: CreateRelationRequest,
         user_id: &str,
     ) -> Result<Relation> {
+        // RFC 4122 at the id boundary: the endpoints are canonicalized BEFORE
+        // the existence check and BEFORE the row is stored — a relation row
+        // carries the canonical lowercase form, so every later `==` filter
+        // (nghr's boards, the graph walkers) matches it (the 55198181 class).
+        let mut request = request;
+        request.from_asset_id =
+            crate::service::canonical_uuid_input(&request.from_asset_id).into_owned();
+        request.to_asset_id =
+            crate::service::canonical_uuid_input(&request.to_asset_id).into_owned();
         // Validate source asset exists
         if !services.assets().exists(&request.from_asset_id).await? {
             return Err(ApiError::NotFound(format!(
@@ -57,6 +66,28 @@ impl RelationService {
             .create(request.clone(), user_id)
             .await?;
 
+        // THE SECOND STAMP (draft ruling (c), ADD576 - "two stamps"): the
+        // parent's ACTIVITY clock moves when a child lands under it; the
+        // CONTENT clock (`updated_at`) does not. Scope = every relation
+        // CREATE whose from-asset is the parent. The relation row is the
+        // dangerous artifact and is already committed — a failed bump is
+        // logged loud and NEVER fails the create (a 5xx here would invite a
+        // retry that duplicates the edge); the stamp is an ordering hint,
+        // and its absence on a pre-cut row reads as NULL (readers coalesce
+        // to updated_at). A soft-deleted parent is "not found" by the bump
+        // and is the same non-fatal class.
+        if let Err(e) = services
+            .assets()
+            .touch_last_activity(&relation.from_asset_id)
+            .await
+        {
+            tracing::warn!(
+                "last_activity_at bump failed for parent {} after relation {}: {e}",
+                relation.from_asset_id,
+                relation.id
+            );
+        }
+
         // Create audit entry
         services
             .audit()
@@ -78,11 +109,14 @@ impl RelationService {
 
     /// Get relation by ID
     pub async fn get(services: &Services, id: &str) -> Result<Relation> {
-        services.relations().get_by_id(id).await
+        let id = crate::service::canonical_uuid_input(id);
+        services.relations().get_by_id(&id).await
     }
 
     /// Delete a relation
     pub async fn delete(services: &Services, id: &str, user_id: &str) -> Result<()> {
+        let id = crate::service::canonical_uuid_input(id);
+        let id: &str = &id;
         // Get relation for audit
         let relation = services.relations().get_by_id(id).await?;
 

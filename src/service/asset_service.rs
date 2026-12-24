@@ -288,7 +288,8 @@ impl AssetService {
     }
 
     pub async fn get(services: &Services, id: &str) -> Result<Asset> {
-        services.assets().get_by_id(id).await
+        let id = canonical_uuid_input(id);
+        services.assets().get_by_id(&id).await
     }
 
     /// Git-style prefix resolution on by-id READ paths (issue e9478d91):
@@ -303,8 +304,8 @@ impl AssetService {
     /// FULL-UUID: only READ paths call this — update/delete/tag writes keep
     /// the strict get_by_id path.
     pub async fn resolve(services: &Services, id: &str) -> Result<Asset> {
-        if uuid::Uuid::parse_str(id).is_ok() {
-            return services.assets().get_by_id(id).await;
+        if let Ok(parsed) = uuid::Uuid::parse_str(id) {
+            return services.assets().get_by_id(&parsed.to_string()).await;
         }
         if !is_hex_prefix_shape(id) {
             return Err(ApiError::MalformedId(format!(
@@ -346,6 +347,8 @@ impl AssetService {
             }
         }
 
+        let id = canonical_uuid_input(id);
+        let id: &str = &id;
         // Get current state for audit
         let old_asset = services.assets().get_by_id(id).await?;
 
@@ -417,6 +420,8 @@ impl AssetService {
     /// of what the cascade removed (issue 40df9c5c: cascade removals were
     /// unaudited — "relation-rows 2→2, zero delete rows" in a forensic walk).
     pub async fn delete(services: &Services, id: &str, user_id: &str) -> Result<()> {
+        let id = canonical_uuid_input(id);
+        let id: &str = &id;
         // Verify asset exists
         services.assets().get_by_id(id).await?;
 
@@ -523,6 +528,8 @@ impl AssetService {
         request: AddTagRequest,
         user_id: &str,
     ) -> Result<Tag> {
+        let asset_id = canonical_uuid_input(asset_id);
+        let asset_id: &str = &asset_id;
         // Validate the tag request
         request.validate().map_err(ApiError::Validation)?;
 
@@ -557,6 +564,8 @@ impl AssetService {
         tag_id: &str,
         user_id: &str,
     ) -> Result<()> {
+        let asset_id = canonical_uuid_input(asset_id);
+        let asset_id: &str = &asset_id;
         services.assets().remove_tag(asset_id, tag_id).await?;
 
         // Create audit entry
@@ -584,6 +593,8 @@ impl AssetService {
         request: MergeMetadataRequest,
         user_id: &str,
     ) -> Result<Asset> {
+        let id = canonical_uuid_input(id);
+        let id: &str = &id;
         let asset = services
             .assets()
             .merge_metadata(id, &request.metadata, user_id)
@@ -615,6 +626,8 @@ impl AssetService {
         request: UpdateAuthContextRequest,
         user_id: &str,
     ) -> Result<Asset> {
+        let id = canonical_uuid_input(id);
+        let id: &str = &id;
         // Get current asset
         let asset = services.assets().get_by_id(id).await?;
 
@@ -1151,4 +1164,25 @@ fn min_sufficient_prefix_len(matches: &[Asset]) -> usize {
         }
     }
     lcp + 1
+}
+
+/// RFC 4122 CASE NORMALIZATION AT THE ID BOUNDARY (draft ruling (a)'s
+/// companion, ADD576 - "the guard checks SHAPE, the normalization cut owns
+/// the CASE"): a UUID's text form is case-insensitive, and `parse_str` also
+/// accepts the simple / urn / braced spellings. Every id that enters the
+/// asset lane through here is rewritten to the canonical lowercase
+/// hyphenated form BEFORE any lookup or write. The class it cures: an
+/// UPPERCASE UUID addressed the SAME asset on reads (the parse_str arm of
+/// `resolve`) but 404'd on the strict mutation getters (parse_str succeeds
+/// -> exact get_by_id -> miss), and a write carrying it would have stored a
+/// key no `==` filter ever matches again (the 55198181 shape in a new
+/// coat). Anything that does not parse passes through UNCHANGED, so every
+/// existing honest answer (404 absence, 422 MALFORMED_ID, the hex-prefix
+/// scan) is byte-identical; prefix resolution itself is untouched - only
+/// READ paths call `resolve`.
+pub(crate) fn canonical_uuid_input(id: &str) -> std::borrow::Cow<'_, str> {
+    match uuid::Uuid::parse_str(id) {
+        Ok(parsed) => std::borrow::Cow::Owned(parsed.to_string()),
+        Err(_) => std::borrow::Cow::Borrowed(id),
+    }
 }

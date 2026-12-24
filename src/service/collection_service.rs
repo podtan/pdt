@@ -127,6 +127,8 @@ impl CollectionService {
         asset_id: &str,
         user_id: &str,
     ) -> Result<()> {
+        let asset_id = crate::service::canonical_uuid_input(asset_id);
+        let asset_id: &str = &asset_id;
         // Verify asset exists
         services.assets().get_by_id(asset_id).await?;
 
@@ -158,6 +160,8 @@ impl CollectionService {
         asset_id: &str,
         user_id: &str,
     ) -> Result<()> {
+        let asset_id = crate::service::canonical_uuid_input(asset_id);
+        let asset_id: &str = &asset_id;
         // Remove asset from collection
         services
             .collections()

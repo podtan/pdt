@@ -77,6 +77,9 @@ async fn migrated_pool() -> sqlx::sqlite::SqlitePool {
             .await
             .expect("migration runs");
     }
+    pdt::repository::ensure_last_activity_at_column(&pool)
+        .await
+        .expect("activity-column migration (005)");
     pool
 }
 

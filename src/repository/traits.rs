@@ -234,6 +234,12 @@ pub trait AssetRepository: Send + Sync {
     /// Check if an asset exists (including soft-deleted).
     async fn exists(&self, id: &str) -> Result<bool>;
 
+    /// THE SECOND STAMP's writer (draft ruling (c), ADD576): move the
+    /// asset's ACTIVITY clock (`last_activity_at`) — and ONLY that: the
+    /// content clock `updated_at` is untouched. NotFound when no live row
+    /// carries the id (the caller decides whether that is loud).
+    async fn touch_last_activity(&self, id: &str) -> Result<()>;
+
     /// Update the auth_context of an asset.
     async fn update_auth_context(&self, id: &str, auth_context: &AuthContext) -> Result<Asset>;
 

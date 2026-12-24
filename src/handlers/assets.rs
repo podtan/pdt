@@ -166,6 +166,7 @@ pub async fn create_asset(
             metadata: request.metadata.clone(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            last_activity_at: None,
             created_by: user_id.clone(),
             updated_by: user_id.clone(),
             deleted_at: None,

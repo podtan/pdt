@@ -30,6 +30,9 @@ mod sqlite_collection_repository;
 mod sqlite_group_repository;
 mod sqlite_relation_repository;
 
+/// Migration 005 idempotent column add (ruling (c), the second stamp) - called
+/// at every sqlite pool site right after the 004 block.
+pub use sqlite_asset_repository::ensure_last_activity_at_column;
 pub use sqlite_asset_repository::SqliteAssetRepository;
 pub use sqlite_asset_repository::{build_search_filter_sql, finish_search_order, SearchCursorKind};
 pub use sqlite_audit_repository::SqliteAuditRepository;

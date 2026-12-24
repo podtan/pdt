@@ -14,6 +14,9 @@ pub mod roles_service;
 pub mod scope_guard;
 mod search_service;
 
+/// RFC 4122 case normalization at the id boundary (v0.3.72) — the one
+/// spelling every id lane canonicalizes through.
+pub(crate) use asset_service::canonical_uuid_input;
 pub use asset_service::guard_birth_auth_context;
 pub use asset_service::{
     apply_workspace_default_band, is_bandless_create, resolve_birth_auth_context,

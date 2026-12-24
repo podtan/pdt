@@ -51,6 +51,16 @@ pub async fn create_relation(
 ) -> Result<Json<Relation>> {
     let user_id = &user.user_id;
 
+    // RFC 4122 at the id boundary — BEFORE the Cedar pre-check, which loads
+    // both endpoints by id for the authz universe (a raw uppercase spelling
+    // would 404 there, before RelationService ever saw it). The service
+    // canonicalizes again on its own entry (defence in depth at both
+    // layers; the stored row is the canonical form).
+    let mut request = request;
+    request.from_asset_id =
+        crate::service::canonical_uuid_input(&request.from_asset_id).into_owned();
+    request.to_asset_id = crate::service::canonical_uuid_input(&request.to_asset_id).into_owned();
+
     // Cedar enforcement. Membership data (has_access) and workspace agent
     // links (has_agent) are the ROLE LADDER — they enforce the dedicated
     // WS-B actions (99035dee) with the caller's resolved seat role in the

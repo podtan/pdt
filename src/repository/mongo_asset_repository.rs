@@ -53,6 +53,8 @@ impl AssetRepository for MongoAssetRepository {
             updated_at: now,
             created_by: user_id.to_string(),
             updated_by: user_id.to_string(),
+            // The activity clock starts unset — readers coalesce to updated_at.
+            last_activity_at: None,
             deleted_at: None,
             auth_context: request
                 .auth_context
@@ -107,6 +109,8 @@ impl AssetRepository for MongoAssetRepository {
             updated_at: now,
             created_by: user_id.to_string(),
             updated_by: user_id.to_string(),
+            // The activity clock starts unset — readers coalesce to updated_at.
+            last_activity_at: None,
             deleted_at: None,
             auth_context: request
                 .auth_context
@@ -763,6 +767,25 @@ impl AssetRepository for MongoAssetRepository {
             return Err(ApiError::NotFound(format!("Asset not found: {}", asset_id)));
         }
 
+        Ok(())
+    }
+
+    /// THE SECOND STAMP's writer (ruling (c)): move the parent's ACTIVITY
+    /// clock only — `updated_at` (the content clock) is untouched. No-op on
+    /// an absent/deleted id (the bump reports nothing to bump; the caller
+    /// logs it).
+    async fn touch_last_activity(&self, id: &str) -> Result<()> {
+        let result = self
+            .db
+            .assets()
+            .update_one(
+                doc! { "_id": id, "deleted_at": { "$exists": false } },
+                doc! { "$set": { "last_activity_at": bson::DateTime::from_chrono(Utc::now()) } },
+            )
+            .await?;
+        if result.matched_count == 0 {
+            return Err(ApiError::NotFound(format!("Asset not found: {}", id)));
+        }
         Ok(())
     }
 

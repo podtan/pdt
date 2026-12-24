@@ -243,6 +243,8 @@ impl SqliteAssetRepository {
             metadata,
             created_at: parse_datetime(&row.created_at),
             updated_at: parse_datetime(&row.updated_at),
+            // Absent on every pre-cut row — readers coalesce to updated_at.
+            last_activity_at: row.last_activity_at.as_ref().map(|s| parse_datetime(s)),
             created_by: row.created_by.clone(),
             updated_by: row.updated_by.clone(),
             deleted_at: row.deleted_at.as_ref().map(|s| parse_datetime(s)),
@@ -351,6 +353,10 @@ fn compact_row_to_asset(row: &AssetCompactRow, tags: Vec<Tag>) -> Asset {
         metadata,
         created_at: parse_datetime(&row.created_at),
         updated_at: parse_datetime(&row.updated_at),
+        // The compact lanes do not read the activity column; the DTOs built
+        // from these rows (search results, authz rows) do not carry it. The
+        // full-row hydrator is the lane that serves the stamp.
+        last_activity_at: None,
         created_by: row.created_by.clone(),
         updated_by: row.updated_by.clone(),
         deleted_at: row.deleted_at.as_ref().map(|s| parse_datetime(s)),
@@ -447,7 +453,7 @@ impl AssetRepository for SqliteAssetRepository {
 
     async fn get_by_id(&self, id: &str) -> Result<Asset> {
         let row = sqlx::query_as::<_, AssetRow>(
-            "SELECT id, title, content, created_at, updated_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups
+            "SELECT id, title, content, created_at, updated_at, last_activity_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups
              FROM assets WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(id)
@@ -468,7 +474,7 @@ impl AssetRepository for SqliteAssetRepository {
             .replace('_', "\\_");
         let pattern = format!("{}%", escaped);
         let rows = sqlx::query_as::<_, AssetRow>(
-            "SELECT id, title, content, created_at, updated_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups
+            "SELECT id, title, content, created_at, updated_at, last_activity_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups
              FROM assets WHERE id LIKE ? ESCAPE '\\' AND deleted_at IS NULL ORDER BY id LIMIT 51",
         )
         .bind(pattern)
@@ -658,7 +664,7 @@ impl AssetRepository for SqliteAssetRepository {
 
         // Build query dynamically
         let mut query_str = format!(
-            "SELECT a.id, a.title, a.content, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
+            "SELECT a.id, a.title, a.content, a.created_at, a.updated_at, a.last_activity_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
              FROM assets a
              WHERE a.deleted_at IS NULL"
         );
@@ -759,7 +765,7 @@ impl AssetRepository for SqliteAssetRepository {
             Some(_) => SearchCursorKind::IdOnly,
         };
         let mut query_str = build_search_filter_sql(
-            "DISTINCT a.id, a.title, a.content, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
+            "DISTINCT a.id, a.title, a.content, a.created_at, a.updated_at, a.last_activity_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
             fts_query.is_some(),
             tag_filters.len(),
             cursor_kind,
@@ -838,7 +844,7 @@ impl AssetRepository for SqliteAssetRepository {
             Some(_) => SearchCursorKind::IdOnly,
         };
         let mut query_str = build_search_filter_sql(
-            "a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
+            "a.id, a.title, a.created_at, a.updated_at, a.last_activity_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
             fts_query.is_some(),
             tag_filters.len(),
             cursor_kind,
@@ -906,7 +912,7 @@ impl AssetRepository for SqliteAssetRepository {
 
         // Shared builder, no cursor, no LIMIT (the total-pass shape).
         let mut query_str = build_search_filter_sql(
-            "a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
+            "a.id, a.title, a.created_at, a.updated_at, a.last_activity_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
             fts_query.is_some(),
             tag_filters.len(),
             SearchCursorKind::None,
@@ -946,7 +952,7 @@ impl AssetRepository for SqliteAssetRepository {
         // Shared builder + the visibility prefilter (pushed BETWEEN the
         // filter clauses and the ORDER BY), no cursor, no LIMIT.
         let mut query_str = build_search_filter_sql(
-            "a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
+            "a.id, a.title, a.created_at, a.updated_at, a.last_activity_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups",
             fts_query.is_some(),
             tag_filters.len(),
             SearchCursorKind::None,
@@ -1051,7 +1057,7 @@ impl AssetRepository for SqliteAssetRepository {
     /// contract but keeps the method's "in list order" shape honest.
     async fn list_authz_rows(&self, asset_type_tag: Option<&str>) -> Result<Vec<Asset>> {
         let mut query_str = String::from(
-            "SELECT a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
+            "SELECT a.id, a.title, a.created_at, a.updated_at, a.last_activity_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
              FROM assets a
              WHERE a.deleted_at IS NULL",
         );
@@ -1083,7 +1089,7 @@ impl AssetRepository for SqliteAssetRepository {
             return self.list_authz_rows(asset_type_tag).await;
         };
         let mut query_str = String::from(
-            "SELECT a.id, a.title, a.created_at, a.updated_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
+            "SELECT a.id, a.title, a.created_at, a.updated_at, a.last_activity_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
              FROM assets a
              WHERE a.deleted_at IS NULL",
         );
@@ -1255,6 +1261,23 @@ impl AssetRepository for SqliteAssetRepository {
             .execute(&self.pool)
             .await?;
 
+        Ok(())
+    }
+
+    /// THE SECOND STAMP's writer (ruling (c)): `UPDATE … SET last_activity_at`
+    /// and nothing else — the content clock is not touched. NotFound when no
+    /// live row carries the id.
+    async fn touch_last_activity(&self, id: &str) -> Result<()> {
+        let result = sqlx::query(
+            "UPDATE assets SET last_activity_at = ? WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(ApiError::NotFound(format!("Asset not found: {}", id)));
+        }
         Ok(())
     }
 
@@ -1509,6 +1532,7 @@ struct AssetRow {
     content: Option<String>,
     created_at: String,
     updated_at: String,
+    last_activity_at: Option<String>,
     created_by: String,
     updated_by: String,
     deleted_at: Option<String>,
@@ -1553,4 +1577,23 @@ fn parse_datetime(s: &str) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .unwrap_or_else(|_| chrono::Utc::now())
+}
+
+/// Migration 005 — the activity column (draft ruling (c), ADD576): nullable,
+/// no backfill (pre-cut rows read as None and coalesce to updated_at).
+/// SQLite has no `ADD COLUMN IF NOT EXISTS`, and this codebase applies every
+/// migration on every boot, so the column's presence is checked through
+/// `PRAGMA table_info` before the ALTER — idempotent by construction.
+pub async fn ensure_last_activity_at_column(pool: &sqlx::SqlitePool) -> Result<()> {
+    let cols: Vec<(i32, String, String, i32, Option<String>, i32)> =
+        sqlx::query_as("PRAGMA table_info(assets)")
+            .fetch_all(pool)
+            .await?;
+    if cols.iter().any(|c| c.1 == "last_activity_at") {
+        return Ok(());
+    }
+    sqlx::query("ALTER TABLE assets ADD COLUMN last_activity_at TEXT")
+        .execute(pool)
+        .await?;
+    Ok(())
 }

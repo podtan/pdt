@@ -322,6 +322,7 @@ mod tests {
             metadata: StdHashMap::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            last_activity_at: None,
             created_by: created_by.to_string(),
             updated_by: created_by.to_string(),
             deleted_at: None,

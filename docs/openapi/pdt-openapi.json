@@ -2322,6 +2322,14 @@
                         ],
                         "format": "date-time"
                     },
+                    "last_activity_at": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "format": "date-time",
+                        "description": "THE SECOND STAMP (draft ruling (c), ADD576 \u2014 \"two stamps\"): the\nparent's ACTIVITY clock. `updated_at` stays the CONTENT clock (a\nwrite to the asset itself); `last_activity_at` moves when a child\nlands under this asset through a relation CREATE whose from-asset\nis this asset (RelationService::create) \u2014 a board orders by it, a\nstaleness probe turns conservative on it, never lying. Absent\n(None) on every asset created before the cut and on every asset\nwith no child activity yet: readers COALESCE to `updated_at` \u2014 no\nbackfill, no fabricated stamp."
+                    },
                     "metadata": {
                         "type": "object",
                         "additionalProperties": {},
@@ -3216,6 +3224,14 @@
                                         "null"
                                     ],
                                     "format": "date-time"
+                                },
+                                "last_activity_at": {
+                                    "type": [
+                                        "string",
+                                        "null"
+                                    ],
+                                    "format": "date-time",
+                                    "description": "THE SECOND STAMP (draft ruling (c), ADD576 \u2014 \"two stamps\"): the\nparent's ACTIVITY clock. `updated_at` stays the CONTENT clock (a\nwrite to the asset itself); `last_activity_at` moves when a child\nlands under this asset through a relation CREATE whose from-asset\nis this asset (RelationService::create) \u2014 a board orders by it, a\nstaleness probe turns conservative on it, never lying. Absent\n(None) on every asset created before the cut and on every asset\nwith no child activity yet: readers COALESCE to `updated_at` \u2014 no\nbackfill, no fabricated stamp."
                                 },
                                 "metadata": {
                                     "type": "object",

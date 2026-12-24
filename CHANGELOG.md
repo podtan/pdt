@@ -5,6 +5,49 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.72] — 2026-12-24
+
+### Changed — RFC 4122 case normalization at the id boundary (ADD576 (a)'s companion; rahnama s270) + THE SECOND STAMP (ratified (c): `last_activity_at`)
+
+- **An UPPERCASE UUID is the SAME asset on every id lane.** A UUID's text
+  form is case-insensitive; until now the parse_str arm of `resolve`
+  accepted the spelling but the exact `get_by_id` behind it missed, so an
+  uppercase address 404'd on the strict mutation getters (and a write
+  carrying it would have stored a key no `==` filter ever matches — the
+  55198181 shape in a new coat). Every id entering the asset lane through
+  `AssetService` (`get`, `resolve`, `update`, `delete`, `add_tag`,
+  `remove_tag`, `merge_metadata`, `update_auth_context`), the relation
+  endpoints (`RelationService::create` stores the canonical lowercase
+  form; `get`/`delete`), and the collection asset ids is rewritten to the
+  canonical lowercase hyphenated form BEFORE any lookup or write. A
+  non-UUID passes through unchanged: 404 absence, 422 MALFORMED_ID and the
+  hex-prefix scan are byte-identical; prefix resolution stays read-only.
+  This is the PDT half of nghr v0.3.50's write-arm boundary guard ("the
+  guard checks SHAPE, the normalization cut owns the CASE").
+- **Two stamps (ratified (c)).** `Asset` gains `last_activity_at` — the
+  ACTIVITY clock — beside `updated_at`, the CONTENT clock. A relation
+  CREATE whose from-asset is the parent moves the parent's
+  `last_activity_at` (`RelationService::create`) and nothing else:
+  `updated_at` no longer has to mean both "content changed" and "a child
+  landed" (araste's 6e5e4ada datum: a response append never moved the
+  parent, a status flip did). The column is nullable with NO backfill:
+  every pre-cut asset reads `null` and every reader COALESCES to
+  `updated_at` (boards, probes — no fabricated stamp). A failed bump never
+  fails the create (the relation row is the dangerous artifact and is
+  already committed; a 5xx would invite a duplicate-edge retry) — it is
+  logged loud. Migration 005 is idempotent (`PRAGMA table_info` before the
+  ALTER — the every-boot apply model); the openapi render gains the field.
+- **The API-surface doc cut (35699ba, untagged until now)** rides this
+  tag: the create-`""`-default vs PUT-`""`-422 visibility asymmetry
+  documented where API clients read it (the 422 on create, the 403 + 422
+  on the band write; the vocabulary per surface). No handler logic.
+- Tests: +5 (an in-memory-store IT through the REAL services: the
+  uppercase id on every lane; canonical relation endpoints + the parent's
+  stamp moving while the content clock and the child stay untouched; a
+  bump with no live parent never fails the create; the touch method moves
+  only the activity column; the migration is idempotent). Every in-memory
+  pool in the suite applies 005.
+
 ## [0.3.71] — 2026-12-23
 
 ### Changed — the pep pin 0.5.30 → 0.5.31: the reason= class's pep half lands (Ruling R; the 2bd087dc / 530c86fd class)

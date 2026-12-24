@@ -1,0 +1,300 @@
+//! THE ID BOUNDARY + THE SECOND STAMP (pdt v0.3.72 — ADD576 (a)'s companion
+//! + ratified (c)), on a real in-memory sqlite store through the REAL
+//! services: no mock can answer for the store.
+//!
+//! (1) RFC 4122 case normalization: an UPPERCASE UUID is the SAME asset on
+//!     every id lane — reads, mutation getters, relation endpoints — and the
+//!     stored rows carry the canonical lowercase form.
+//! (2) Two stamps: a relation CREATE moves the parent's `last_activity_at`
+//!     and NOTHING else; a pre-cut parent reads None before its first child
+//!     (readers coalesce to updated_at); the bump is non-fatal when it has
+//!     nothing to bump.
+
+use std::collections::HashMap;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::SqlitePool;
+
+use pdt::models::{CreateAssetRequest, CreateRelationRequest, RelationType, UpdateAssetRequest};
+use pdt::repository::traits::AssetRepository;
+use pdt::repository::{
+    SqliteAssetRepository, SqliteAuditRepository, SqliteCollectionRepository,
+    SqliteGroupRepository, SqliteRelationRepository,
+};
+use pdt::service::{AssetService, RelationService, Services};
+
+async fn setup_sqlite() -> SqlitePool {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(":memory:")
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("in-memory sqlite");
+    sqlx::raw_sql(include_str!("../migrations/sqlite/001_initial.sql"))
+        .execute(&pool)
+        .await
+        .expect("001");
+    sqlx::raw_sql(include_str!(
+        "../migrations/sqlite/004_asset_owner_groups_side_table.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("failed to run owner-groups side-table migration (004)");
+    pdt::repository::ensure_last_activity_at_column(&pool)
+        .await
+        .expect("failed to run activity-column migration (005)");
+    sqlx::raw_sql(include_str!("../migrations/sqlite/002_groups.sql"))
+        .execute(&pool)
+        .await
+        .expect("002");
+    pool
+}
+
+async fn setup_services() -> Services {
+    let pool = setup_sqlite().await;
+    Services::from_repositories(
+        SqliteAssetRepository::new(pool.clone()),
+        SqliteRelationRepository::new(pool.clone()),
+        SqliteCollectionRepository::new(pool.clone()),
+        SqliteAuditRepository::new(pool.clone()),
+        SqliteGroupRepository::new(pool.clone()),
+    )
+}
+
+fn asset_req(title: &str) -> CreateAssetRequest {
+    CreateAssetRequest {
+        title: title.to_string(),
+        content: Some("body".to_string()),
+        tags: Vec::new(),
+        metadata: HashMap::new(),
+        auth_context: None,
+    }
+}
+
+/// The migration is idempotent by construction: a second apply is a no-op
+/// (every pool site calls it on every boot).
+#[tokio::test]
+async fn the_activity_column_migration_is_idempotent() {
+    let pool = setup_sqlite().await;
+    for _ in 0..2 {
+        pdt::repository::ensure_last_activity_at_column(&pool)
+            .await
+            .expect("re-apply is a no-op");
+    }
+    let cols: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('assets')")
+        .fetch_all(&pool)
+        .await
+        .expect("pragma");
+    assert_eq!(
+        cols.iter().filter(|c| c.0 == "last_activity_at").count(),
+        1,
+        "exactly one activity column"
+    );
+}
+
+#[tokio::test]
+async fn an_uppercase_uuid_is_the_same_asset_on_every_id_lane() {
+    let services = setup_services().await;
+    let parent = AssetService::create(&services, asset_req("parent"), "tester", &[], None, None)
+        .await
+        .expect("create");
+    let upper = parent.id.to_uppercase();
+    assert_ne!(upper, parent.id, "the fixture must actually differ in case");
+
+    // READ lane (resolve) and the STRICT getter (the mutations' path).
+    let by_resolve = AssetService::resolve(&services, &upper)
+        .await
+        .expect("resolve");
+    assert_eq!(by_resolve.id, parent.id, "resolve canonicalizes");
+    let by_get = AssetService::get(&services, &upper)
+        .await
+        .expect("strict get");
+    assert_eq!(by_get.id, parent.id, "the strict getter canonicalizes");
+
+    // The MUTATION writes to the SAME row: the title read back by the
+    // lowercase id is the one written through the uppercase id.
+    let updated = AssetService::update(
+        &services,
+        &upper,
+        UpdateAssetRequest {
+            title: Some("parent (written uppercase)".to_string()),
+            content: None,
+            metadata: None,
+        },
+        "tester",
+    )
+    .await
+    .expect("update through the uppercase id");
+    assert_eq!(updated.id, parent.id);
+    let reread = AssetService::get(&services, &parent.id)
+        .await
+        .expect("re-read");
+    assert_eq!(reread.title, "parent (written uppercase)");
+
+    // A non-UUID passes through UNCHANGED — the honest answers are unmoved.
+    let err = AssetService::get(&services, "not-a-uuid")
+        .await
+        .expect_err("strict stays strict");
+    assert!(matches!(err, pdt::error::ApiError::NotFound(_)), "{err:?}");
+    let err = AssetService::resolve(&services, "not-a-uuid")
+        .await
+        .expect_err("422 stays 422");
+    assert!(
+        matches!(err, pdt::error::ApiError::MalformedId(_)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn relation_endpoints_are_stored_canonical_and_the_parent_gets_the_second_stamp() {
+    let services = setup_services().await;
+    let parent = AssetService::create(&services, asset_req("parent"), "tester", &[], None, None)
+        .await
+        .expect("parent");
+    let child = AssetService::create(&services, asset_req("child"), "tester", &[], None, None)
+        .await
+        .expect("child");
+
+    // Pre-cut shape: no child activity yet → the stamp is ABSENT, never a
+    // fabricated copy of updated_at (readers coalesce).
+    let before = AssetService::get(&services, &parent.id)
+        .await
+        .expect("parent");
+    assert!(
+        before.last_activity_at.is_none(),
+        "no activity before the first child"
+    );
+
+    // UPPERCASE endpoints on the write: the row lands canonical.
+    let rel = RelationService::create(
+        &services,
+        CreateRelationRequest {
+            from_asset_id: parent.id.to_uppercase(),
+            to_asset_id: child.id.to_uppercase(),
+            relation_type: RelationType::Contains,
+            metadata: HashMap::new(),
+        },
+        "tester",
+    )
+    .await
+    .expect("relation create");
+    assert_eq!(rel.from_asset_id, parent.id, "from-asset stored canonical");
+    assert_eq!(rel.to_asset_id, child.id, "to-asset stored canonical");
+
+    // THE SECOND STAMP: the parent's activity clock moved, its content
+    // clock did not; the child's clocks did not move at all.
+    let after = AssetService::get(&services, &parent.id)
+        .await
+        .expect("parent after");
+    assert!(
+        after.last_activity_at.is_some(),
+        "the parent's activity clock moved"
+    );
+    assert_eq!(
+        after.updated_at, before.updated_at,
+        "the parent's CONTENT clock is untouched by a child landing"
+    );
+    let kid = AssetService::get(&services, &child.id)
+        .await
+        .expect("child after");
+    assert!(
+        kid.last_activity_at.is_none(),
+        "the to-asset is not the parent"
+    );
+    assert_eq!(kid.updated_at, child.updated_at);
+
+    // The graph reads the canonical row through either spelling.
+    let rels = RelationService::get_asset_relations(&services, &parent.id.to_uppercase())
+        .await
+        .expect("relations");
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].to_asset_id, child.id);
+
+    // A SECOND child moves the stamp forward (never backwards).
+    let second = AssetService::create(&services, asset_req("second"), "tester", &[], None, None)
+        .await
+        .expect("second");
+    RelationService::create(
+        &services,
+        CreateRelationRequest {
+            from_asset_id: parent.id.clone(),
+            to_asset_id: second.id.clone(),
+            relation_type: RelationType::References,
+            metadata: HashMap::new(),
+        },
+        "tester",
+    )
+    .await
+    .expect("second relation");
+    let later = AssetService::get(&services, &parent.id)
+        .await
+        .expect("parent later");
+    let t1 = after.last_activity_at.expect("t1");
+    let t2 = later.last_activity_at.expect("t2");
+    assert!(
+        t2 >= t1,
+        "the activity clock never moves backwards: {t1} -> {t2}"
+    );
+    assert_eq!(
+        later.updated_at, before.updated_at,
+        "content clock still untouched"
+    );
+}
+
+/// The bump is an ordering hint, not the dangerous artifact: when it has
+/// nothing to bump (a soft-deleted parent still "exists" for the relation
+/// lane's check), the relation create still succeeds and the miss is logged.
+#[tokio::test]
+async fn a_bump_with_no_live_parent_does_not_fail_the_relation_create() {
+    let services = setup_services().await;
+    let parent = AssetService::create(&services, asset_req("gone"), "tester", &[], None, None)
+        .await
+        .expect("parent");
+    let child = AssetService::create(&services, asset_req("child"), "tester", &[], None, None)
+        .await
+        .expect("child");
+    AssetService::delete(&services, &parent.id, "tester")
+        .await
+        .expect("soft delete");
+    let rel = RelationService::create(
+        &services,
+        CreateRelationRequest {
+            from_asset_id: parent.id.clone(),
+            to_asset_id: child.id.clone(),
+            relation_type: RelationType::RelatedTo,
+            metadata: HashMap::new(),
+        },
+        "tester",
+    )
+    .await
+    .expect("the create survives a bump with no live row");
+    assert_eq!(rel.from_asset_id, parent.id);
+}
+
+/// The touch method's own contract on the repository: moves ONLY the
+/// activity column; NotFound when no live row carries the id.
+#[tokio::test]
+async fn touch_last_activity_moves_only_the_activity_column() {
+    let pool = setup_sqlite().await;
+    let repo = SqliteAssetRepository::new(pool.clone());
+    let created = repo
+        .create(asset_req("touch"), "tester")
+        .await
+        .expect("create");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    repo.touch_last_activity(&created.id).await.expect("touch");
+    let row = repo.get_by_id(&created.id).await.expect("read back");
+    assert!(row.last_activity_at.is_some());
+    assert_eq!(
+        row.updated_at, created.updated_at,
+        "content clock untouched"
+    );
+    assert_eq!(row.updated_by, created.updated_by, "updater untouched");
+    let absent = uuid::Uuid::new_v4().to_string();
+    let err = repo.touch_last_activity(&absent).await.expect_err("absent");
+    assert!(matches!(err, pdt::error::ApiError::NotFound(_)), "{err:?}");
+}

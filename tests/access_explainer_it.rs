@@ -70,6 +70,9 @@ async fn setup_sqlite() -> SqlitePool {
         .execute(&pool)
         .await
         .expect("failed to run owner-groups side-table migration (004)");
+    pdt::repository::ensure_last_activity_at_column(&pool)
+        .await
+        .expect("failed to run activity-column migration (005)");
     let groups_sql = include_str!("../migrations/sqlite/002_groups.sql");
     sqlx::raw_sql(groups_sql)
         .execute(&pool)
@@ -146,6 +149,7 @@ fn team_asset(created_by: &str, band: AuthContext) -> Asset {
         metadata: HashMap::new(),
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
+        last_activity_at: None,
         created_by: created_by.to_string(),
         updated_by: created_by.to_string(),
         deleted_at: None,

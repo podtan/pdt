@@ -355,6 +355,9 @@ impl TenantPoolManager {
             .execute(&pool)
             .await
             .context("Failed to run instance owner-groups side-table migration (004)")?;
+        crate::repository::ensure_last_activity_at_column(&pool)
+            .await
+            .context("Failed to run instance activity-column migration (005)")?;
 
         // Rebuild FTS index
         sqlx::raw_sql("INSERT INTO assets_fts(assets_fts) VALUES('rebuild');")
@@ -831,6 +834,9 @@ mod tests {
                 .unwrap();
             let groups_sql = include_str!("../migrations/sqlite/002_groups.sql");
             sqlx::raw_sql(groups_sql).execute(&pool).await.unwrap();
+            crate::repository::ensure_last_activity_at_column(&pool)
+                .await
+                .unwrap();
 
             Services::from_repositories(
                 SqliteAssetRepository::new(pool.clone()),

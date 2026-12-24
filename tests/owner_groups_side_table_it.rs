@@ -52,6 +52,11 @@ async fn migrated_pool() -> sqlx::sqlite::SqlitePool {
     let pool = raw_pool().await;
     sqlx::raw_sql(M001).execute(&pool).await.expect("001");
     sqlx::raw_sql(M004).execute(&pool).await.expect("004");
+    // The repository reads the activity column; the 001-only upgrade test
+    // below deliberately stays on raw SQL and does not come through here.
+    pdt::repository::ensure_last_activity_at_column(&pool)
+        .await
+        .expect("005");
     pool
 }
 

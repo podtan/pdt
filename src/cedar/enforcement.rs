@@ -1887,6 +1887,7 @@ mod created_by_delete_tests {
             metadata: std::collections::HashMap::new(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            last_activity_at: None,
             created_by: created_by.to_string(),
             updated_by: created_by.to_string(),
             deleted_at: None,
@@ -1997,6 +1998,7 @@ mod team_sub_keyed_tests {
             metadata: std::collections::HashMap::new(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            last_activity_at: None,
             created_by: "creator-1".to_string(),
             updated_by: "creator-1".to_string(),
             deleted_at: None,
@@ -2172,6 +2174,7 @@ mod batched_filter_tests {
             metadata: std::collections::HashMap::new(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            last_activity_at: None,
             created_by: created_by.to_string(),
             updated_by: created_by.to_string(),
             deleted_at: None,
@@ -2380,6 +2383,9 @@ mod membership_enforcement_tests {
             .execute(&pool)
             .await
             .expect("failed to run owner-groups side-table migration (004)");
+        crate::repository::ensure_last_activity_at_column(&pool)
+            .await
+            .expect("failed to run activity-column migration (005)");
         let groups_sql = include_str!("../../migrations/sqlite/002_groups.sql");
         sqlx::raw_sql(groups_sql)
             .execute(&pool)
@@ -2782,6 +2788,9 @@ mod native_groups_merge_tests {
             .execute(&pool)
             .await
             .expect("failed to run owner-groups side-table migration (004)");
+        crate::repository::ensure_last_activity_at_column(&pool)
+            .await
+            .expect("failed to run activity-column migration (005)");
         let groups_sql = include_str!("../../migrations/sqlite/002_groups.sql");
         sqlx::raw_sql(groups_sql)
             .execute(&pool)
@@ -2841,6 +2850,7 @@ mod native_groups_merge_tests {
             metadata: std::collections::HashMap::new(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            last_activity_at: None,
             created_by: "negah-agent".to_string(),
             updated_by: "negah-agent".to_string(),
             deleted_at: None,
@@ -3364,6 +3374,7 @@ mod filter_logging_tests {
             metadata: std::collections::HashMap::new(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            last_activity_at: None,
             created_by: "bob".to_string(),
             updated_by: "bob".to_string(),
             deleted_at: None,
@@ -3517,6 +3528,7 @@ mod instance_type_create_tests {
             metadata: std::collections::HashMap::new(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            last_activity_at: None,
             created_by: "probe".to_string(),
             updated_by: "probe".to_string(),
             deleted_at: None,

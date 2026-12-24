@@ -29,6 +29,17 @@ pub struct Asset {
     pub created_at: DateTime<Utc>,
     #[serde(with = "datetime_format")]
     pub updated_at: DateTime<Utc>,
+    /// THE SECOND STAMP (draft ruling (c), ADD576 — "two stamps"): the
+    /// parent's ACTIVITY clock. `updated_at` stays the CONTENT clock (a
+    /// write to the asset itself); `last_activity_at` moves when a child
+    /// lands under this asset through a relation CREATE whose from-asset
+    /// is this asset (RelationService::create) — a board orders by it, a
+    /// staleness probe turns conservative on it, never lying. Absent
+    /// (None) on every asset created before the cut and on every asset
+    /// with no child activity yet: readers COALESCE to `updated_at` — no
+    /// backfill, no fabricated stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<DateTime<Utc>>,
     pub created_by: String,
     pub updated_by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
