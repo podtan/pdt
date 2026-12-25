@@ -945,11 +945,16 @@ async fn roster_drift_report_classes_the_tag_form_against_the_directory() {
     // The directory — the authority: one entry that agrees with its row,
     // one entry that is the WRONG principal for the row that cites it.
     upsert_directory_name(&services, ROSTER_OK_SUB, Some("Saman")).await;
-    upsert_directory_name(&services, ROSTER_WRONG_SUB, Some("Farzan")).await;
+    // ★ THE name_drift EXAMPLE IS THE PROVABLE FORM (the PM's f8e71ac6 bar,
+    // 102e341b): multi-word names on BOTH sides. The fixture's old
+    // one-token-vs-one-token pair ("Saman" vs "Farzan") is a DATUM under the
+    // ruling — proven by the dedicated mononym pin below — so it can no
+    // longer stand for the DISAGREES class.
+    upsert_directory_name(&services, ROSTER_WRONG_SUB, Some("Farzan Aghajanzadeh")).await;
     let unrecorded = seed_roster_row(&services, "Paydar", None).await;
     let malformed = seed_roster_row(&services, "Roshan", Some("not-a-uuid")).await;
     let no_entry = seed_roster_row(&services, "Kavosh", Some(ROSTER_ABSENT_SUB)).await;
-    let drift = seed_roster_row(&services, "Saman", Some(ROSTER_WRONG_SUB)).await;
+    let drift = seed_roster_row(&services, "Saman Gheshlaghi", Some(ROSTER_WRONG_SUB)).await;
     // The agreeing row: the name differs only by CASE — never a drift.
     let ok = seed_roster_row(&services, "saman", Some(ROSTER_OK_SUB)).await;
     // A THQ identity in the same store: censused by the OTHER walk only.
@@ -1019,7 +1024,7 @@ async fn roster_drift_report_classes_the_tag_form_against_the_directory() {
     assert_eq!(d.recorded_sub.as_deref(), Some(ROSTER_WRONG_SUB));
     assert_eq!(
         d.directory_name.as_deref(),
-        Some("Farzan"),
+        Some("Farzan Aghajanzadeh"),
         "both sides are served"
     );
     assert!(d
@@ -1338,4 +1343,118 @@ async fn the_directory_lane_matches_a_uuid_whatever_its_case_never_a_false_absen
         .await
         .expect("an uppercase uuid resolves the same principal — never a false absence");
     assert_eq!(entry.name.as_deref(), Some("Roshan"));
+}
+
+#[tokio::test]
+async fn an_ok_landing_duplicate_sub_row_is_a_gap_on_the_wire_never_a_clean_ok() {
+    // ★ THE PM's INTERIM SHAPE on kavosh c54e49aa (fb869705): a disclosure
+    // that lives only at the row level while the wire serves gaps only is a
+    // LYING ABSENCE — the reviewer reads a clean ok count for a row the code
+    // itself flags ambiguous. A duplicate-principal_sub row whose
+    // lexically-first sub resolves AGREEABLY lands `ok` — and must STILL be
+    // VISIBLE ON THE WIRE: in `roster_gaps` with its existing state + the
+    // AMBIGUOUS detail, never counted a clean ok. Patch-class: the served
+    // surface already exists (no new field); the named `sub_ambiguous` state
+    // rides the next document-changing cut.
+    let services = setup_services().await;
+    // BOTH subs resolve to entries whose names agree with the row's name tag
+    // — whichever is read first, the row lands `ok`.
+    upsert_directory_name(&services, ROSTER_OK_SUB, Some("Dual Ok")).await;
+    upsert_directory_name(&services, ROSTER_WRONG_SUB, Some("Dual Ok")).await;
+    let row = services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Entity: Dual Ok".to_string(),
+                content: None,
+                tags: vec![
+                    AddTagRequest {
+                        category: "type".to_string(),
+                        value: "entity".to_string(),
+                    },
+                    AddTagRequest {
+                        category: "entity_type".to_string(),
+                        value: "ai_agent".to_string(),
+                    },
+                    AddTagRequest {
+                        category: "name".to_string(),
+                        value: "Dual Ok".to_string(),
+                    },
+                    AddTagRequest {
+                        category: "principal_sub".to_string(),
+                        value: ROSTER_OK_SUB.to_string(),
+                    },
+                    AddTagRequest {
+                        category: "principal_sub".to_string(),
+                        value: ROSTER_WRONG_SUB.to_string(),
+                    },
+                ],
+                metadata: std::collections::HashMap::new(),
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("roster row create")
+        .id;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("roster-home"))
+        .await
+        .expect("health");
+    assert_eq!(report.roster_total, 1);
+    assert_eq!(
+        report.roster_ok, 0,
+        "an ambiguous row is NEVER a clean ok on the wire"
+    );
+    assert_eq!(
+        report.roster_gaps.len(),
+        1,
+        "every roster row is served exactly once (ok + gaps == total)"
+    );
+    let g = roster_gap(&report, &row);
+    assert_eq!(
+        g.state, "ok",
+        "the row lands in the gaps WITH ITS EXISTING STATE — never re-classified"
+    );
+    let detail = g.detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains("AMBIGUOUS") && detail.contains("2 principal_sub tags"),
+        "the duplicate read is disclosed on the wire, never silent: {detail:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_mononym_directory_name_establishes_no_convention_so_a_differing_handle_is_a_datum() {
+    // ★ THE PM's bar on kavosh f8e71ac6 (102e341b): never declare a drift you
+    // cannot establish — two ONE-token names cannot establish a naming
+    // convention, so a mononym-vs-handle mismatch is a DATUM (ok + the
+    // difference disclosed), never `name_drift`. `name_drift` is reserved for
+    // a PROVABLE same-convention mismatch = BOTH sides multi-word — the
+    // control that must SURVIVE.
+    let services = setup_services().await;
+    upsert_directory_name(&services, ROSTER_OK_SUB, Some("Am")).await;
+    let mononym_row = seed_roster_row(&services, "amir", Some(ROSTER_OK_SUB)).await;
+    upsert_directory_name(&services, ROSTER_WRONG_SUB, Some("Someone Else")).await;
+    let provable_row = seed_roster_row(&services, "Drifter One", Some(ROSTER_WRONG_SUB)).await;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("roster-home"))
+        .await
+        .expect("health");
+    assert_eq!(report.roster_total, 2);
+    assert!(
+        report
+            .roster_gaps
+            .iter()
+            .all(|r| r.employee_asset_id != mononym_row),
+        "a mononym directory entry vs a differing handle is NOT a gap"
+    );
+    assert_eq!(
+        report.roster_ok, 1,
+        "the mononym row is a datum (ok); the provable control is the gap"
+    );
+    let d = roster_gap(&report, &provable_row);
+    assert_eq!(
+        d.state, "name_drift",
+        "a multi-word-vs-multi-word mismatch is provable and SURVIVES"
+    );
 }

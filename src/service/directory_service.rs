@@ -383,10 +383,25 @@ impl DirectoryService {
         for asset in &roster {
             roster_rows.push(roster_health_row(store, asset).await?);
         }
-        let roster_ok = roster_rows.iter().filter(|r| r.state == "ok").count();
+        // ★ THE AMBIGUOUS ROW IS A GAP ON THE WIRE WHATEVER ITS STATE (kavosh
+        // c54e49aa, the PM's interim shape fb869705): a row carrying more than
+        // one `principal_sub` tag resolves on the first value and may land
+        // `ok` — a disclosure that lives only at the row level while the wire
+        // serves gaps only is a LYING ABSENCE by another name (the reviewer
+        // reads a clean ok count for a row the code itself flags ambiguous).
+        // The row lands in `roster_gaps` with its existing state + the
+        // AMBIGUOUS detail, and never counts a clean ok; the served surface
+        // already exists — no new field (patch-class; the named
+        // `sub_ambiguous` state + the separately-served count ride the next
+        // document-changing cut).
+        let roster_ok = roster_rows
+            .iter()
+            .filter(|(r, duplicates)| r.state == "ok" && *duplicates <= 1)
+            .count();
         let roster_gaps = roster_rows
             .into_iter()
-            .filter(|r| r.state != "ok")
+            .filter(|(r, duplicates)| r.state != "ok" || *duplicates > 1)
+            .map(|(row, _)| row)
             .collect::<Vec<_>>();
         Ok(DirectoryHealthReport {
             store: store_id.map(|s| s.to_string()),
@@ -681,17 +696,23 @@ async fn census_by_type(services: &Services, type_tag: &str) -> Result<Vec<crate
 /// name tag ("amir") against a display-form directory name ("Amir
 /// Aghajanzadeh Gheshlaghi") reads `ok` with the difference disclosed in the
 /// detail — never a gap in which a REAL drift could hide (the fleet-scale
-/// noise risk once the backfill runs). The separately-counted datum rides
-/// the next document-changing cut.
-/// ★ THE DUPLICATE DATUM (kavosh a0a4aae9 (iii)): two `principal_sub` tags
-/// resolve as the first value — the read is DISCLOSED on every state the
-/// row lands in, never silent. The named `sub_ambiguous` state rides the
-/// next document-changing cut (the state enumeration belongs to the
-/// document; this cut is patch-class — the document does not move).
+/// noise risk once the backfill runs). ★ A ONE-TOKEN NAME ON EITHER SIDE
+/// ESTABLISHES NO CONVENTION (kavosh f8e71ac6, the PM's bar 102e341b): the
+/// provable `name_drift` needs multi-word names on BOTH sides; a mononym
+/// directory entry vs a differing handle reads a datum. The
+/// separately-counted datum rides the next document-changing cut.
+/// ★ THE DUPLICATE DATUM (kavosh a0a4aae9 (iii) + c54e49aa): two
+/// `principal_sub` tags resolve as the first value — the read is DISCLOSED
+/// on every state the row lands in, never silent, and the AMBIGUOUS row is a
+/// GAP ON THE WIRE whatever its state (the caller filters on the returned
+/// duplicate count; a disclosure that lives only at the row level while the
+/// wire serves gaps only is a lying absence). The named `sub_ambiguous`
+/// state rides the next document-changing cut (the state enumeration belongs
+/// to the document; this cut is patch-class — the document does not move).
 async fn roster_health_row(
     store: &Services,
     asset: &crate::models::Asset,
-) -> Result<RosterHealthRow> {
+) -> Result<(RosterHealthRow, usize)> {
     let tag = |category: &str| -> Option<String> {
         asset
             .tags
@@ -726,35 +747,35 @@ async fn roster_health_row(
     let class =
         |row: RosterHealthRow, state: &str, detail: String| roster_class(row, state, detail);
     let Some(sub) = row.recorded_sub.clone() else {
-        return Ok(disclose_duplicates(
+        return Ok((disclose_duplicates(
             class(
                 row.clone(),
                 "sub_unrecorded",
                 "the roster row carries NO principal_sub tag — the One-Id address form is UNRECORDED (the backfill's class; nothing to check against the directory)".to_string(),
             ),
             duplicates,
-        ));
+        ), duplicates));
     };
     if uuid::Uuid::parse_str(&sub).is_err() {
-        return Ok(disclose_duplicates(
+        return Ok((disclose_duplicates(
             class(
                 row.clone(),
                 "sub_malformed",
                 format!("the principal_sub tag {sub:?} is not a uuid — it can address no principal (fix the tag before the backfill reads it)"),
             ),
             duplicates,
-        ));
+        ), duplicates));
     }
     let entry = find_entry(store, &sub).await?;
     let Some(entry) = entry else {
-        return Ok(disclose_duplicates(
+        return Ok((disclose_duplicates(
             class(
                 row.clone(),
                 "no_directory_entry",
                 format!("the principal_sub tag {sub} has NO directory entry at this store — the directory is the authority (the backfill refuses this row; the sync's population step precedes it)"),
             ),
             duplicates,
-        ));
+        ), duplicates));
     };
     row.directory_name = entry.name.clone();
     let (state, detail) = match (name_tag.as_deref(), entry.name.as_deref()) {
@@ -769,11 +790,13 @@ async fn roster_health_row(
                 )
             } else {
                 // A DATUM, NEVER A DRIFT: the sub resolves — the address is
-                // correct by definition; the stores spell names differently.
+                // correct by definition; the names differ across conventions
+                // OR a one-token name on either side establishes no
+                // convention to differ within (f8e71ac6).
                 (
                     "ok",
                     format!(
-                        "the principal_sub tag {sub} resolves to a directory entry at this store; the names differ across naming conventions (the row's name tag {row_name:?} vs the directory's {entry_name:?}) — a DATUM, not a drift: a resolving sub is correctly addressed by definition (the separately-counted datum rides the next document cut)"
+                        "the principal_sub tag {sub} resolves to a directory entry at this store; the names differ but the mismatch is NOT provable (the row's name tag {row_name:?} vs the directory's {entry_name:?} — a cross-convention difference, or a one-token name on either side establishes no convention) — a DATUM, not a drift: a resolving sub is correctly addressed by definition (the separately-counted datum rides the next document cut)"
                     ),
                 )
             }
@@ -791,7 +814,10 @@ async fn roster_health_row(
             format!("the principal_sub tag {sub} resolves to a directory entry at this store; the entry carries no honest name — the compare is skipped, never invented"),
         ),
     };
-    Ok(disclose_duplicates(class(row, state, detail), duplicates))
+    Ok((
+        disclose_duplicates(class(row, state, detail), duplicates),
+        duplicates,
+    ))
 }
 
 /// Stamp a roster row's state + detail (the row's facts ride along verbatim).
@@ -821,9 +847,15 @@ fn disclose_duplicates(mut row: RosterHealthRow, count: usize) -> RosterHealthRo
 /// token ("amir"). A mismatch ACROSS conventions is a datum, never a drift —
 /// the stores spell names differently; a mismatch WITHIN one convention is
 /// provable (the PM's bar, e63dce81).
+/// ★ A CONVENTION IS ESTABLISHED ONLY BY MULTI-WORD NAMES ON BOTH SIDES
+/// (the PM's bar on kavosh f8e71ac6, 102e341b): two ONE-token names cannot
+/// establish a convention at all ("amir" vs "Am" — a mononym directory
+/// display name reads as a handle), so a one-token-vs-one-token difference is
+/// NOT provable and reads a datum; `name_drift` is reserved for a mismatch
+/// where BOTH sides are multi-word (≥2 tokens each) — the provable form.
 fn same_name_form(a: &str, b: &str) -> bool {
-    let display_form = |n: &str| n.split_whitespace().count() > 1;
-    display_form(a) == display_form(b)
+    let multi_word = |n: &str| n.split_whitespace().count() >= 2;
+    multi_word(a) && multi_word(b)
 }
 
 /// The name-compare key for the roster drift class: case-folded, trimmed,
