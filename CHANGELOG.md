@@ -5,6 +5,15 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.78] — 2026-12-25
+
+### Added — THE ROSTER DRIFT CLASS (One Id Phases 1+2, the PDT leg — task e517da0a, acceptance (d) for the ROSTER row class; Ruling Z's stored address form)
+
+- **`GET /api/directory/health` now censuses the ROSTER too.** The v0.3.75 drift report walks `type=agent-identity` assets and checks each one's RECORDED `principal_sub` METADATA against its mem-* binding — it never saw the org catalogue's `type=entity` rows (a roster row is not a THQ identity: no channel key, no mem-* arm), so "every disagreeing row" was answered for ONE of the two row classes only. Ruling Z (nghr v0.3.56) stores the roster's address as a `principal_sub` TAG on the employee row and makes the DIRECTORY the backfill's authority — the same two facts this leg reads.
+- **The report gains `roster_total` · `roster_ok` · `roster_gaps` (rows of the new `RosterHealthRow` schema): every non-ok roster row, state named** — `sub_unrecorded` (no tag — the directive's MISSING class, the backfill's own) · `sub_malformed` (a tag that is not a uuid — it can address nobody) · `no_directory_entry` (the tag's principal has no directory entry at the addressed store — the directory is the authority; the sync's population step precedes the backfill) · `name_drift` (the entry's name disagrees with the row's, case-folded and whitespace-collapsed — the tag likely addresses the WRONG principal, a hand-reviewed mapping's own failure mode; both sides served verbatim: `recorded_sub` + `directory_name`). A directory entry with no honest name (`None`) is `ok`, never a fabricated drift. Read-only: nothing is written, no handler signature moved.
+- The two censuses are DISJOINT by construction (pinned): the identity walk's `identities_total`/`gaps`/`drift` are unmoved by roster rows, and the roster section never carries an identity.
+- Pins (sqlite conformance, `tests/directory_health_sync_it.rs`): the five-state classifier (unrecorded · malformed · no entry · name drift · ok-with-a-case-difference) · the disjointness leg (a THQ identity in the same store is censused by its own walk only) · the no-honest-name control. MUTATION ×3, each restored byte-exact: (A) the tag read dropped = the CONTROL-F — both roster pins fail (every row collapses to `sub_unrecorded`); (B) the directory lookup bypassed — exactly the classifier pin fails; (C) the name compare dropped — exactly the classifier pin fails; the no-honest-name pin is the control for B and C. THE DOCUMENT MOVES (a document-changing release, not patch-class): `DirectoryHealthReport` +3 properties · `RosterHealthRow` ADDED · the health 200 description names the roster section; 0 removed.
+
 ## [0.3.77] — 2026-12-25
 
 ### Fixed — THE HEX-PREFIX READ RESOLUTION ACROSS A DASH (kavosh 76b3378a; PM triage s278 — never declare valid what you cannot match)

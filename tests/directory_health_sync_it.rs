@@ -860,3 +860,216 @@ async fn drift_is_detected_against_the_family_binding_too() {
         "the stale sub is never written into the addressed store's arm"
     );
 }
+
+// ---------------------------------------------------------------------------
+// ★ THE ROSTER DRIFT CLASS (e517da0a acceptance (d), the roster class —
+// Ruling Z's stored address form): the org catalogue's `type=entity` rows,
+// each one's `principal_sub` TAG checked against the DIRECTORY at the
+// addressed store (the nghr backfill's own authority). The identity census
+// never sees a roster row (no channel key, no mem-* arm) — without this leg
+// "every disagreeing row" was answered for one of the two row classes only.
+// ---------------------------------------------------------------------------
+
+const ROSTER_OK_SUB: &str = "9f2a3bed-cf29-470b-80b3-f2ccf22b117c";
+const ROSTER_WRONG_SUB: &str = "e65caaa1-ad81-45be-8d78-25c97959b691";
+const ROSTER_ABSENT_SUB: &str = "0d3f7c1e-52a4-4b8e-9f6a-1c2d3e4f5a6b";
+
+async fn seed_roster_row(services: &Services, name: &str, principal_sub: Option<&str>) -> String {
+    let mut tags = vec![
+        AddTagRequest {
+            category: "type".to_string(),
+            value: "entity".to_string(),
+        },
+        AddTagRequest {
+            category: "entity_type".to_string(),
+            value: "ai_agent".to_string(),
+        },
+        AddTagRequest {
+            category: "name".to_string(),
+            value: name.to_string(),
+        },
+    ];
+    if let Some(sub) = principal_sub {
+        tags.push(AddTagRequest {
+            category: "principal_sub".to_string(),
+            value: sub.to_string(),
+        });
+    }
+    services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: format!("Entity: {name}"),
+                content: None,
+                tags,
+                metadata: std::collections::HashMap::new(),
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("roster row create")
+        .id
+}
+
+async fn upsert_directory_name(services: &Services, uuid: &str, name: Option<&str>) {
+    DirectoryService::upsert(
+        services,
+        uuid,
+        pdt::models::directory::UpsertDirectoryRequest {
+            name: name.map(|n| n.to_string()),
+            kind: Some("agent".to_string()),
+            email: None,
+            role: None,
+        },
+        ADMIN,
+    )
+    .await
+    .expect("directory seed");
+}
+
+fn roster_gap<'a>(
+    report: &'a pdt::models::directory::DirectoryHealthReport,
+    id: &str,
+) -> &'a pdt::models::directory::RosterHealthRow {
+    report
+        .roster_gaps
+        .iter()
+        .find(|r| r.employee_asset_id == id)
+        .unwrap_or_else(|| panic!("roster row {id} is expected to be a gap"))
+}
+
+#[tokio::test]
+async fn roster_drift_report_classes_the_tag_form_against_the_directory() {
+    let services = setup_services().await;
+    // The directory — the authority: one entry that agrees with its row,
+    // one entry that is the WRONG principal for the row that cites it.
+    upsert_directory_name(&services, ROSTER_OK_SUB, Some("Saman")).await;
+    upsert_directory_name(&services, ROSTER_WRONG_SUB, Some("Farzan")).await;
+    let unrecorded = seed_roster_row(&services, "Paydar", None).await;
+    let malformed = seed_roster_row(&services, "Roshan", Some("not-a-uuid")).await;
+    let no_entry = seed_roster_row(&services, "Kavosh", Some(ROSTER_ABSENT_SUB)).await;
+    let drift = seed_roster_row(&services, "Saman", Some(ROSTER_WRONG_SUB)).await;
+    // The agreeing row: the name differs only by CASE — never a drift.
+    let ok = seed_roster_row(&services, "saman", Some(ROSTER_OK_SUB)).await;
+    // A THQ identity in the same store: censused by the OTHER walk only.
+    let identity = seed_identity_legacy(&services).await;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("roster-home"))
+        .await
+        .expect("health");
+
+    assert_eq!(report.roster_total, 5, "every type=entity row is censused");
+    assert_eq!(report.roster_ok, 1, "exactly the agreeing row is ok");
+    assert_eq!(
+        report.roster_gaps.len(),
+        4,
+        "every other row is a named gap"
+    );
+    assert!(
+        report.roster_gaps.iter().all(|r| r.employee_asset_id != ok),
+        "the agreeing row is ok, never a gap"
+    );
+
+    let u = roster_gap(&report, &unrecorded);
+    assert_eq!(
+        u.state, "sub_unrecorded",
+        "the directive's MISSING class is named"
+    );
+    assert_eq!(
+        u.recorded_sub, None,
+        "nothing is invented for an unrecorded row"
+    );
+    assert_eq!(u.name.as_deref(), Some("Paydar"));
+    assert_eq!(u.entity_type.as_deref(), Some("ai_agent"));
+    assert!(u.detail.as_deref().unwrap_or("").contains("UNRECORDED"));
+
+    let m = roster_gap(&report, &malformed);
+    assert_eq!(
+        m.state, "sub_malformed",
+        "a non-uuid tag can address nobody"
+    );
+    assert_eq!(
+        m.recorded_sub.as_deref(),
+        Some("not-a-uuid"),
+        "served verbatim"
+    );
+
+    let n = roster_gap(&report, &no_entry);
+    assert_eq!(
+        n.state, "no_directory_entry",
+        "the directory is the authority"
+    );
+    assert_eq!(n.recorded_sub.as_deref(), Some(ROSTER_ABSENT_SUB));
+    assert_eq!(
+        n.directory_name, None,
+        "no entry resolved, nothing is served as one"
+    );
+    assert!(n
+        .detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("NO directory entry"));
+
+    let d = roster_gap(&report, &drift);
+    assert_eq!(
+        d.state, "name_drift",
+        "the directive's DISAGREES class is named"
+    );
+    assert_eq!(d.recorded_sub.as_deref(), Some(ROSTER_WRONG_SUB));
+    assert_eq!(
+        d.directory_name.as_deref(),
+        Some("Farzan"),
+        "both sides are served"
+    );
+    assert!(d
+        .detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("WRONG principal"));
+
+    // ★ THE TWO CENSUSES ARE DISJOINT: a roster row is not a THQ identity,
+    // and the identity walk's gaps never leak into the roster section.
+    assert_eq!(
+        report.identities_total, 1,
+        "the identity is censused by its own walk"
+    );
+    assert!(
+        report.gaps.iter().all(|g| g.identity_asset_id != unrecorded
+            && g.identity_asset_id != malformed
+            && g.identity_asset_id != no_entry
+            && g.identity_asset_id != drift
+            && g.identity_asset_id != ok),
+        "no roster row appears in the identity gaps"
+    );
+    assert!(
+        report.identities_total == 1 && report.gaps.iter().any(|g| g.identity_asset_id == identity),
+        "the identity's own gap is still reported where it always was"
+    );
+}
+
+#[tokio::test]
+async fn a_roster_row_whose_directory_entry_has_no_honest_name_is_ok_not_drift() {
+    let services = setup_services().await;
+    // `None` name → the title falls back to `directory:{uuid}` — an honest
+    // placeholder, not a name; the compare must be skipped, never invented.
+    upsert_directory_name(&services, ROSTER_OK_SUB, None).await;
+    let row = seed_roster_row(&services, "Saman", Some(ROSTER_OK_SUB)).await;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("roster-home"))
+        .await
+        .expect("health");
+    assert_eq!(report.roster_total, 1);
+    assert_eq!(
+        report.roster_ok, 1,
+        "an entry with no honest name is not a drift"
+    );
+    assert!(report
+        .roster_gaps
+        .iter()
+        .all(|r| r.employee_asset_id != row));
+    assert_eq!(
+        report.identities_total, 0,
+        "the roster census touches no identity"
+    );
+}

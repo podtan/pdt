@@ -43,6 +43,15 @@ pub const MEM_ARM_SUFFIX: &str = "@idp.tanbal.ir";
 /// Metadata key carrying the principal sub on identity assets (the ONE-ID
 /// Phase-1 ADD field — thq entities/agent_identity.toml `principal_sub`).
 pub const PRINCIPAL_SUB_KEY: &str = "principal_sub";
+/// Tag CATEGORY carrying the principal sub on ROSTER rows (`type=entity` —
+/// the org catalogue, the nghr employee rows): Ruling Z's ONE STORED
+/// ADDRESS FORM (nghr v0.3.56). The identity assets carry the sub as
+/// METADATA (`principal_sub`); the roster carries it as a TAG. The roster
+/// drift report reads THIS form (e517da0a acceptance (d), the roster class).
+pub const PRINCIPAL_SUB_TAG: &str = "principal_sub";
+/// Asset-type tag value for ROSTER rows (the org catalogue — the roster
+/// arm's own wire form, `tag=type:entity`).
+pub const ROSTER_TYPE_TAG: &str = "entity";
 /// Metadata key carrying the fame leaf id (the entity config's `agent_id`).
 pub const AGENT_ID_KEY: &str = "agent_id";
 /// Metadata key carrying the payam channel address (the CHANNEL KEY — the
@@ -123,8 +132,61 @@ pub struct DirectoryHealthReport {
     /// by the sync — the "missing" half of the drift report; the row is
     /// otherwise healthy, so it is counted here rather than filed as a gap).
     pub sub_unrecorded: usize,
+    /// ★ THE ROSTER DRIFT REPORT (e517da0a acceptance (d), the roster class
+    /// — Ruling Z's stored address form): the org catalogue's `type=entity`
+    /// rows censused (the roster arm's own wire form, `tag=type:entity`).
+    pub roster_total: usize,
+    /// Roster rows whose `principal_sub` tag resolves to a directory entry
+    /// whose name agrees with the row's.
+    pub roster_ok: usize,
+    /// Every non-ok roster row, state named (`sub_unrecorded` |
+    /// `sub_malformed` | `no_directory_entry` | `name_drift`) — "rows whose
+    /// principal_sub is missing or disagrees with the directory" (the
+    /// directive's sentence), served as its own section. The identity census
+    /// above never sees these rows: a roster row is not a THQ identity and
+    /// carries no mem-* arm.
+    pub roster_gaps: Vec<RosterHealthRow>,
     /// Report generation instant (RFC 3339).
     pub generated_at: String,
+}
+
+/// One ROSTER row's directory-health row (e517da0a acceptance (d), the
+/// roster class): the org catalogue row's `principal_sub` TAG (Ruling Z's
+/// stored address form) checked against the DIRECTORY at the addressed
+/// store — the nghr backfill's own authority (it verifies the same lookup
+/// before it writes a mapping row). Read-only; nothing is written.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RosterHealthRow {
+    /// The roster (employee) asset's id — the censused row.
+    pub employee_asset_id: String,
+    /// The row's `name` tag (verbatim; the title's display name when the
+    /// row carries no name tag; `None` when neither is known).
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The row's `entity_type` tag (e.g. "ai_agent", "human").
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    /// The sub RECORDED on the row (`principal_sub` tag value, verbatim).
+    /// `None` = the address form is UNRECORDED (the backfill's class).
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_sub: Option<String>,
+    /// `ok` | `sub_unrecorded` | `sub_malformed` | `no_directory_entry` |
+    /// `name_drift` (the directory entry for the recorded sub carries a
+    /// name that disagrees with the row's — the tag likely addresses the
+    /// WRONG principal, a hand-reviewed mapping's own failure mode).
+    pub state: String,
+    /// The directory entry's name for the recorded sub, served verbatim so
+    /// a `name_drift` row shows both sides (`None` when no entry resolved).
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory_name: Option<String>,
+    /// Human-readable detail (the class, and what the backfill would do).
+    #[schema(nullable = false)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// The directory-sync report (POST /api/directory/sync): what changed

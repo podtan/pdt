@@ -124,6 +124,7 @@ use utoipa::OpenApi;
         crate::models::directory::UpsertDirectoryRequest,
         crate::models::directory::DirectoryResolveAnswer,
         crate::models::directory::DirectoryHealthRow,
+        crate::models::directory::RosterHealthRow,
         crate::models::directory::DirectoryHealthReport,
         crate::models::directory::DirectorySyncReport,
         crate::models::group::Group,

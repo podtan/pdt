@@ -1022,7 +1022,7 @@
                 "operationId": "directory_health",
                 "responses": {
                     "200": {
-                        "description": "The gap report (read-only; identities_total, ok, gaps with per-identity state)"
+                        "description": "The gap report (read-only; identities_total, ok, gaps with per-identity state; roster_total, roster_ok, roster_gaps \u2014 the roster's principal_sub tag class against the directory)"
                     },
                     "403": {
                         "description": "Caller fails the workspace-admin union gate (fail-closed)"
@@ -2762,6 +2762,9 @@
                     "gaps",
                     "drift",
                     "sub_unrecorded",
+                    "roster_total",
+                    "roster_ok",
+                    "roster_gaps",
                     "generated_at"
                 ],
                 "properties": {
@@ -2791,6 +2794,23 @@
                     "ok": {
                         "type": "integer",
                         "description": "Identities fully ok (arm + member + directory row all exact).",
+                        "minimum": 0
+                    },
+                    "roster_gaps": {
+                        "type": "array",
+                        "items": {
+                            "$ref": "#/components/schemas/RosterHealthRow"
+                        },
+                        "description": "Every non-ok roster row, state named (`sub_unrecorded` |\n`sub_malformed` | `no_directory_entry` | `name_drift`) \u2014 \"rows whose\nprincipal_sub is missing or disagrees with the directory\" (the\ndirective's sentence), served as its own section. The identity census\nabove never sees these rows: a roster row is not a THQ identity and\ncarries no mem-* arm."
+                    },
+                    "roster_ok": {
+                        "type": "integer",
+                        "description": "Roster rows whose `principal_sub` tag resolves to a directory entry\nwhose name agrees with the row's.",
+                        "minimum": 0
+                    },
+                    "roster_total": {
+                        "type": "integer",
+                        "description": "\u2605 THE ROSTER DRIFT REPORT (e517da0a acceptance (d), the roster class\n\u2014 Ruling Z's stored address form): the org catalogue's `type=entity`\nrows censused (the roster arm's own wire form, `tag=type:entity`).",
                         "minimum": 0
                     },
                     "store": {
@@ -3566,6 +3586,44 @@
                     "sub": {
                         "type": "string",
                         "description": "The sub the lookup was keyed by (echoed verbatim)."
+                    }
+                }
+            },
+            "RosterHealthRow": {
+                "type": "object",
+                "description": "One ROSTER row's directory-health row (e517da0a acceptance (d), the\nroster class): the org catalogue row's `principal_sub` TAG (Ruling Z's\nstored address form) checked against the DIRECTORY at the addressed\nstore \u2014 the nghr backfill's own authority (it verifies the same lookup\nbefore it writes a mapping row). Read-only; nothing is written.",
+                "required": [
+                    "employee_asset_id",
+                    "state"
+                ],
+                "properties": {
+                    "detail": {
+                        "type": "string",
+                        "description": "Human-readable detail (the class, and what the backfill would do)."
+                    },
+                    "directory_name": {
+                        "type": "string",
+                        "description": "The directory entry's name for the recorded sub, served verbatim so\na `name_drift` row shows both sides (`None` when no entry resolved)."
+                    },
+                    "employee_asset_id": {
+                        "type": "string",
+                        "description": "The roster (employee) asset's id \u2014 the censused row."
+                    },
+                    "entity_type": {
+                        "type": "string",
+                        "description": "The row's `entity_type` tag (e.g. \"ai_agent\", \"human\")."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "The row's `name` tag (verbatim; the title's display name when the\nrow carries no name tag; `None` when neither is known)."
+                    },
+                    "recorded_sub": {
+                        "type": "string",
+                        "description": "The sub RECORDED on the row (`principal_sub` tag value, verbatim).\n`None` = the address form is UNRECORDED (the backfill's class)."
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "`ok` | `sub_unrecorded` | `sub_malformed` | `no_directory_entry` |\n`name_drift` (the directory entry for the recorded sub carries a\nname that disagrees with the row's \u2014 the tag likely addresses the\nWRONG principal, a hand-reviewed mapping's own failure mode)."
                     }
                 }
             },

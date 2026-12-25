@@ -14,9 +14,9 @@ use std::collections::HashMap;
 use crate::error::{ApiError, Result};
 use crate::models::directory::{
     DirectoryEntry, DirectoryHealthReport, DirectoryHealthRow, DirectoryResolveAnswer,
-    DirectorySyncReport, UpsertDirectoryRequest, AGENT_ID_KEY, CHANNEL_ADDRESS_KEY,
-    DIRECTORY_ENTRY_TYPE, IDENTITY_TYPE_TAG, MEMORY_GROUP_KEY, MEM_ARM_SUFFIX, PRINCIPAL_SUB_KEY,
-    PRINCIPAL_TAG,
+    DirectorySyncReport, RosterHealthRow, UpsertDirectoryRequest, AGENT_ID_KEY,
+    CHANNEL_ADDRESS_KEY, DIRECTORY_ENTRY_TYPE, IDENTITY_TYPE_TAG, MEMORY_GROUP_KEY, MEM_ARM_SUFFIX,
+    PRINCIPAL_SUB_KEY, PRINCIPAL_SUB_TAG, PRINCIPAL_TAG, ROSTER_TYPE_TAG,
 };
 use crate::models::{AddTagRequest, CreateAssetRequest, UpdateAssetRequest};
 use crate::service::Services;
@@ -370,6 +370,24 @@ impl DirectoryService {
             .into_iter()
             .filter(|r| r.state != "ok")
             .collect::<Vec<_>>();
+        // ★ THE ROSTER DRIFT REPORT (e517da0a acceptance (d), the roster class —
+        // Ruling Z's stored address form): the org catalogue's `type=entity`
+        // rows, each one's `principal_sub` TAG checked against the DIRECTORY
+        // at this store (the nghr backfill's own authority). A SEPARATE
+        // census: a roster row is not a THQ identity (no channel key, no
+        // mem-* arm), so the identity walk above never sees it — without
+        // this leg "every disagreeing row" was answered for ONE of the two
+        // row classes only. Read-only; nothing is written.
+        let roster = census_by_type(store, ROSTER_TYPE_TAG).await?;
+        let mut roster_rows = Vec::with_capacity(roster.len());
+        for asset in &roster {
+            roster_rows.push(roster_health_row(store, asset).await?);
+        }
+        let roster_ok = roster_rows.iter().filter(|r| r.state == "ok").count();
+        let roster_gaps = roster_rows
+            .into_iter()
+            .filter(|r| r.state != "ok")
+            .collect::<Vec<_>>();
         Ok(DirectoryHealthReport {
             store: store_id.map(|s| s.to_string()),
             identities_total: identities.len(),
@@ -377,6 +395,9 @@ impl DirectoryService {
             gaps,
             drift,
             sub_unrecorded,
+            roster_total: roster.len(),
+            roster_ok,
+            roster_gaps,
             generated_at: chrono::Utc::now().to_rfc3339(),
         })
     }
@@ -605,6 +626,13 @@ pub fn display_name(title: &str) -> String {
 /// Census the addressed store's THQ identities (`type=agent-identity`
 /// assets), cursor-paginated.
 async fn census_identities(services: &Services) -> Result<Vec<crate::models::Asset>> {
+    census_by_type(services, IDENTITY_TYPE_TAG).await
+}
+
+/// Census the addressed store's ROSTER rows (`type=entity` — the org
+/// catalogue, the roster arm's own wire form), cursor-paginated. The same
+/// walk the identity census takes, over the other row class.
+async fn census_by_type(services: &Services, type_tag: &str) -> Result<Vec<crate::models::Asset>> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -612,7 +640,7 @@ async fn census_identities(services: &Services) -> Result<Vec<crate::models::Ass
             .assets()
             .search(
                 None,
-                vec![("type".to_string(), IDENTITY_TYPE_TAG.to_string())],
+                vec![("type".to_string(), type_tag.to_string())],
                 LIST_PAGE,
                 cursor.as_deref(),
             )
@@ -624,6 +652,94 @@ async fn census_identities(services: &Services) -> Result<Vec<crate::models::Ass
         }
     }
     Ok(out)
+}
+
+/// One ROSTER row's health row (e517da0a acceptance (d), the roster class —
+/// Ruling Z's stored address form): the row's `principal_sub` TAG is the
+/// RECORDED address; the DIRECTORY at the addressed store is the authority
+/// (the nghr backfill verifies the same `GET /api/directory/{sub}` lookup
+/// before it writes a mapping row). Pure read. The state machine, in order:
+/// `sub_unrecorded` (no tag — the backfill's class) → `sub_malformed` (a tag
+/// that is not a uuid — it can address nobody) → `no_directory_entry` (the
+/// directory knows no such principal here — the sync's population step
+/// precedes the backfill) → `name_drift` (the entry's name disagrees with the
+/// row's — the tag likely addresses the WRONG principal, a hand-reviewed
+/// mapping's own failure mode) → `ok`.
+async fn roster_health_row(
+    store: &Services,
+    asset: &crate::models::Asset,
+) -> Result<RosterHealthRow> {
+    let tag = |category: &str| -> Option<String> {
+        asset
+            .tags
+            .iter()
+            .find(|t| t.category == category)
+            .map(|t| t.value.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let mut row = RosterHealthRow {
+        employee_asset_id: asset.id.clone(),
+        name: tag("name").or_else(|| Some(display_name(&asset.title)).filter(|s| !s.is_empty())),
+        entity_type: tag("entity_type"),
+        recorded_sub: tag(PRINCIPAL_SUB_TAG),
+        state: String::new(),
+        directory_name: None,
+        detail: None,
+    };
+    let class = |state: &str, detail: String| roster_class(row.clone(), state, detail);
+    let Some(sub) = row.recorded_sub.clone() else {
+        return Ok(class(
+            "sub_unrecorded",
+            "the roster row carries NO principal_sub tag — the One-Id address form is UNRECORDED (the backfill's class; nothing to check against the directory)".to_string(),
+        ));
+    };
+    if uuid::Uuid::parse_str(&sub).is_err() {
+        return Ok(class(
+            "sub_malformed",
+            format!("the principal_sub tag {sub:?} is not a uuid — it can address no principal (fix the tag before the backfill reads it)"),
+        ));
+    }
+    let entry = find_entry(store, &sub).await?;
+    let Some(entry) = entry else {
+        return Ok(class(
+            "no_directory_entry",
+            format!("the principal_sub tag {sub} has NO directory entry at this store — the directory is the authority (the backfill refuses this row; the sync's population step precedes it)"),
+        ));
+    };
+    row.directory_name = entry.name.clone();
+    let class = |state: &str, detail: String| roster_class(row.clone(), state, detail);
+    if let (Some(row_name), Some(entry_name)) = (row.name.as_deref(), entry.name.as_deref()) {
+        if name_key(row_name) != name_key(entry_name) {
+            return Ok(class(
+                "name_drift",
+                format!(
+                    "the principal_sub tag {sub} resolves to a directory entry named {entry_name:?} but the roster row is named {row_name:?} — the tag likely addresses the WRONG principal (the mapping is the backfill's authority; re-review the row)"
+                ),
+            ));
+        }
+    }
+    Ok(class(
+        "ok",
+        format!("the principal_sub tag {sub} resolves to a directory entry at this store whose name agrees with the row"),
+    ))
+}
+
+/// Stamp a roster row's state + detail (the row's facts ride along verbatim).
+fn roster_class(mut row: RosterHealthRow, state: &str, detail: String) -> RosterHealthRow {
+    row.state = state.to_string();
+    row.detail = Some(detail);
+    row
+}
+
+/// The name-compare key for the roster drift class: case-folded, trimmed,
+/// whitespace-collapsed. The directory's name and the roster's `name` tag
+/// are the SAME name in two stores, so a difference that survives this
+/// normalization is a real disagreement, never a formatting artifact.
+fn name_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Resolve one identity's principal sub — the ladder, in order:

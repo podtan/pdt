@@ -356,7 +356,7 @@ async fn family_services(tx: &TenantState) -> Vec<crate::service::Services> {
     get,
     path = "/api/directory/health",
     responses(
-        (status = 200, description = "The gap report (read-only; identities_total, ok, gaps with per-identity state)"),
+        (status = 200, description = "The gap report (read-only; identities_total, ok, gaps with per-identity state; roster_total, roster_ok, roster_gaps — the roster's principal_sub tag class against the directory)"),
         (status = 403, description = "Caller fails the workspace-admin union gate (fail-closed)"),
     ),
     tag = "directory",
