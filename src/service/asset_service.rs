@@ -313,7 +313,15 @@ impl AssetService {
                 id
             )));
         }
-        let matches = services.assets().get_by_id_prefix(id).await?;
+        // THE DASHED-FORM PROBE (kavosh 76b3378a, PM s278): the repositories
+        // match a STRING prefix of the DASHED stored id, so a hex prefix that
+        // crosses a UUID dash must carry the dash at its boundary — "863cbaffb"
+        // probes "863cbaff-b". Before this, ≥9-char prefixes could never
+        // match and an EXISTING asset answered 404 on an input the 422 text
+        // declared valid (the lying-absence class). A pure input transform:
+        // the scans are untouched and ≤8-char probes are byte-identical.
+        let probe = dashed_prefix_probe(id);
+        let matches = services.assets().get_by_id_prefix(&probe).await?;
         match matches.len() {
             1 => Ok(matches.into_iter().next().expect("exactly one match")),
             0 => Err(ApiError::NotFound(format!("Asset not found: {}", id))),
@@ -1143,17 +1151,40 @@ mod workspace_default_band_tests {
 /// every char an ASCII hex digit. Anything else on a by-id READ path is a
 /// malformed id (422), never a prefix probe.
 fn is_hex_prefix_shape(id: &str) -> bool {
-    !id.is_empty() && id.len() < 36 && id.chars().all(|c| c.is_ascii_hexdigit())
+    // The bound tightened by 76b3378a: a hex prefix is AT MOST the 32 hex
+    // digits of a UUID — a 33–35-digit string is a prefix of NO uuid and is
+    // malformed (422), never probed into a lying 404. (36+ chars reach the
+    // parse_str arm first.)
+    !id.is_empty() && id.len() <= 32 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Re-dash a hex prefix at the UUID's boundaries (8-4-4-4-12): the dash goes
+/// BEFORE hex index 8, 12, 16 and 20, only when the prefix reaches past it.
+/// "863cbaffb" → "863cbaff-b"; 12 digits → one dash; 32 digits → the full
+/// dashed form. ≤8 digits pass through byte-identical.
+fn dashed_prefix_probe(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 4);
+    for (i, ch) in prefix.chars().enumerate() {
+        if matches!(i, 8 | 12 | 16 | 20) {
+            out.push('-');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Minimum sufficient prefix length (issue e9478d91 guard 2): the length at
 /// which the matched ids DIVERGE — the longest common prefix among all
-/// matches, plus one. A prefix shorter than this still matches ≥2 assets.
+/// matches, plus one, in HEX DIGITS. A prefix shorter than this still
+/// matches ≥2 assets.
 fn min_sufficient_prefix_len(matches: &[Asset]) -> usize {
-    let first = matches[0].id.as_bytes();
-    let mut lcp = matches[0].id.len();
-    for a in &matches[1..] {
-        let bytes = a.id.as_bytes();
+    // 76b3378a: counted in HEX DIGITS — the caller addresses a hex prefix,
+    // so the hint counts what the caller types, never a dash.
+    let dashless: Vec<String> = matches.iter().map(|a| a.id.replace('-', "")).collect();
+    let first = dashless[0].as_bytes();
+    let mut lcp = first.len();
+    for other in &dashless[1..] {
+        let bytes = other.as_bytes();
         let mut i = 0;
         while i < lcp && i < bytes.len() && first[i] == bytes[i] {
             i += 1;

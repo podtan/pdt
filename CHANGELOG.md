@@ -5,6 +5,15 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.77] — 2026-12-25
+
+### Fixed — THE HEX-PREFIX READ RESOLUTION ACROSS A DASH (kavosh 76b3378a; PM triage s278 — never declare valid what you cannot match)
+
+- **A pure-hex prefix of ≥9 digits could never match, and an EXISTING asset answered 404 on an input the 422 text declared valid.** The by-id read resolver's repositories match a STRING prefix of the DASHED stored id (`id LIKE 'prefix%'` / `^prefix`), so a 9th hex digit met the stored id's first dash. The cure is the MATCH, as a pure input transform: `dashed_prefix_probe` re-dashes the hex prefix at the UUID's boundaries (8-4-4-4-12) before the scan — `"863cbaffb"` probes `"863cbaff-b"`; 12 digits carry one dash; 32 digits probe the full dashed form. Both repositories are untouched; the ≤8-digit form is byte-for-byte unchanged; case-insensitivity unchanged. A pure-hex prefix of ANY length (1–32) now resolves to 200 when uniquely matchable and 409 AMBIGUOUS_PREFIX otherwise — never 404.
+- **The shape bound tightened to the 32 hex digits of a UUID:** a 33–35-digit hex string is a prefix of NO uuid — it is `422 MALFORMED_ID` (the declaration and the resolver agree), never probed into a lying absence. 36+ chars reach the `parse_str` arm first, as before.
+- **The ambiguity hint counts HEX DIGITS:** `min_sufficient_prefix_len` measures the longest common prefix on the dashless forms, so "use at least N characters" counts what the caller types — never a dash.
+- Pins (sqlite conformance): a 9-digit prefix resolves the asset whose 8-digit prefix already did · every dash boundary (1 · 8 · 9 · 12 · 13 · 16 · 17 · 20 · 21 · 31 · 32) resolves · 33/35 digits are malformed, not absent · an ambiguous prefix ACROSS the dash answers 409 with the count and a hex-counted hint. Pre-cure (CONTROL-F) the first two and the last fail with 404. No handler signature and no document text moved — the OpenAPI surface is byte-identical to v0.3.76's (the committed-artifact pin stays green). The Mongo repository takes the same re-dashed probe (its regex arm); not exercisable on this estate (sqlite ×21, no mongod) — named, not claimed.
+
 ## [0.3.76] — 2026-12-25
 
 ### Fixed — THE FULL LANE READS THE SECOND STAMP'S STORAGE FORM (record #18's required next-train leg — kavosh's fde06024 MAJOR latent + d51b2e46; PM triage s277)

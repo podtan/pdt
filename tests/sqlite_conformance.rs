@@ -1763,3 +1763,116 @@ async fn unconfigured_workspace_keeps_honest_private_at_store_level() {
     assert_eq!(ctx.visibility, "private");
     assert!(ctx.owner_groups.is_empty());
 }
+
+// ============================================================================
+// HEX PREFIX ACROSS A DASH (kavosh 76b3378a, PM s278) — the re-dashed probe
+// ============================================================================
+
+#[tokio::test]
+async fn sqlite_resolve_prefix_crossing_the_first_dash_resolves() {
+    // The specimen: an 8-char prefix resolved; the 9-char prefix of the SAME
+    // asset answered 404 (the 9th hex char meets the stored id's dash).
+    let (assets, rel, col, aud, grp) = setup_repos().await;
+    let created = assets
+        .create(
+            pdt::models::CreateAssetRequest {
+                title: "Dash-crossing specimen".to_string(),
+                content: Some("content".to_string()),
+                tags: vec![],
+                metadata: std::collections::HashMap::new(),
+                auth_context: None,
+            },
+            "user1",
+        )
+        .await
+        .unwrap();
+    let services = pdt::service::Services::from_repositories(assets, rel, col, aud, grp);
+    let hex: String = created.id.chars().filter(|c| *c != '-').collect();
+    let resolved = pdt::service::AssetService::resolve(&services, &hex[..9])
+        .await
+        .expect("a 9-char hex prefix resolves the existing asset — never a lying 404");
+    assert_eq!(resolved.id, created.id);
+}
+
+#[tokio::test]
+async fn sqlite_resolve_prefix_at_every_dash_boundary_resolves() {
+    // Every length that sits ON or JUST PAST a dash boundary, plus the
+    // dashless full form: 200 each; the ≤8 form byte-identical to before.
+    let (assets, rel, col, aud, grp) = setup_repos().await;
+    let created = assets
+        .create(
+            pdt::models::CreateAssetRequest {
+                title: "Boundary specimen".to_string(),
+                content: Some("content".to_string()),
+                tags: vec![],
+                metadata: std::collections::HashMap::new(),
+                auth_context: None,
+            },
+            "user1",
+        )
+        .await
+        .unwrap();
+    let services = pdt::service::Services::from_repositories(assets, rel, col, aud, grp);
+    let hex: String = created.id.chars().filter(|c| *c != '-').collect();
+    for len in [1usize, 8, 9, 12, 13, 16, 17, 20, 21, 31, 32] {
+        let r = pdt::service::AssetService::resolve(&services, &hex[..len])
+            .await
+            .unwrap_or_else(|e| panic!("prefix len {len} must resolve: {e}"));
+        assert_eq!(r.id, created.id, "len {len}");
+    }
+}
+
+#[tokio::test]
+async fn sqlite_resolve_overlong_hex_is_malformed_not_absent() {
+    // 33–35 hex digits are a prefix of NO uuid — 422 MALFORMED_ID (the 422
+    // text and the resolver agree), never probed into a 404.
+    let (assets, rel, col, aud, grp) = setup_repos().await;
+    let services = pdt::service::Services::from_repositories(assets, rel, col, aud, grp);
+    for len in [33usize, 35] {
+        let err = pdt::service::AssetService::resolve(&services, &"a".repeat(len))
+            .await
+            .expect_err("an overlong hex string is malformed");
+        assert!(err.to_string().contains("Malformed id"), "len {len}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn sqlite_resolve_ambiguous_prefix_across_a_dash_409_with_hex_counted_hint() {
+    // Two ids sharing 11 hex digits ACROSS the first dash: the 11-digit prefix
+    // is ambiguous → 409 (not a 404), and the hint counts HEX DIGITS (12).
+    let pool = setup_sqlite().await;
+    // They share exactly 11 hex digits (aaaa0000-111) and diverge at the 12th.
+    for third in ["1111", "1112"] {
+        sqlx::query(
+            "INSERT INTO assets (id, title, content, created_at, updated_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'team', '', '[]')",
+        )
+        .bind(format!("aaaa0000-{}-0000-0000-000000000000", third))
+        .bind("Ambiguous across the dash")
+        .bind("")
+        .bind("2026-11-08T00:00:00+00:00")
+        .bind("2026-11-08T00:00:00+00:00")
+        .bind("user1")
+        .bind("user1")
+        .execute(&pool)
+        .await
+        .expect("seed row");
+    }
+    let assets = pdt::repository::SqliteAssetRepository::new(pool.clone());
+    let services = pdt::service::Services::from_repositories(
+        assets,
+        pdt::repository::SqliteRelationRepository::new(pool.clone()),
+        pdt::repository::SqliteCollectionRepository::new(pool.clone()),
+        pdt::repository::SqliteAuditRepository::new(pool.clone()),
+        pdt::repository::SqliteGroupRepository::new(pool),
+    );
+    let err = pdt::service::AssetService::resolve(&services, "aaaa0000111")
+        .await
+        .expect_err("an ambiguous prefix across the dash answers 409");
+    let msg = err.to_string();
+    assert!(msg.contains("2 live assets"), "the match count: {msg}");
+    assert!(
+        msg.contains("use at least 12 characters"),
+        "the hint counts HEX digits (11 shared + 1), never the dash: {msg}"
+    );
+}
