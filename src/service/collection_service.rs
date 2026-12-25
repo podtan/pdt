@@ -139,13 +139,19 @@ impl CollectionService {
         services.collections().list(limit, cursor).await
     }
 
-    /// Add an asset to a collection
+    /// Add an asset to a collection. The collection's OWN id is canonicalized
+    /// at the boundary like get/update/delete (eb3f9b11 — the row's last two
+    /// raw lanes; the collection row's id lanes are now whole, 5 of 5). The
+    /// audit entry carries the CANONICAL id (a field carried into another
+    /// system is a guard site too).
     pub async fn add_asset(
         services: &Services,
         collection_id: &str,
         asset_id: &str,
         user_id: &str,
     ) -> Result<()> {
+        let collection_id = crate::service::canonical_uuid_input(collection_id);
+        let collection_id: &str = &collection_id;
         let asset_id = crate::service::canonical_uuid_input(asset_id);
         let asset_id: &str = &asset_id;
         // Verify asset exists
@@ -172,13 +178,16 @@ impl CollectionService {
         Ok(())
     }
 
-    /// Remove an asset from a collection
+    /// Remove an asset from a collection — the collection's OWN id
+    /// canonicalized at the boundary, the same law as add_asset.
     pub async fn remove_asset(
         services: &Services,
         collection_id: &str,
         asset_id: &str,
         user_id: &str,
     ) -> Result<()> {
+        let collection_id = crate::service::canonical_uuid_input(collection_id);
+        let collection_id: &str = &collection_id;
         let asset_id = crate::service::canonical_uuid_input(asset_id);
         let asset_id: &str = &asset_id;
         // Remove asset from collection

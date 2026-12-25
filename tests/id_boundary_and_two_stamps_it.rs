@@ -207,6 +207,53 @@ async fn an_uppercase_collection_id_is_the_same_collection_on_every_lane() {
         .expect("re-read by the canonical id");
     assert_eq!(reread.name, "the collection (written uppercase)");
 
+    // ADD ASSET / REMOVE ASSET (eb3f9b11) — the row's LAST two raw id lanes:
+    // both took the collection id verbatim to the repository, so an
+    // UPPERCASE id 404'd here while get/update/delete resolved. Through the
+    // uppercase id the membership lands on the SAME row (the lowercase
+    // read sees it) and leaves the same way. The row's id lanes are whole.
+    let member = AssetService::create(&services, asset_req("member"), "tester", &[], None, None)
+        .await
+        .expect("member asset");
+    CollectionService::add_asset(&services, &upper, &member.id, "tester")
+        .await
+        .expect("add through the uppercase collection id");
+    let with_member = CollectionService::get(&services, &created.id)
+        .await
+        .expect("re-read by the canonical id");
+    assert_eq!(
+        with_member.asset_ids,
+        vec![member.id.clone()],
+        "the membership landed on the SAME row the lowercase id reads"
+    );
+    CollectionService::remove_asset(&services, &upper, &member.id, "tester")
+        .await
+        .expect("remove through the uppercase collection id");
+    let without_member = CollectionService::get(&services, &created.id)
+        .await
+        .expect("re-read by the canonical id");
+    assert!(
+        without_member.asset_ids.is_empty(),
+        "the membership left the SAME row: {:?}",
+        without_member.asset_ids
+    );
+    // The UPPERCASE asset id on a LOWERCASE collection id — the other half
+    // of the same lane — addresses the same membership.
+    CollectionService::add_asset(&services, &created.id, &member.id.to_uppercase(), "tester")
+        .await
+        .expect("add through the uppercase asset id");
+    let canonical_member = CollectionService::get(&services, &created.id)
+        .await
+        .expect("re-read by the canonical id");
+    assert_eq!(
+        canonical_member.asset_ids,
+        vec![member.id.clone()],
+        "the stored asset id is the CANONICAL one"
+    );
+    CollectionService::remove_asset(&services, &upper, &member.id.to_uppercase(), "tester")
+        .await
+        .expect("remove through both uppercase ids");
+
     // DELETE — through the uppercase id; the row is gone for BOTH spellings.
     CollectionService::delete(&services, &upper, "tester")
         .await

@@ -5,6 +5,15 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.76] — 2026-12-25
+
+### Fixed — THE FULL LANE READS THE SECOND STAMP'S STORAGE FORM (record #18's required next-train leg — kavosh's fde06024 MAJOR latent + d51b2e46; PM triage s277)
+
+- **`Asset.last_activity_at` now deserializes through `opt_datetime_format`** (the `with` attribute), exactly as the compact lane's `SearchResult.last_activity_at` already did. The Mongo repository `$set`s the activity stamp as a NATIVE `bson::DateTime` on every relation touch and the Mongo read path is serde end-to-end (`Collection<Asset>::find_one` → `Asset::deserialize`) — so on a Mongo-served store every relation-touched parent's FULL read failed to hydrate (`invalid type: map, expected an RFC 3339 formatted date and time string`). The live estate is sqlite-backed (reads 200), which is exactly why the latent was invisible: the default-feature Mongo path had no pin. Proven pre-cure (CONTROL-F: the native-form pin fails with that message), cured, re-proven.
+- **`Asset.deleted_at` — the same class on the same row, cured whole (2 of 2, never 1-of-2 named):** `soft_delete` writes a chrono `Utc::now()` into a `doc!`, which lands as a native `bson::DateTime` on Mongo; the field now reads it through the same helper. The legacy RFC3339-string form stays readable; the JSON face is unchanged (absent OMITTED, present RFC3339).
+- **THE COLLECTION ROW'S LAST TWO RAW ID LANES (eb3f9b11 — scope call taken):** `CollectionService::add_asset` / `remove_asset` canonicalize the collection's OWN id at the boundary like `get`/`update`/`delete` (v0.3.74) — an UPPERCASE collection id no longer 404s on membership writes; the audit entry carries the canonical id. The row's id lanes are whole: 5 of 5.
+- Pins: `tests/asset_activity_stamp_bson_pin.rs` (native bson activity stamp · legacy string · absent · `deleted_at` native · the JSON face) + the uppercase-collection pin extended with the add/remove legs (both id halves). No handler signature moved — the OpenAPI surface is byte-identical to v0.3.75's (the committed-artifact pin stays green).
+
 ## [0.3.75] — 2026-12-24
 
 ### Fixed — THE DRIFT REPORT (One Id Phases 1+2, the PDT leg — task e517da0a, acceptance (d))

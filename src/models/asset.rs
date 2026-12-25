@@ -39,11 +39,35 @@ pub struct Asset {
     /// (None) on every asset created before the cut and on every asset
     /// with no child activity yet: readers COALESCE to `updated_at` — no
     /// backfill, no fabricated stamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    //
+    // THE STORAGE FACE (record #18's required leg — kavosh's fde06024
+    // latent; a plain comment, NOT a doc comment: utoipa derives the
+    // schema description from `///` and the API surface must not move for
+    // a storage cure — the committed-artifact pin named exactly that):
+    // the Mongo repository `$set`s this field as a NATIVE bson::DateTime
+    // on every relation touch, and the Mongo read path is serde
+    // end-to-end — so the FULL lane must read that form through the same
+    // helper the compact lane (SearchResult) already carries. Without it a
+    // relation-touched parent failed to hydrate on a Mongo-served store
+    // ("invalid type: map, expected an RFC 3339 … string"); the helper
+    // also keeps the legacy RFC3339-string form readable.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_datetime_format"
+    )]
     pub last_activity_at: Option<DateTime<Utc>>,
     pub created_by: String,
     pub updated_by: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // The same class on the same row (plain comment — see above):
+    // `soft_delete` writes a chrono `Utc::now()` into a `doc!`, which lands
+    // as a NATIVE bson::DateTime on Mongo — the field reads it through the
+    // same helper (the row's datetime class is cured whole, not 1-of-2).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_datetime_format"
+    )]
     pub deleted_at: Option<DateTime<Utc>>,
     /// Cedar authorization context — when present, Cedar policies are enforced.
     /// When absent (grandfathered assets), access is open.
