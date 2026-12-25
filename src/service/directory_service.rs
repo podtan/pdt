@@ -665,9 +665,29 @@ async fn census_by_type(services: &Services, type_tag: &str) -> Result<Vec<crate
 /// `sub_unrecorded` (no tag — the backfill's class) → `sub_malformed` (a tag
 /// that is not a uuid — it can address nobody) → `no_directory_entry` (the
 /// directory knows no such principal here — the sync's population step
-/// precedes the backfill) → `name_drift` (the entry's name disagrees with the
-/// row's — the tag likely addresses the WRONG principal, a hand-reviewed
-/// mapping's own failure mode) → `ok`.
+/// precedes the backfill) → `name_drift` (a PROVABLE mismatch: the entry's
+/// name and the row's `name` TAG are in the SAME naming convention and
+/// disagree — the tag likely addresses the WRONG principal, a
+/// hand-reviewed mapping's own failure mode) → `ok`.
+///
+/// ★ THE COMPARE INPUT IS THE `name` TAG ONLY (the PM's bar, s280/e63dce81
+/// on kavosh a0a4aae9): a name GUESSED from a title is never a compare
+/// input — a resolving `principal_sub` is correctly addressed by definition
+/// (the sub IS the identity; the directory IS the authority — Ruling Z), and
+/// a name mismatch between two stores can only mean the stores spell names
+/// differently. The served `name` still falls back to the title's display
+/// name (the document's promise); the compare does not.
+/// ★ A CROSS-CONVENTION DIFFERENCE IS A DATUM, NEVER A DRIFT: a handle-form
+/// name tag ("amir") against a display-form directory name ("Amir
+/// Aghajanzadeh Gheshlaghi") reads `ok` with the difference disclosed in the
+/// detail — never a gap in which a REAL drift could hide (the fleet-scale
+/// noise risk once the backfill runs). The separately-counted datum rides
+/// the next document-changing cut.
+/// ★ THE DUPLICATE DATUM (kavosh a0a4aae9 (iii)): two `principal_sub` tags
+/// resolve as the first value — the read is DISCLOSED on every state the
+/// row lands in, never silent. The named `sub_ambiguous` state rides the
+/// next document-changing cut (the state enumeration belongs to the
+/// document; this cut is patch-class — the document does not move).
 async fn roster_health_row(
     store: &Services,
     asset: &crate::models::Asset,
@@ -680,51 +700,98 @@ async fn roster_health_row(
             .map(|t| t.value.trim().to_string())
             .filter(|s| !s.is_empty())
     };
+    let sub_values: Vec<String> = asset
+        .tags
+        .iter()
+        .filter(|t| t.category == PRINCIPAL_SUB_TAG)
+        .map(|t| t.value.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let duplicates = sub_values.len();
+    // ★ THE COMPARE INPUT: the `name` TAG only. The served name falls back
+    // to the title's display name (the document promises it); the compare
+    // below reads `name_tag`, never the served fallback.
+    let name_tag = tag("name");
     let mut row = RosterHealthRow {
         employee_asset_id: asset.id.clone(),
-        name: tag("name").or_else(|| Some(display_name(&asset.title)).filter(|s| !s.is_empty())),
+        name: name_tag
+            .clone()
+            .or_else(|| Some(display_name(&asset.title)).filter(|s| !s.is_empty())),
         entity_type: tag("entity_type"),
-        recorded_sub: tag(PRINCIPAL_SUB_TAG),
+        recorded_sub: sub_values.first().cloned(),
         state: String::new(),
         directory_name: None,
         detail: None,
     };
-    let class = |state: &str, detail: String| roster_class(row.clone(), state, detail);
+    let class =
+        |row: RosterHealthRow, state: &str, detail: String| roster_class(row, state, detail);
     let Some(sub) = row.recorded_sub.clone() else {
-        return Ok(class(
-            "sub_unrecorded",
-            "the roster row carries NO principal_sub tag — the One-Id address form is UNRECORDED (the backfill's class; nothing to check against the directory)".to_string(),
+        return Ok(disclose_duplicates(
+            class(
+                row.clone(),
+                "sub_unrecorded",
+                "the roster row carries NO principal_sub tag — the One-Id address form is UNRECORDED (the backfill's class; nothing to check against the directory)".to_string(),
+            ),
+            duplicates,
         ));
     };
     if uuid::Uuid::parse_str(&sub).is_err() {
-        return Ok(class(
-            "sub_malformed",
-            format!("the principal_sub tag {sub:?} is not a uuid — it can address no principal (fix the tag before the backfill reads it)"),
+        return Ok(disclose_duplicates(
+            class(
+                row.clone(),
+                "sub_malformed",
+                format!("the principal_sub tag {sub:?} is not a uuid — it can address no principal (fix the tag before the backfill reads it)"),
+            ),
+            duplicates,
         ));
     }
     let entry = find_entry(store, &sub).await?;
     let Some(entry) = entry else {
-        return Ok(class(
-            "no_directory_entry",
-            format!("the principal_sub tag {sub} has NO directory entry at this store — the directory is the authority (the backfill refuses this row; the sync's population step precedes it)"),
+        return Ok(disclose_duplicates(
+            class(
+                row.clone(),
+                "no_directory_entry",
+                format!("the principal_sub tag {sub} has NO directory entry at this store — the directory is the authority (the backfill refuses this row; the sync's population step precedes it)"),
+            ),
+            duplicates,
         ));
     };
     row.directory_name = entry.name.clone();
-    let class = |state: &str, detail: String| roster_class(row.clone(), state, detail);
-    if let (Some(row_name), Some(entry_name)) = (row.name.as_deref(), entry.name.as_deref()) {
-        if name_key(row_name) != name_key(entry_name) {
-            return Ok(class(
-                "name_drift",
-                format!(
-                    "the principal_sub tag {sub} resolves to a directory entry named {entry_name:?} but the roster row is named {row_name:?} — the tag likely addresses the WRONG principal (the mapping is the backfill's authority; re-review the row)"
-                ),
-            ));
+    let (state, detail) = match (name_tag.as_deref(), entry.name.as_deref()) {
+        (Some(row_name), Some(entry_name)) if name_key(row_name) != name_key(entry_name) => {
+            if same_name_form(row_name, entry_name) {
+                // PROVABLE: both names in the SAME convention, disagreeing.
+                (
+                    "name_drift",
+                    format!(
+                        "the principal_sub tag {sub} resolves to a directory entry named {entry_name:?} but the roster row's name tag is {row_name:?} — the tag likely addresses the WRONG principal (the mapping is the backfill's authority; re-review the row)"
+                    ),
+                )
+            } else {
+                // A DATUM, NEVER A DRIFT: the sub resolves — the address is
+                // correct by definition; the stores spell names differently.
+                (
+                    "ok",
+                    format!(
+                        "the principal_sub tag {sub} resolves to a directory entry at this store; the names differ across naming conventions (the row's name tag {row_name:?} vs the directory's {entry_name:?}) — a DATUM, not a drift: a resolving sub is correctly addressed by definition (the separately-counted datum rides the next document cut)"
+                    ),
+                )
+            }
         }
-    }
-    Ok(class(
-        "ok",
-        format!("the principal_sub tag {sub} resolves to a directory entry at this store whose name agrees with the row"),
-    ))
+        (Some(_), Some(_)) => (
+            "ok",
+            format!("the principal_sub tag {sub} resolves to a directory entry at this store whose name agrees with the row's name tag"),
+        ),
+        (None, _) => (
+            "ok",
+            format!("the principal_sub tag {sub} resolves to a directory entry at this store; the row carries NO name tag — the name compare is SKIPPED (a name guessed from a title is never a compare input)"),
+        ),
+        (Some(_), None) => (
+            "ok",
+            format!("the principal_sub tag {sub} resolves to a directory entry at this store; the entry carries no honest name — the compare is skipped, never invented"),
+        ),
+    };
+    Ok(disclose_duplicates(class(row, state, detail), duplicates))
 }
 
 /// Stamp a roster row's state + detail (the row's facts ride along verbatim).
@@ -732,6 +799,31 @@ fn roster_class(mut row: RosterHealthRow, state: &str, detail: String) -> Roster
     row.state = state.to_string();
     row.detail = Some(detail);
     row
+}
+
+/// The duplicate-principal_sub disclosure (kavosh a0a4aae9 (iii)): two
+/// `principal_sub` tags resolve as the first value — the read is disclosed
+/// on every state the row lands in, never silent. The named `sub_ambiguous`
+/// state is the next document-changing cut's (the state enumeration belongs
+/// to the document; this cut is patch-class — the document does not move).
+fn disclose_duplicates(mut row: RosterHealthRow, count: usize) -> RosterHealthRow {
+    if count > 1 {
+        row.detail = Some(format!(
+            "{} ⚠ AMBIGUOUS: {count} principal_sub tags on this row — the first was read; fix the row before the backfill (the named sub_ambiguous state rides the next document cut)",
+            row.detail.take().unwrap_or_default()
+        ));
+    }
+    row
+}
+
+/// The naming-convention test for the roster drift class: a display-form
+/// name carries whitespace ("Amir Aghajanzadeh Gheshlaghi"); a handle is one
+/// token ("amir"). A mismatch ACROSS conventions is a datum, never a drift —
+/// the stores spell names differently; a mismatch WITHIN one convention is
+/// provable (the PM's bar, e63dce81).
+fn same_name_form(a: &str, b: &str) -> bool {
+    let display_form = |n: &str| n.split_whitespace().count() > 1;
+    display_form(a) == display_form(b)
 }
 
 /// The name-compare key for the roster drift class: case-folded, trimmed,

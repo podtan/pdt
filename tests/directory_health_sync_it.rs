@@ -1084,6 +1084,7 @@ async fn a_roster_row_whose_directory_entry_has_no_honest_name_is_ok_not_drift()
 // ---------------------------------------------------------------------------
 
 const ROSTER_CASE_SUB: &str = "7c2f9a51-3e48-4d1b-9f6a-2b5c8e4d7a10";
+const ROSTER_ABSENT_SUB2: &str = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
 
 /// Seed a directory entry whose `principal` tag carries the caller's
 /// VERBATIM form — the legacy shape a pre-cure writer left behind when the
@@ -1133,13 +1134,14 @@ fn display_name_strips_the_org_catalogues_entity_prefix_too() {
 }
 
 #[tokio::test]
-async fn a_roster_row_without_a_name_tag_is_ok_against_its_entry_the_entity_title_prefix_is_never_a_drift(
-) {
+async fn a_roster_row_with_no_name_tag_is_ok_the_title_is_never_a_compare_input() {
+    // The PM's bar (e63dce81, on kavosh a0a4aae9): a resolving sub with NO
+    // name tag is `ok` — a name GUESSED from a title is never a compare
+    // input. The directory entry's name DISAGREES with the title-derived
+    // name on purpose: a title-compare (the strip-only cure's residue)
+    // reads name_drift here — the compare must be SKIPPED.
     let services = setup_services().await;
-    // The directory — the authority: the entry the row's tag addresses.
-    upsert_directory_name(&services, ROSTER_OK_SUB, Some("Negah")).await;
-    // The row: NO `name` tag → the served name falls back to the TITLE,
-    // and the org catalogue's titles carry the `Entity: ` prefix.
+    upsert_directory_name(&services, ROSTER_OK_SUB, Some("Farzan")).await;
     let row = services
         .assets()
         .create(
@@ -1175,14 +1177,123 @@ async fn a_roster_row_without_a_name_tag_is_ok_against_its_entry_the_entity_titl
     assert_eq!(report.roster_total, 1);
     assert_eq!(
         report.roster_ok, 1,
-        "a CORRECT row is ok — the Entity: title prefix is a title form, never a name disagreement"
+        "a resolving sub with NO name tag is ok — the compare is skipped"
     );
     assert!(
         report
             .roster_gaps
             .iter()
             .all(|r| r.employee_asset_id != row),
-        "no fabricated name_drift on a correct row"
+        "the title-derived name never produced a drift"
+    );
+}
+
+#[tokio::test]
+async fn a_cross_convention_name_difference_is_a_datum_never_a_drift_and_a_same_convention_mismatch_still_is(
+) {
+    // kavosh a0a4aae9 (ii): the prod roster's name tags are HANDLES
+    // ("amir") while the directory will carry display names — an exact
+    // compare turns the backfill's read into fleet-scale name_drift noise.
+    // The PM's bar: a cross-convention difference is a DATUM (not a gap);
+    // `name_drift` is reserved for a provable same-convention mismatch
+    // (dropping the compare entirely is NOT the cure).
+    let services = setup_services().await;
+    upsert_directory_name(
+        &services,
+        ROSTER_OK_SUB,
+        Some("Amir Aghajanzadeh Gheshlaghi"),
+    )
+    .await;
+    let handle_row = seed_roster_row(&services, "amir", Some(ROSTER_OK_SUB)).await;
+    upsert_directory_name(&services, ROSTER_WRONG_SUB, Some("Andy Beck")).await;
+    let drift_row = seed_roster_row(
+        &services,
+        "Amir Aghajanzadeh Gheshlaghi",
+        Some(ROSTER_WRONG_SUB),
+    )
+    .await;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("roster-home"))
+        .await
+        .expect("health");
+    assert_eq!(report.roster_total, 2);
+    assert_eq!(
+        report.roster_ok, 1,
+        "the handle-vs-display row is a datum, not a gap"
+    );
+    assert!(
+        report
+            .roster_gaps
+            .iter()
+            .all(|r| r.employee_asset_id != handle_row),
+        "a cross-convention difference never reads a gap"
+    );
+    let d = roster_gap(&report, &drift_row);
+    assert_eq!(
+        d.state, "name_drift",
+        "a provable same-convention mismatch is real signal and survives"
+    );
+}
+
+#[tokio::test]
+async fn a_row_with_duplicate_principal_sub_tags_is_never_silently_first() {
+    // kavosh a0a4aae9 (iii): two principal_sub tags read silently as the
+    // first value. The read stays (the row resolves on the first tag) but
+    // is DISCLOSED on the state the row lands in — never silent. The named
+    // `sub_ambiguous` state rides the next document-changing cut.
+    let services = setup_services().await;
+    let row = services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Entity: Dual".to_string(),
+                content: None,
+                tags: vec![
+                    AddTagRequest {
+                        category: "type".to_string(),
+                        value: "entity".to_string(),
+                    },
+                    AddTagRequest {
+                        category: "entity_type".to_string(),
+                        value: "ai_agent".to_string(),
+                    },
+                    AddTagRequest {
+                        category: "name".to_string(),
+                        value: "Dual".to_string(),
+                    },
+                    // Two DIFFERENT principal_sub tags, both resolving to no
+                    // directory entry — whichever is read first, the row
+                    // lands a gap and the detail must carry the disclosure.
+                    AddTagRequest {
+                        category: "principal_sub".to_string(),
+                        value: ROSTER_ABSENT_SUB.to_string(),
+                    },
+                    AddTagRequest {
+                        category: "principal_sub".to_string(),
+                        value: ROSTER_ABSENT_SUB2.to_string(),
+                    },
+                ],
+                metadata: std::collections::HashMap::new(),
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("roster row create")
+        .id;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("roster-home"))
+        .await
+        .expect("health");
+    let g = roster_gap(&report, &row);
+    assert_eq!(
+        g.state, "no_directory_entry",
+        "the row resolves on the first tag"
+    );
+    let detail = g.detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains("AMBIGUOUS") && detail.contains("2 principal_sub tags"),
+        "the duplicate read is disclosed, never silent: {detail:?}"
     );
 }
 
