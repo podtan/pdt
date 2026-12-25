@@ -1073,3 +1073,158 @@ async fn a_roster_row_whose_directory_entry_has_no_honest_name_is_ok_not_drift()
         "the roster census touches no identity"
     );
 }
+
+// ---------------------------------------------------------------------------
+// ★ v0.3.79 — THE ROSTER CLASSIFIER'S TWO FABRICATED-GAP CLASSES (kavosh's
+// a0a4aae9 + e8f72feb, named on paydar's block-471 receipt): a CORRECT row
+// must never read a gap. The org catalogue's titles carry the `Entity: `
+// prefix and a row with no `name` tag falls back to its title (a0a4aae9 — a
+// FABRICATED name_drift); the directory lane matched a uuid's hex CASE as if
+// it were identity (e8f72feb — a false no_directory_entry).
+// ---------------------------------------------------------------------------
+
+const ROSTER_CASE_SUB: &str = "7c2f9a51-3e48-4d1b-9f6a-2b5c8e4d7a10";
+
+/// Seed a directory entry whose `principal` tag carries the caller's
+/// VERBATIM form — the legacy shape a pre-cure writer left behind when the
+/// caller addressed the principal in a non-canonical case.
+async fn seed_directory_entry_verbatim(services: &Services, uuid_tag: &str, name: &str) {
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        "principal_uuid".to_string(),
+        serde_json::Value::String(uuid_tag.to_string()),
+    );
+    metadata.insert(
+        "kind".to_string(),
+        serde_json::Value::String("agent".to_string()),
+    );
+    services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: name.to_string(),
+                content: None,
+                tags: vec![
+                    AddTagRequest {
+                        category: "type".to_string(),
+                        value: "directory_entry".to_string(),
+                    },
+                    AddTagRequest {
+                        category: "principal".to_string(),
+                        value: uuid_tag.to_string(),
+                    },
+                ],
+                metadata,
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("directory entry seed (verbatim principal tag)");
+}
+
+#[test]
+fn display_name_strips_the_org_catalogues_entity_prefix_too() {
+    // a0a4aae9: the roster row's title form is `Entity: <Name>` — the
+    // fallback name must be the honest name, exactly as the identity
+    // prefixes are stripped; the compare then sees the SAME name.
+    assert_eq!(display_name("Entity: Hamrah"), "Hamrah");
+    assert_eq!(display_name("Entity: Negah"), "Negah");
+}
+
+#[tokio::test]
+async fn a_roster_row_without_a_name_tag_is_ok_against_its_entry_the_entity_title_prefix_is_never_a_drift(
+) {
+    let services = setup_services().await;
+    // The directory — the authority: the entry the row's tag addresses.
+    upsert_directory_name(&services, ROSTER_OK_SUB, Some("Negah")).await;
+    // The row: NO `name` tag → the served name falls back to the TITLE,
+    // and the org catalogue's titles carry the `Entity: ` prefix.
+    let row = services
+        .assets()
+        .create(
+            CreateAssetRequest {
+                title: "Entity: Negah".to_string(),
+                content: None,
+                tags: vec![
+                    AddTagRequest {
+                        category: "type".to_string(),
+                        value: "entity".to_string(),
+                    },
+                    AddTagRequest {
+                        category: "entity_type".to_string(),
+                        value: "ai_agent".to_string(),
+                    },
+                    AddTagRequest {
+                        category: "principal_sub".to_string(),
+                        value: ROSTER_OK_SUB.to_string(),
+                    },
+                ],
+                metadata: std::collections::HashMap::new(),
+                auth_context: None,
+            },
+            ADMIN,
+        )
+        .await
+        .expect("roster row create")
+        .id;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("roster-home"))
+        .await
+        .expect("health");
+    assert_eq!(report.roster_total, 1);
+    assert_eq!(
+        report.roster_ok, 1,
+        "a CORRECT row is ok — the Entity: title prefix is a title form, never a name disagreement"
+    );
+    assert!(
+        report
+            .roster_gaps
+            .iter()
+            .all(|r| r.employee_asset_id != row),
+        "no fabricated name_drift on a correct row"
+    );
+}
+
+#[tokio::test]
+async fn the_directory_lane_matches_a_uuid_whatever_its_case_never_a_false_absence() {
+    let services = setup_services().await;
+    // The directory: one entry stored in the UPPERCASE form (a legacy row),
+    // one stored canonical.
+    seed_directory_entry_verbatim(&services, &ROSTER_OK_SUB.to_uppercase(), "Saman").await;
+    upsert_directory_name(&services, ROSTER_CASE_SUB, Some("Roshan")).await;
+    // The roster: each row cites its principal in the OTHER case.
+    let cites_upper = seed_roster_row(&services, "Saman", Some(ROSTER_OK_SUB)).await;
+    let cites_lower =
+        seed_roster_row(&services, "Roshan", Some(&ROSTER_CASE_SUB.to_uppercase())).await;
+
+    let report = DirectoryService::health(&services, &services, &[], Some("roster-home"))
+        .await
+        .expect("health");
+    assert_eq!(report.roster_total, 2);
+    assert_eq!(
+        report.roster_ok, 2,
+        "both rows are ok — a uuid's hex case is not identity"
+    );
+    assert!(
+        report
+            .roster_gaps
+            .iter()
+            .all(|r| r.employee_asset_id != cites_upper),
+        "the canonical citation finds the UPPERCASE-stored entry"
+    );
+    assert!(
+        report
+            .roster_gaps
+            .iter()
+            .all(|r| r.employee_asset_id != cites_lower),
+        "the UPPERCASE citation finds the canonical-stored entry"
+    );
+
+    // The SAME lane serves GET /api/directory/{sub}: an uppercase address
+    // resolves the principal stored in the canonical form.
+    let entry = DirectoryService::resolve(&services, &ROSTER_CASE_SUB.to_uppercase())
+        .await
+        .expect("an uppercase uuid resolves the same principal — never a false absence");
+    assert_eq!(entry.name.as_deref(), Some("Roshan"));
+}

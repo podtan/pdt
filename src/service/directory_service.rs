@@ -607,14 +607,17 @@ pub fn pin_name(channel_key: &str) -> String {
     format!("mem-{key8}{MEM_ARM_SUFFIX}")
 }
 
-/// The honest display name from an identity title: strip the entity-config
-/// prefixes ("Identity: ", "Agent: ") repeatedly — never fabricate.
+/// The honest display name from a title: strip the entity-config prefixes
+/// ("Identity: ", "Agent: ", and the org catalogue's "Entity: ") repeatedly
+/// — never fabricate.
 pub fn display_name(title: &str) -> String {
     let mut name = title.trim().to_string();
     loop {
         if let Some(rest) = name.strip_prefix("Identity: ") {
             name = rest.trim().to_string();
         } else if let Some(rest) = name.strip_prefix("Agent: ") {
+            name = rest.trim().to_string();
+        } else if let Some(rest) = name.strip_prefix("Entity: ") {
             name = rest.trim().to_string();
         } else {
             break;
@@ -1026,20 +1029,47 @@ async fn find_entry(services: &Services, uuid: &str) -> Result<Option<DirectoryE
 }
 
 /// Find the backing asset for a principal uuid (principal tag lookup).
+///
+/// ★ A UUID'S HEX CASE IS NOT IDENTITY (RFC 4122) — the tag match is not
+/// case-folded by the store (`t.value = ?`, BINARY collation), so the probe
+/// is a short ladder: the canonical lowercase-hyphenated form first (the
+/// hot path — one exact search on a canonical store), then the caller's
+/// verbatim form, then the uppercase form (kavosh e8f72feb: an exact-case
+/// probe answered a CORRECT principal `no_directory_entry`). A non-uuid
+/// input passes through as the single verbatim probe — the lane's error
+/// semantics never move.
 async fn find_backing_asset(
     services: &Services,
     uuid: &str,
 ) -> Result<Option<crate::models::Asset>> {
-    let (assets, _) = services
-        .assets()
-        .search(
-            None,
-            vec![(PRINCIPAL_TAG.to_string(), uuid.to_string())],
-            1,
-            None,
-        )
-        .await?;
-    Ok(assets.into_iter().next())
+    for probe in principal_probes(uuid) {
+        let (assets, _) = services
+            .assets()
+            .search(None, vec![(PRINCIPAL_TAG.to_string(), probe)], 1, None)
+            .await?;
+        if let Some(asset) = assets.into_iter().next() {
+            return Ok(Some(asset));
+        }
+    }
+    Ok(None)
+}
+
+/// The principal-tag probe ladder for one uuid address (see
+/// `find_backing_asset`): canonical → verbatim → uppercase, deduplicated.
+fn principal_probes(uuid: &str) -> Vec<String> {
+    let Ok(parsed) = uuid::Uuid::parse_str(uuid) else {
+        return vec![uuid.to_string()];
+    };
+    let canonical = parsed.hyphenated().to_string();
+    let upper = canonical.to_uppercase();
+    let mut probes = vec![canonical.clone()];
+    if uuid != canonical && uuid != upper {
+        probes.push(uuid.to_string());
+    }
+    if upper != canonical {
+        probes.push(upper);
+    }
+    probes
 }
 
 /// Map a backing asset to its directory entry (None when the asset is not a
