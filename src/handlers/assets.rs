@@ -330,6 +330,7 @@ const ACCESS_WALK_PAGE: i64 = 200;
 pub async fn classify_band_entry(
     services: &crate::service::Services,
     entry: &str,
+    ancestor_services: &[crate::service::Services],
 ) -> Result<(AccessGrant, Option<UnenumerableGrant>)> {
     // A bare principal-sub entry (uuid form) — the eda88e15 byte-exact
     // sub arm matches it directly against the principal's sub attribute.
@@ -344,16 +345,23 @@ pub async fn classify_band_entry(
         ));
     }
     // A PDT-native group row — members enumerable from the store.
-    if let Some(group) = services.groups().get_group_by_name(entry).await? {
-        let members = services.groups().list_members(&group.id).await?.len();
-        return Ok((
-            AccessGrant {
-                entry: entry.to_string(),
-                kind: "group".to_string(),
-                members: Some(members),
-            },
-            None,
-        ));
+    // ★ THE CHAIN (Ruling AK (b), pdt v0.3.83): the row may live at an
+    // ANCESTOR store — a name that resolves there is a native-group grant
+    // (enumerable), never a token-only entry (pre-cure: an ancestor-only
+    // cohort read `token_only` at the leaf — the classification lying the
+    // same lie the universe told).
+    for store in std::iter::once(services).chain(ancestor_services.iter()) {
+        if let Some(group) = store.groups().get_group_by_name(entry).await? {
+            let members = store.groups().list_members(&group.id).await?.len();
+            return Ok((
+                AccessGrant {
+                    entry: entry.to_string(),
+                    kind: "group".to_string(),
+                    members: Some(members),
+                },
+                None,
+            ));
+        }
     }
     // Platform-wide IdP form with no native row (idm_all_accounts@… is
     // the 52c212e0 specimen): membership rides the token claim — every
@@ -463,6 +471,7 @@ pub fn report_mode(asset: &Asset) -> (Option<String>, String) {
 pub async fn build_candidate_universe(
     services: &crate::service::Services,
     asset: &Asset,
+    ancestor_services: &[crate::service::Services],
 ) -> Result<(Vec<(String, Option<String>, String)>, bool)> {
     let owner_groups: Vec<String> = asset
         .auth_context
@@ -507,9 +516,22 @@ pub async fn build_candidate_universe(
     }
     // The banded native groups' members (4e121dd1) — the directory may
     // hold no row for them; the group row is the authority for its own.
+    // ★ THE CHAIN (Ruling AK (b), ADD592 — pdt v0.3.83): a band name is
+    // resolved at the request store AND every ANCESTOR store (the
+    // structural provisioning tree — `tree_ancestor_chain`); pre-cure the
+    // lookup was store-bound, so a group that exists only at an ancestor
+    // contributed NO candidates and the explainer's viewer_count
+    // undercounted exactly the members the evaluator admits (the PM's
+    // viewer_count 1 datum, #671 — the universe lying, not the evaluator
+    // denying). NEVER a sibling: the ancestor list is the tree's, not the
+    // edges'. The directory walk stays the request store's (the named gap
+    // is the band's groups).
     for entry in &owner_groups {
-        if let Some(group) = services.groups().get_group_by_name(entry).await? {
-            for member in services.groups().list_members(&group.id).await? {
+        for store in std::iter::once(services).chain(ancestor_services.iter()) {
+            let Some(group) = store.groups().get_group_by_name(entry).await? else {
+                continue;
+            };
+            for member in store.groups().list_members(&group.id).await? {
                 if candidates.len() >= ACCESS_WALK_CAP {
                     truncated = true;
                     break;
@@ -582,6 +604,27 @@ pub async fn get_asset_access(
     // Mode: the stored visibility verbatim (report_mode — IT-pinned).
     let (visibility, mode) = report_mode(&asset);
 
+    // ★ THE CHAIN (Ruling AK (b), pdt v0.3.83): the tree's ANCESTOR stores
+    // — built ONCE, consumed by the band classification AND the candidate
+    // universe (the two surfaces the #671 datum named store-bound). An
+    // unopenable ancestor is NAMED, never silently dropped — the report
+    // undercounts its bands loud.
+    let mut ancestor_services: Vec<crate::service::Services> = Vec::new();
+    if let Some(instance_id) = tx.instance_id() {
+        let (ancestor_ids, _known) =
+            crate::cedar::enforcement::tree_ancestor_chain(&tx.pool, instance_id);
+        for id in ancestor_ids {
+            match tx.pool.get_services(Some(&id)).await {
+                Ok(s) => ancestor_services.push(s),
+                Err(e) => tracing::warn!(
+                    "access-explainer: ancestor store {} unopenable — the report undercounts its bands (FAIL-LOUD rider): {}",
+                    id,
+                    e
+                ),
+            }
+        }
+    }
+
     // Band classification.
     let owner_groups: Vec<String> = asset
         .auth_context
@@ -591,7 +634,7 @@ pub async fn get_asset_access(
     let mut grants = Vec::new();
     let mut unenumerable = Vec::new();
     for entry in &owner_groups {
-        let (grant, unenum) = classify_band_entry(tx.services(), entry).await?;
+        let (grant, unenum) = classify_band_entry(tx.services(), entry, &ancestor_services).await?;
         grants.push(grant);
         if let Some(u) = unenum {
             unenumerable.push(u);
@@ -600,7 +643,8 @@ pub async fn get_asset_access(
 
     // Candidate universe: directory ∪ sub-form band entries ∪ banded native
     // groups' members ∪ creator (build_candidate_universe — IT-pinned).
-    let (candidates, truncated) = build_candidate_universe(tx.services(), &asset).await?;
+    let (candidates, truncated) =
+        build_candidate_universe(tx.services(), &asset, &ancestor_services).await?;
 
     // Per-candidate evaluation — the production evaluator with the
     // candidate's server-resolvable inputs (no token-claims half; the

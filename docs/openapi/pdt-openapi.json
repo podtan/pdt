@@ -1233,7 +1233,7 @@
                 "tags": [
                     "groups"
                 ],
-                "summary": "Resolve a principal's group NAMES at read time (the Phase 1b surface \u2014\nnames, not IDs; the cedar evaluator merges these into effective_groups).",
+                "summary": "Resolve a principal's group NAMES at read time (the Phase 1b surface \u2014\nnames, not IDs; the cedar evaluator merges these into effective_groups).\nCHAIN-RESOLVED (pdt v0.3.83): the names come from the request store AND\nevery ANCESTOR store up the provisioning tree \u2014 the same chain the\nevaluator acts on \u2014 never from a sibling store.",
                 "operationId": "resolve_member_groups",
                 "parameters": [
                     {

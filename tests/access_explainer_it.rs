@@ -274,7 +274,7 @@ async fn band_classification_names_the_unenumerable() {
     seed(&services).await;
 
     // Native group row → kind=group with the member count.
-    let (g, u) = classify_band_entry(&services, "team-ops")
+    let (g, u) = classify_band_entry(&services, "team-ops", &[])
         .await
         .expect("classify");
     assert_eq!(g.kind, "group", "native row classifies group");
@@ -283,7 +283,7 @@ async fn band_classification_names_the_unenumerable() {
 
     // IdP band-mirror WITH a native row → group (enumerable), not
     // platform_wide — the native row wins.
-    let (g, u) = classify_band_entry(&services, "plt-agents@idp.tanbal.ir")
+    let (g, u) = classify_band_entry(&services, "plt-agents@idp.tanbal.ir", &[])
         .await
         .expect("classify");
     assert_eq!(
@@ -294,7 +294,7 @@ async fn band_classification_names_the_unenumerable() {
     assert!(u.is_none());
 
     // Bare-sub entry → kind=sub (the eda88e15 arm; the sub IS the viewer).
-    let (g, u) = classify_band_entry(&services, BAND_SUB)
+    let (g, u) = classify_band_entry(&services, BAND_SUB, &[])
         .await
         .expect("classify");
     assert_eq!(g.kind, "sub");
@@ -302,7 +302,7 @@ async fn band_classification_names_the_unenumerable() {
 
     // Platform-wide form with NO native row → named unenumerable (the
     // 52c212e0 answer: every authenticated account).
-    let (g, u) = classify_band_entry(&services, "idm_all_accounts@idp.tanbal.ir")
+    let (g, u) = classify_band_entry(&services, "idm_all_accounts@idp.tanbal.ir", &[])
         .await
         .expect("classify");
     assert_eq!(g.kind, "platform_wide");
@@ -314,7 +314,7 @@ async fn band_classification_names_the_unenumerable() {
     );
 
     // Token-only ghost → named unenumerable.
-    let (g, u) = classify_band_entry(&services, "ghost-group@idp.tanbal.ir")
+    let (g, u) = classify_band_entry(&services, "ghost-group@idp.tanbal.ir", &[])
         .await
         .expect("classify");
     assert_eq!(g.kind, "token_only");
@@ -530,7 +530,7 @@ async fn native_group_members_enter_the_candidate_universe() {
             confidentiality: String::new(),
         },
     );
-    let (candidates, truncated) = build_candidate_universe(&services, &asset)
+    let (candidates, truncated) = build_candidate_universe(&services, &asset, &[])
         .await
         .expect("universe");
     assert!(!truncated);
@@ -567,7 +567,7 @@ async fn native_group_members_enter_the_candidate_universe() {
             confidentiality: String::new(),
         },
     );
-    let (ghost_candidates, ghost_truncated) = build_candidate_universe(&services, &ghost)
+    let (ghost_candidates, ghost_truncated) = build_candidate_universe(&services, &ghost, &[])
         .await
         .expect("universe");
     assert!(!ghost_truncated);
@@ -575,7 +575,7 @@ async fn native_group_members_enter_the_candidate_universe() {
     // creator (the baseline an empty-banded asset gets) — token-only
     // membership stays named `unenumerable`, never invented as candidates.
     let baseline = team_asset(CREATOR_SUB, AuthContext::default());
-    let (baseline_candidates, _) = build_candidate_universe(&services, &baseline)
+    let (baseline_candidates, _) = build_candidate_universe(&services, &baseline, &[])
         .await
         .expect("baseline");
     assert_eq!(ghost_candidates.len(), baseline_candidates.len());

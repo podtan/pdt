@@ -332,8 +332,11 @@ pub async fn resolve_instance_authz(services: &Services, claims: &JwtClaims) -> 
 /// DESIGN (owner-ratified 2026-12-07): at evaluation, caller identity =
 /// sub ∪ token groups (AGGREGATED — plt-agents untouched, nothing
 /// retires) ∪ CHAIN-resolved memberships, walking leaf → workspace →
-/// root. Parent link = the EXISTING has_instance relation in the ROOT
-/// store (auto-written at every leaf creation). Scope: membership tables
+/// root. Parent link = the STRUCTURAL provisioning tree (Ruling AK —
+/// `tree_ancestor_chain`; the has_instance edges were the pre-v0.3.83
+/// oracle and their both-way read DESCENDED INTO SIBLINGS — pdt v0.3.83
+/// cures the descent; the edges now ride only the tree-unknown fallback,
+/// direction-safe). Scope: membership tables
 /// only (groups/group_members) — never content. Cache per
 /// (sub, workspace), short TTL. FAIL-LOUD rider: a leaf without a
 /// resolvable parent edge degrades to leaf-local visibility + a LOUD
@@ -404,16 +407,72 @@ pub(crate) struct NodeAuthzTags {
 /// per-workspace mode/guard resolution.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChainWalk {
-    groups: Vec<String>,
+    /// The aggregated ancestor group NAMES — `pub(crate)`: the resolve
+    /// surface (`resolve_member_groups`, Ruling AK (a)) serves the SAME
+    /// walk's groups, never a second derivation.
+    pub(crate) groups: Vec<String>,
     nodes: Vec<String>,
     authz_chain: Vec<(String, NodeAuthzTags)>,
 }
 
+/// THE DIRECTION ORACLE's tree read (Ruling AK, ADD592 — pdt v0.3.83):
+/// the ancestor chain of `start` per the STRUCTURAL provisioning tree —
+/// `[parent, grandparent, …]` NEAREST FIRST (the walk order the mode scan
+/// and the seat leg consume) — plus whether the tree KNOWS `start` at all.
+/// The two empty cases must never be conflated: a tree-known ROOT (parent
+/// `None`) has an empty chain and is legitimate; an UNKNOWN store has an
+/// empty chain and is the fallback's to NAME (`chain_memberships`).
+///
+/// THE TREE IS THE ONLY DIRECTION AUTHORITY (both edge conventions exist
+/// in the data — see `chain_memberships`); `TenantPoolManager::
+/// list_instance_tree` derives it from the provisioning record itself
+/// (`{instances_dir}/{parent}/{id}/pdt.db`). Cycle-guarded and
+/// depth-capped defensively (the structure is two levels; the cap admits
+/// deeper trees without an unbounded crawl). Every caller rides this ONE
+/// derivation — the walk, the resolve surface, the explainer's universe;
+/// `pub` because the cure's pins pin the oracle itself (`chain_band_it`).
+pub fn tree_ancestor_chain(pool: &TenantPoolManager, start: &str) -> (Vec<String>, bool) {
+    let tree = pool.list_instance_tree();
+    let mut parent_of: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::with_capacity(tree.len());
+    // Children first (the deeper truth wins a nested workspace's root
+    // entry), then the workspace roots — `or_insert` keeps a child entry.
+    for (ws, child) in &tree {
+        if let Some(c) = child {
+            parent_of.insert(c.clone(), Some(ws.clone()));
+        }
+    }
+    for (ws, child) in &tree {
+        if child.is_none() {
+            parent_of.entry(ws.clone()).or_insert(None);
+        }
+    }
+    let known = parent_of.contains_key(start);
+    let mut chain: Vec<String> = Vec::new();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    visited.insert(start.to_string());
+    let mut current = start.to_string();
+    while chain.len() < CHAIN_WALK_MAX_DEPTH {
+        match parent_of.get(&current) {
+            Some(Some(p)) if !visited.contains(p) => {
+                visited.insert(p.clone());
+                chain.push(p.clone());
+                current = p.clone();
+            }
+            _ => break,
+        }
+    }
+    (chain, known)
+}
+
 /// Walk the instance tree UP from `start_instance` (leaf → workspace →
-/// root) over the has_instance relations in the ROOT store, aggregating
-/// the caller's group NAMES from each ancestor's store. Fail-loud: any
-/// unresolvable edge/store WARNs and degrades to what was resolved so
-/// far — the walk never silently pretends a parent doesn't exist.
+/// root) along the STRUCTURAL provisioning tree (`tree_ancestor_chain` —
+/// Ruling AK's direction oracle; never the edges: a both-way edge read at
+/// a shared parent DESCENDS INTO SIBLINGS), aggregating the caller's group
+/// NAMES from each ANCESTOR's store. A store the tree does not know is the
+/// direction-safe fallback: no traversal, NAMED for the census. Fail-loud:
+/// any unresolvable ancestor/store WARNs and degrades to what was resolved
+/// so far — the walk never silently pretends a parent doesn't exist.
 ///
 /// THE ONE WALK (ADD488): TWO call sites — the enforcement resolver
 /// (`resolve_instance_authz_chained`) and the roles wire
@@ -441,8 +500,6 @@ pub(crate) async fn chain_memberships(
     let mut aggregated: Vec<String> = Vec::new();
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     visited.insert(start_instance.to_string());
-    let mut frontier: Vec<String> = vec![start_instance.to_string()];
-    let mut depth: usize = 0;
     let mut degraded = false;
     // The BFS visit order (leaf first) + each visited node's authz tags
     // (c8ad40e3 §1) — the nearest-tag-wins scan input.
@@ -453,8 +510,10 @@ pub(crate) async fn chain_memberships(
     // The START node's own tags — fetched explicitly (the walk's neighbor
     // fetches cover every ANCESTOR; the leaf's asset is only touched by
     // the zero-parent warn branch otherwise). One get_by_id per cold walk.
+    let mut start_is_real = false;
     match global.assets().get_by_id(start_instance).await {
         Ok(a) => {
+            start_is_real = true;
             visit_order.push(start_instance.to_string());
             authz_tags.insert(start_instance.to_string(), extract_authz_tags(&a));
         }
@@ -470,164 +529,104 @@ pub(crate) async fn chain_memberships(
         }
     }
 
-    while !frontier.is_empty() && depth < CHAIN_WALK_MAX_DEPTH {
-        let mut next: Vec<String> = Vec::new();
-        for node in &frontier {
-            // 1. The node's has_instance edges live in the ROOT store.
-            //    THE DIRECTION LAW (80bf2bf1, 2026-12-15): the chain is a
-            //    CONNECTIVITY walk, not a direction convention. The original
-            //    walk read only OUTGOING (leaf→parent) edges and assumed pdt
-            //    "auto-writes" them at leaf creation — it does not (verified
-            //    first-hand: provision_instance writes no relations). The
-            //    production edges are tocpi's Workspace--has_instance-->
-            //    Company/THQ (PARENT→CHILD, instances.rs:2427/3348) plus the
-            //    User--has_instance-->Workspace ownership edge (:754) — so on
-            //    every tocpi-written topology the walk never left the leaf
-            //    and the team base arm was inert fleet-wide; the IT fixture
-            //    seeded the leaf→parent form the walk expected, so the tests
-            //    passed against a topology production never has. Read BOTH
-            //    directions; the ownership edge is excluded by the
-            //    principal-asset guard below (never a migration, existing
-            //    data heals in place).
-            let relations = match global.relations().get_asset_relations(node).await {
-                Ok(r) => r,
+    // ★ THE DIRECTION ORACLE (Ruling AK, ADD592 — pdt v0.3.83): the
+    // STRUCTURAL PROVISIONING TREE decides ancestor vs sibling — never the
+    // has_instance edges. THE HISTORY: the 80bf2bf1 direction law
+    // (2026-12-15) made this walk a CONNECTIVITY walk over the edges read
+    // BOTH ways, because the production edges are tocpi's PARENT→CHILD form
+    // and the original outgoing-only read never left the leaf. The
+    // both-ways read cured that — and OVERREACHED: at a SHARED PARENT every
+    // child is a neighbour, so the walk DESCENDED INTO THE SIBLINGS (live
+    // since 2026-12-15 on every tocpi-written topology — 25 children under
+    // the payam namespace 4b31ec2d, the org leaf + every mailbox store,
+    // siblings of one another: a native membership row at ONE child
+    // resolved workspace_member at EVERY OTHER child, and the team base arm
+    // made their team rows readable). Ruling AK: the narrowing is INTENDED
+    // — a defect, not a preference. THE TREE IS THE ONLY DIRECTION
+    // AUTHORITY: both edge conventions exist in the data (tocpi
+    // PARENT→CHILD · the IT fixtures' CHILD→PARENT) and a convention cannot
+    // discriminate what the provisioning record already states —
+    // provision_instance(id, parent) writes the child at
+    // {instances_dir}/{parent}/{id}/pdt.db and `list_instance_tree`
+    // derives exactly that record.
+    let (ancestors, known) = tree_ancestor_chain(pool, start_instance);
+    if known {
+        // THE PRIMARY: the parent chain, nearest first — never an edge
+        // read. Memberships aggregate from each ANCESTOR's store only; the
+        // authz tags ride the same fetches (c8ad40e3 §1 — the
+        // nearest-tag-wins scan input, leaf first then ancestors outward).
+        for parent in &ancestors {
+            visited.insert(parent.clone());
+            match global.assets().get_by_id(parent).await {
+                Ok(a) => {
+                    visit_order.push(parent.clone());
+                    authz_tags.insert(parent.clone(), extract_authz_tags(&a));
+                }
                 Err(e) => {
-                    // FAIL-LOUD rider: an unresolvable chain edge is a
-                    // LOUD degradation, never a silent one.
+                    // FAIL-LOUD rider: an ancestor whose asset is
+                    // unfetchable still contributes its memberships; its
+                    // authz tags stay unresolved and the mode scan reads
+                    // what it has — never a silent parent.
                     degraded = true;
                     tracing::warn!(
-                        "chain-walk: chain-edge resolution failed for instance {} (degrading to leaf-local + resolved-so-far — FAIL-LOUD rider, never silently parentless): {}",
-                        node,
+                        "chain-walk: ancestor {} of instance {} unfetchable (authz tags unresolved — FAIL-LOUD rider): {}",
+                        parent,
+                        start_instance,
                         e
                     );
-                    continue;
-                }
-            };
-            let mut neighbor_ids: Vec<String> = Vec::new();
-            for r in relations
-                .iter()
-                .filter(|r| r.relation_type == RelationType::HasInstance)
-            {
-                let other = if r.from_asset_id == *node {
-                    &r.to_asset_id
-                } else if r.to_asset_id == *node {
-                    &r.from_asset_id
-                } else {
-                    continue;
-                };
-                if *other != *node && !visited.contains(other) && !neighbor_ids.contains(other) {
-                    neighbor_ids.push(other.clone());
                 }
             }
-            // The principal-asset guard + the type cross-check (the
-            // work-order legs, f2f4adb6): a neighbor typed `user` (tocpi's
-            // registry user assets carry the type=user tag) is the
-            // OWNERSHIP edge's principal end — never chain topology, never
-            // opened as an instance store. A neighbor carrying a type tag
-            // OUTSIDE the instance family is likewise not chain topology
-            // (the cross-check belt to the braces); a neighbor with NO type
-            // tag still traverses (the backward-compat form — untagged
-            // leaves exist).
-            const INSTANCE_FAMILY: [&str; 5] = ["workspace", "company", "thq", "payam", "instance"];
-            let mut parents: Vec<String> = Vec::new();
-            for n in &neighbor_ids {
-                match global.assets().get_by_id(n).await {
-                    Ok(a) => {
-                        let type_tag = a
-                            .tags
-                            .iter()
-                            .find(|t| t.category == "type")
-                            .map(|t| t.value.clone());
-                        match type_tag.as_deref() {
-                            Some("user") => {
-                                tracing::debug!(
-                                    "chain-walk: neighbor {} of instance {} is a principal asset (type=user) — ownership edge, not traversed",
-                                    n,
-                                    node
-                                );
-                            }
-                            Some(t) if !INSTANCE_FAMILY.contains(&t) => {
-                                degraded = true;
-                                tracing::warn!(
-                                    "chain-walk: neighbor {} of instance {} carries non-instance type '{}' — not chain topology, skipped loud",
-                                    n,
-                                    node,
-                                    t
-                                );
-                            }
-                            _ => {
-                                // Traversed chain node — capture its authz
-                                // tags off the SAME fetch (c8ad40e3 §1).
-                                if !authz_tags.contains_key(n) {
-                                    visit_order.push(n.clone());
-                                    authz_tags.insert(n.clone(), extract_authz_tags(&a));
-                                }
-                                parents.push(n.clone());
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        // Fail-closed on the guard itself: an unfetchable
-                        // neighbor is not traversed (degrade loud).
-                        degraded = true;
-                        tracing::warn!(
-                            "chain-walk: neighbor {} of instance {} unfetchable (skipped — FAIL-LOUD rider): {}",
-                            n,
-                            node,
-                            e
-                        );
-                    }
-                }
-            }
-            // The zero-parent warn (the work-order leg): the START node
-            // resolving to a REAL asset but yielding no chain edges is the
-            // inert-arm signature (a leaf the topology forgot) — LOUD once
-            // per (node, kind) per the WARN-ONCE TTL (1h — the bare warn
-            // here fired per cold walk and flooded the journal: 4,497 in
-            // the 2026-12-16 soak). The ROOT pseudo-instance (no asset
-            // row) stays silent — a root walk is legitimately edgeless.
-            if parents.is_empty() && depth == 0 && global.assets().get_by_id(node).await.is_ok() {
-                warn_once(
-                    node,
-                    "chain-walk-zero-parent",
-                    format!(
-                        "chain-walk: ZERO-PARENT walk for instance {} (sub {}) — the node exists but carries no has_instance edges in either direction; the chain is leaf-local (the inert-arm signature — check the workspace topology)",
-                        node, sub
-                    ),
-                );
-            }
-
-            // 2. The caller's memberships in EACH ancestor's store.
-            for parent in &parents {
-                visited.insert(parent.clone());
-                next.push(parent.clone());
-                match pool.get_services(Some(parent)).await {
-                    Ok(ancestor) => match ancestor.groups().memberships_for(sub).await {
-                        Ok(names) => aggregated.extend(names),
-                        Err(e) => {
-                            degraded = true;
-                            tracing::warn!(
-                                "chain-walk: ancestor-membership resolution failed in {} for sub {} (degrading — FAIL-LOUD rider): {}",
-                                parent,
-                                sub,
-                                e
-                            );
-                        }
-                    },
+            match pool.get_services(Some(parent)).await {
+                Ok(ancestor) => match ancestor.groups().memberships_for(sub).await {
+                    Ok(names) => aggregated.extend(names),
                     Err(e) => {
                         degraded = true;
                         tracing::warn!(
-                            "chain-walk: ancestor store {} unopenable for sub {} (degrading — FAIL-LOUD rider): {}",
+                            "chain-walk: ancestor-membership resolution failed in {} for sub {} (degrading — FAIL-LOUD rider): {}",
                             parent,
                             sub,
                             e
                         );
                     }
+                },
+                Err(e) => {
+                    degraded = true;
+                    tracing::warn!(
+                        "chain-walk: ancestor store {} unopenable for sub {} (degrading — FAIL-LOUD rider): {}",
+                        parent,
+                        sub,
+                        e
+                    );
                 }
             }
         }
-        frontier = next;
-        depth += 1;
+    } else {
+        // ★ THE FALLBACK — DIRECTION-SAFE BY CONSTRUCTION (Ruling AK's one
+        // condition): the tree does not know this store, and an edge alone
+        // cannot give a direction (both conventions exist in the data), so
+        // the fallback does NOT traverse — a both-ways read here IS the
+        // sibling descent's mechanism. The store is NAMED (warn-once) for
+        // the census: an unknown direction is an inability to look, never a
+        // guess both ways. The ROOT pseudo-instance (no asset row) stays
+        // silent — a root walk is legitimately edgeless; a tree-known root
+        // (parent None) never reaches this branch at all.
+        if start_is_real {
+            let family_edges = match global.relations().get_asset_relations(start_instance).await {
+                Ok(rels) => rels
+                    .iter()
+                    .filter(|r| r.relation_type == RelationType::HasInstance)
+                    .count(),
+                Err(_) => 0,
+            };
+            warn_once(
+                start_instance,
+                "chain-walk-fallback-ambiguous",
+                format!(
+                    "chain-walk: instance {} (sub {}) is NOT in the provisioning tree — its {} has_instance edge(s) cannot give a direction (both conventions exist in the data: tocpi PARENT→CHILD · the fixture CHILD→PARENT); the chain is leaf-local for it — NAMED for the census, never guessed both ways",
+                    start_instance, sub, family_edges
+                ),
+            );
+        }
     }
 
     aggregated.sort();

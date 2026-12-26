@@ -248,6 +248,9 @@ pub async fn list_group_members(
 
 /// Resolve a principal's group NAMES at read time (the Phase 1b surface —
 /// names, not IDs; the cedar evaluator merges these into effective_groups).
+/// CHAIN-RESOLVED (pdt v0.3.83): the names come from the request store AND
+/// every ANCESTOR store up the provisioning tree — the same chain the
+/// evaluator acts on — never from a sibling store.
 #[utoipa::path(
     get,
     path = "/api/groups/member/{member_id}",
@@ -263,6 +266,19 @@ pub async fn resolve_member_groups(
     tx: TenantState,
     Path(member_id): Path<String>,
 ) -> Result<Json<MemberGroupsResponse>> {
-    let groups = GroupService::memberships_for(tx.services(), &member_id).await?;
+    let mut groups = GroupService::memberships_for(tx.services(), &member_id).await?;
+    // ★ THE CHAIN (Ruling AK (a), ADD592): the resolve surface tells the
+    // truth the evaluator acts on — the SAME one walk the enforcement
+    // resolver runs (`chain_memberships`; never a second implementation).
+    // Pre-cure (v0.3.82 and earlier) this read ONE store: an ancestor-only
+    // cohort read `[]` at the leaf while the evaluator admitted its members
+    // — the #671 datum (kavosh's `kept 8 of 9` live leg, s546).
+    if let Some(instance_id) = tx.instance_id() {
+        let walk =
+            crate::cedar::enforcement::chain_memberships(&tx.pool, instance_id, &member_id).await;
+        groups.extend(walk.groups.iter().cloned());
+        groups.sort();
+        groups.dedup();
+    }
     Ok(Json(MemberGroupsResponse { member_id, groups }))
 }
