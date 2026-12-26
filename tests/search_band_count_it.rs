@@ -888,13 +888,17 @@ async fn admin_bypass_counts_the_whole_match_set_and_audits_once() {
 /// ★ THE PLAN PIN (the search_plan_pins_it law — the SHIPPED SQL, never a
 /// test-local copy): the aggregate touches the tags table ONLY through
 /// per-band index probes — three per row (status · asset_type ·
-/// workspace), each `SEARCH x USING INDEX idx_tags_asset_id` — plus the
-/// tag-filter EXISTS probe on the covering index; never a tags SCAN, and
-/// the assets walk is index-backed (never a bare `SCAN assets`). The
-/// assets access is deliberately NOT pinned to one index: an aggregate
+/// workspace), each `SEARCH x USING COVERING INDEX
+/// idx_tags_asset_id_category_value (asset_id=? AND category=?)` — plus
+/// the tag-filter EXISTS probe on the same covering index; never a tags
+/// SCAN, never a NON-covering band probe (`SEARCH x USING INDEX
+/// idx_tags_asset_id` — the table-reading form that made the v0.3.81
+/// aggregate 2.1–2.6× the materialized SELECT on the IO-bound production
+/// box), and the assets walk is index-backed (never a bare `SCAN assets`).
+/// The assets access is deliberately NOT pinned to one index: an aggregate
 /// that must touch every matching row may lawfully choose a different
 /// index than the ORDER BY walk — the INVARIANT is index-backed + bounded
-/// tag probes.
+/// tag probes + ZERO table reads from the band probes.
 #[tokio::test]
 async fn aggregate_plan_rides_the_tag_indexes() {
     let pool = migrated_pool().await;
@@ -961,12 +965,27 @@ fn assert_plan_invariants(plan: &str, shape: &str, band_probes: usize) {
         !plan.contains("SCAN assets") && !plan.contains("SCAN a |") && !plan.contains("SCAN a\n"),
         "{shape}: a bare assets SCAN is the O(store) worst case the pin names, plan: {plan}"
     );
-    let band = plan
-        .matches("SEARCH x USING INDEX idx_tags_asset_id (asset_id=?)")
+    // v0.3.82: the band probes are COVERING — zero table reads. The count is
+    // per program pass: EXPLAIN QUERY PLAN lists the SELECT-list subqueries
+    // twice for a GROUP BY query (the sorter-insert pass + the output pass),
+    // so a healthy plan reads ≥3 here (6 on SQLite 3.4x). The lower bound is
+    // the pin: one covering probe per band category in every pass listed.
+    let covering = plan
+        .matches("SEARCH x USING COVERING INDEX idx_tags_asset_id_category_value (asset_id=? AND category=?)")
         .count();
     assert!(
-        band >= band_probes,
-        "{shape}: the band-category probes must ride idx_tags_asset_id (found {band}, want ≥{band_probes}), plan: {plan}"
+        covering >= band_probes,
+        "{shape}: the band-category probes must ride the COVERING index idx_tags_asset_id_category_value (found {covering}, want ≥{band_probes}), plan: {plan}"
+    );
+    // The non-covering probe — `SEARCH x USING INDEX idx_tags_asset_id` (a
+    // table-row read per probe) — is the v0.3.81 production defect; its
+    // return is a finding, never a planner preference.
+    let non_covering = plan
+        .matches("SEARCH x USING INDEX idx_tags_asset_id (")
+        .count();
+    assert!(
+        non_covering == 0,
+        "{shape}: a NON-covering band probe (idx_tags_asset_id) reads the tags table per row — the IO-starved-box defect (found {non_covering}), plan: {plan}"
     );
 }
 

@@ -92,15 +92,37 @@ pub fn finish_search_order(sql: &mut String, with_limit: bool) {
     }
 }
 
-/// THE BAND-GROUP COUNT AGGREGATE's SQL (pdt v0.3.81) — the SHIPPED shape
-/// the plan pin asserts against (the search_plan_pins_it law: never a
-/// test-local copy). `SELECT created_by · the auth_context band columns ·
-/// each band category's FIRST-STORED tag value (lowest rowid — the
-/// hydrator's storage order) · the seat flag · COUNT(*)` over the SAME
-/// match set as the materialized total pass ([`build_search_where`] + the
-/// visibility prefilter), `GROUP BY` every selected input. Binding order
-/// = string order: the seat ids (SELECT list) → the fts text → the tag
-/// pairs → the prefilter's sub · keys · member-workspaces.
+/// THE BAND-GROUP COUNT AGGREGATE's SQL (pdt v0.3.81; the covering-index
+/// form v0.3.82) — the SHIPPED shape the plan pin asserts against (the
+/// search_plan_pins_it law: never a test-local copy). `SELECT created_by ·
+/// the auth_context band columns · each band category's FIRST-STORED tag
+/// value (lowest rowid — the hydrator's storage order) · the seat flag ·
+/// COUNT(*)` over the SAME match set as the materialized total pass
+/// ([`build_search_where`] + the visibility prefilter), `GROUP BY` every
+/// selected input. Binding order = string order: the seat ids (SELECT list)
+/// → the fts text → the tag pairs → the prefilter's sub · keys ·
+/// member-workspaces.
+///
+/// ★ THE THREE BAND PROBES ARE `INDEXED BY idx_tags_asset_id_category_value`
+/// — the COVERING index (asset_id, category, value) the tag filter's EXISTS
+/// probe already rides. The v0.3.81 shape left the probe's index to the
+/// planner, which chose `idx_tags_asset_id (asset_id)` to satisfy
+/// `ORDER BY x.rowid LIMIT 1` without a sort — at the price of a TABLE-ROW
+/// read per probe (the index does not carry `category`), three per matched
+/// row: on a page-cache-starved box (petit: 70 MB free · 749 MB swap · IO
+/// pressure 70–80%) those random reads made the aggregate ≈ 2.1–2.6× the
+/// materialized SELECT it replaced (the v0.3.81 live leg, 2026-12-26), the
+/// slow-statement connection-seconds rose 14.6 → 66–103 per minute against
+/// a 3-connection instance pool, and the acquire waits became request-level
+/// 500s. The covering index answers `(asset_id=? AND category=?)` from the
+/// index alone — one descent per probe, ZERO table reads; the rowid order
+/// within equal keys is no longer free (a per-probe temp B-tree over the
+/// asset's few tags of that category — trivial), and the FIRST-STORED law
+/// is unchanged (still the lowest rowid). The sign of the cure follows the
+/// bottleneck: on a cache-resident store the aggregate's win is the
+/// materialization it avoids; on an IO-bound one its cost is every page it
+/// touches — so the plan is pinned to the zero-table-read form, and the
+/// non-covering probe is named a defect, never a planner preference.
 #[doc(hidden)]
 pub fn build_search_band_groups_sql(
     fts: bool,
@@ -116,13 +138,23 @@ pub fn build_search_band_groups_sql(
             vec!["?"; seat_count].join(",")
         )
     };
+    // The covering index (asset_id, category, value) — migration 001. Named
+    // per probe so the plan cannot drift back to the table-reading form.
+    let probe = |category: &str| {
+        format!(
+            "(SELECT x.value FROM tags x INDEXED BY idx_tags_asset_id_category_value \
+             WHERE x.asset_id = a.id AND x.category = '{}' ORDER BY x.rowid LIMIT 1)",
+            category
+        )
+    };
     let mut sql = format!(
         "SELECT a.created_by, a.visibility, a.confidentiality, a.owner_groups, \
-         (SELECT x.value FROM tags x WHERE x.asset_id = a.id AND x.category = 'status' ORDER BY x.rowid LIMIT 1), \
-         (SELECT x.value FROM tags x WHERE x.asset_id = a.id AND x.category = 'asset_type' ORDER BY x.rowid LIMIT 1), \
-         (SELECT x.value FROM tags x WHERE x.asset_id = a.id AND x.category = 'workspace' ORDER BY x.rowid LIMIT 1), \
+         {}, {}, {}, \
          {seat_col}, COUNT(*) \
          FROM assets a{}",
+        probe("status"),
+        probe("asset_type"),
+        probe("workspace"),
         build_search_where(fts, tag_filter_count, SearchCursorKind::None)
     );
     if let Some(pf) = prefilter {
