@@ -1,0 +1,21 @@
+-- 006_tags_category_value_asset_id.sql
+-- THE TAG-DRIVING COVERING INDEX (pdt v0.3.84; nghr 24dbb1dd — Kavosh's
+-- finding: `GET /api/search/staleness` was O(store) BY PLAN).
+--
+-- The existing (category, value) index leads with the right columns for a
+-- selective tag seek but carries no `asset_id` — every matched tag row cost
+-- a TABLE read (13.3 s cold / 318 ms warm for the hot mailbox's two filters
+-- on petit's 225k-tag store, 2026-12-26). This index covers the semi-join
+-- the staleness aggregate's tag filters ride (`a.id IN (SELECT t.asset_id
+-- FROM tags t WHERE t.category = ? AND t.value = ?)`): the whole probe is
+-- answered from the index — 81 ms first / 60 ms warm on the same store, the
+-- same box. The aggregate's outer loop keeps the live-set covering index
+-- and probes the materialized id set in memory; the correlated per-row
+-- seeks (N_live × N_filters random descents) are gone.
+--
+-- Idempotent (IF NOT EXISTS): applied on every open like 001–004. The FIRST
+-- open of each store after the deploy builds the index once — on petit's
+-- hot store (225k tags) the build measured 1.3 s at idle IO class; under
+-- the boot cold set it is the 002_groups class (#674 Finding 1) — a
+-- one-time cost, named in the release brief.
+CREATE INDEX IF NOT EXISTS idx_tags_category_value_asset_id ON tags(category, value, asset_id);

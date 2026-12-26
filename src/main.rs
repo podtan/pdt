@@ -127,6 +127,16 @@ async fn main() -> anyhow::Result<()> {
                 .execute(&pool)
                 .await
                 .context("Failed to run owner-groups side-table migration (004)")?;
+            // 006: the tag-driving covering index the staleness aggregate's
+            // tag filters ride (nghr 24dbb1dd) — the repository's SQL names
+            // it with INDEXED BY, so a store opened without it fails loud
+            // on the first probe, never silently slow.
+            let tag_driving_sql =
+                include_str!("../migrations/sqlite/006_tags_category_value_asset_id.sql");
+            sqlx::raw_sql(tag_driving_sql)
+                .execute(&pool)
+                .await
+                .context("Failed to run tag-driving index migration (006)")?;
             pdt::repository::ensure_last_activity_at_column(&pool)
                 .await
                 .context("Failed to run activity-column migration (005)")?;

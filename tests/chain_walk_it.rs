@@ -98,6 +98,12 @@ async fn setup_sqlite() -> SqlitePool {
         .execute(&pool)
         .await
         .expect("failed to run owner-groups side-table migration (004)");
+    // 006: the staleness aggregate's tag filters name this index (v0.3.84).
+    let tag_driving_sql = include_str!("../migrations/sqlite/006_tags_category_value_asset_id.sql");
+    sqlx::raw_sql(tag_driving_sql)
+        .execute(&pool)
+        .await
+        .expect("failed to run tag-driving index migration (006)");
     pdt::repository::ensure_last_activity_at_column(&pool)
         .await
         .expect("failed to run activity-column migration (005)");

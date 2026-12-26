@@ -355,6 +355,15 @@ impl TenantPoolManager {
             .execute(&pool)
             .await
             .context("Failed to run instance owner-groups side-table migration (004)")?;
+        // 006: the tag-driving covering index (nghr 24dbb1dd) — the
+        // staleness aggregate's tag filters name it with INDEXED BY; a
+        // store opened without it fails loud on the first probe.
+        let tag_driving_sql =
+            include_str!("../migrations/sqlite/006_tags_category_value_asset_id.sql");
+        sqlx::raw_sql(tag_driving_sql)
+            .execute(&pool)
+            .await
+            .context("Failed to run instance tag-driving index migration (006)")?;
         crate::repository::ensure_last_activity_at_column(&pool)
             .await
             .context("Failed to run instance activity-column migration (005)")?;

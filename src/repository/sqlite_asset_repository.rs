@@ -164,6 +164,88 @@ pub fn build_search_band_groups_sql(
     sql
 }
 
+/// THE STALENESS AGGREGATE's SQL (pdt v0.3.84; nghr 24dbb1dd — Kavosh's
+/// finding: the route was O(store) BY PLAN) — the SHIPPED shape the plan
+/// pin asserts against (the search_plan_pins_it law: never a test-local
+/// copy). `SELECT COUNT(*), MAX(a.updated_at)` over the caller-visible
+/// conservative superset; the visibility prefilter appended when present.
+///
+/// ★ THE TAG FILTERS ARE A SEMI-JOIN FROM THE TAG-DRIVING COVERING INDEX
+/// (`a.id IN (SELECT t.asset_id FROM tags t INDEXED BY
+/// idx_tags_category_value_asset_id WHERE t.category = ? AND t.value = ?)`
+/// — migration 006), NOT the search WHERE's per-row EXISTS probe. The
+/// EXISTS form made `assets` the outer loop with ONE tags-index descent
+/// PER LIVE ROW PER FILTER: N_live × N_filters random seeks (≈98k on
+/// petit's hot store per probe) whatever the filter's selectivity — the
+/// route's 1.9–30 s tail under the box's IO pressure, and the consumer
+/// chain behind it (payam's census-reconcile self-check failing closed per
+/// mailbox). The IN form materializes each filter's id set ONCE from a
+/// sequential covering-index range (the hot mailbox's two filters: 13.3 s
+/// cold on the old non-covering index → 81 ms first / 60 ms warm with 006),
+/// keeps the live-set covering index as the outer loop, and tests each row
+/// against that set in memory. The matched rows' prefilter reads remain
+/// (the visibility contract's own cost — the aggregate's floor, measured
+/// 120–350 ms warm for the hot mailbox's 9.3k rows). The search page's
+/// EXISTS form is untouched: a bounded page stops the ordered walk early,
+/// so its probes ARE bounded — the unbounded aggregate is the form that
+/// needed the semi-join. Binding order is UNCHANGED from the EXISTS form
+/// (the fts text → the tag pairs → the prefilter's sub · keys ·
+/// member-workspaces): the clauses keep their WHERE positions.
+#[doc(hidden)]
+pub fn build_staleness_probe_sql(
+    fts: bool,
+    tag_filter_count: usize,
+    prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+) -> String {
+    let mut sql =
+        String::from("SELECT COUNT(*), MAX(a.updated_at) FROM assets a WHERE a.deleted_at IS NULL");
+    if fts {
+        sql.push_str(
+            " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
+        );
+    }
+    for _ in 0..tag_filter_count {
+        sql.push_str(
+            " AND a.id IN (SELECT t.asset_id FROM tags t INDEXED BY idx_tags_category_value_asset_id \
+             WHERE t.category = ? AND t.value = ?)",
+        );
+    }
+    if let Some(pf) = prefilter {
+        SqliteAssetRepository::push_visibility_prefilter(&mut sql, pf);
+    }
+    sql
+}
+
+/// The exclusive upper bound of a canonical-id prefix's BINARY range — the
+/// prefix with its LAST byte incremented (`…4751` → `…4752`; a trailing `9`
+/// → `:` and `f` → `g`, neither a character of a canonical id). Under
+/// BINARY comparison `[p, p⁺)` is EXACTLY the set of strings that begin
+/// with `p`: any such string agrees with `p⁺` on every byte but the last of
+/// `p`, where it carries that byte — smaller; any string differing earlier
+/// is below `p` or above `p⁺`. The probe always ends in an ASCII hex digit
+/// (`is_hex_prefix_shape` + the re-dash at 8/12/16/20 put the dashes
+/// BEFORE digits), so the increment never leaves ASCII.
+#[doc(hidden)]
+pub fn prefix_range_upper_bound(lower: &str) -> Option<String> {
+    let mut upper = lower.to_string();
+    let last = upper.pop()?;
+    upper.push((last as u8 + 1) as char);
+    Some(upper)
+}
+
+/// The hex-prefix read lane's SQL (pdt v0.3.84) — the SHIPPED shape the
+/// plan pin asserts against (never a test-local copy): the BINARY id range
+/// is the INNER query (its only indexable predicate → the primary key's
+/// covering range), each candidate is sought by id in the outer loop, the
+/// row read once, the LIMIT bounding the walk. See `get_by_id_prefix`.
+#[doc(hidden)]
+pub fn build_prefix_range_sql() -> &'static str {
+    "SELECT a.id, a.title, a.content, a.created_at, a.updated_at, a.last_activity_at, a.created_by, a.updated_by, a.deleted_at, a.visibility, a.confidentiality, a.owner_groups
+     FROM (SELECT id FROM assets WHERE id >= ? AND id < ?) s
+     CROSS JOIN assets a ON a.id = s.id
+     WHERE a.deleted_at IS NULL ORDER BY a.id LIMIT 51"
+}
+
 impl SqliteAssetRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
@@ -570,22 +652,48 @@ impl AssetRepository for SqliteAssetRepository {
         self.hydrate_asset(&row).await
     }
 
+    /// The hex-prefix read lane (issue e9478d91's unique-prefix resolution;
+    /// the service re-dashes and shape-guards the probe before this). pdt
+    /// v0.3.84 (nghr 24dbb1dd, the sibling datum): a BINARY RANGE on the
+    /// canonical stored form, isolated in a driving subquery — NOT a LIKE
+    /// pattern. `id LIKE 'p%'` cannot be served by the id index (LIKE is
+    /// case-insensitive by default, so the planner's only indexed path was
+    /// a covering-index walk of the WHOLE live set with a LIKE test per row:
+    /// 4,886 ms for one 8-hex prefix on petit's hot store, against 11–55 ms
+    /// for a full-id seek in the same minute). The naive `id >= p AND id <
+    /// p⁺` is hijacked the same way — the planner prefers an index-only
+    /// live-set scan whenever `deleted_at` sits in the WHERE — so the range
+    /// is the INNER query (its only indexable predicate is the id range →
+    /// the primary key's covering range) and the outer loop seeks each
+    /// candidate by id, reading the row once, stopping at the LIMIT.
+    /// Case: the caller's input is normalized to the canonical lowercase
+    /// form (the LIKE's case-insensitivity was the contract; the stored ids
+    /// are lowercase — the full-id seek already compares BINARY after the
+    /// same normalization, and the live census of 2026-12-26 found 0
+    /// uppercase-stored ids). An empty probe keeps the LIKE form's answer
+    /// (every live row, the same cap) — the service never sends one.
     async fn get_by_id_prefix(&self, prefix: &str) -> Result<Vec<Asset>> {
-        // Escape LIKE wildcards so a caller-supplied % or _ stays literal —
-        // a bare "%" must never become a full-table scan.
-        let escaped = prefix
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("{}%", escaped);
-        let rows = sqlx::query_as::<_, AssetRow>(
-            "SELECT id, title, content, created_at, updated_at, last_activity_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups
-             FROM assets WHERE id LIKE ? ESCAPE '\\' AND deleted_at IS NULL ORDER BY id LIMIT 51",
-        )
-        .bind(pattern)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| ApiError::GenericDatabase(e.to_string()))?;
+        let lower = prefix.to_ascii_lowercase();
+        // An empty prefix matched EVERY id under the LIKE form (`LIKE '%'`);
+        // the service's shape guard never sends one, but the repository
+        // method's answer must not move by accident — the unbounded walk
+        // (id order, the same cap) is that same answer.
+        let Some(upper) = prefix_range_upper_bound(&lower) else {
+            let rows = sqlx::query_as::<_, AssetRow>(
+                "SELECT id, title, content, created_at, updated_at, last_activity_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups
+                 FROM assets WHERE deleted_at IS NULL ORDER BY id LIMIT 51",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| ApiError::GenericDatabase(e.to_string()))?;
+            return self.hydrate_assets(rows).await;
+        };
+        let rows = sqlx::query_as::<_, AssetRow>(build_prefix_range_sql())
+            .bind(&lower)
+            .bind(&upper)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| ApiError::GenericDatabase(e.to_string()))?;
 
         self.hydrate_assets(rows).await
     }
@@ -1350,29 +1458,16 @@ impl AssetRepository for SqliteAssetRepository {
         tag_filters: &[(String, String)],
         prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
     ) -> Result<crate::models::StalenessProbe> {
-        let mut query_str = String::from(
-            "SELECT COUNT(*), MAX(a.updated_at) FROM assets a WHERE a.deleted_at IS NULL",
-        );
-
         let fts_query: Option<String> = query
             .filter(|q| !q.is_empty())
             .map(build_fts_match_query)
             .filter(|q| !q.is_empty());
-        if fts_query.is_some() {
-            query_str.push_str(
-                " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
-            );
-        }
-
-        for _ in tag_filters.iter() {
-            query_str.push_str(
-                " AND EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id AND t.category = ? AND t.value = ?)",
-            );
-        }
-
-        if let Some(pf) = prefilter {
-            Self::push_visibility_prefilter(&mut query_str, pf);
-        }
+        // v0.3.84 (nghr 24dbb1dd): the ONE builder the plan pin asserts
+        // against — the tag filters ride the tag-driving covering index
+        // (migration 006) as a semi-join; the bindings below keep the
+        // clause order (fts → tag pairs → prefilter).
+        let query_str =
+            build_staleness_probe_sql(fts_query.is_some(), tag_filters.len(), prefilter);
 
         // Hoisted so the bound borrow outlives the query (the keys JSON
         // must live as long as the bound statement).

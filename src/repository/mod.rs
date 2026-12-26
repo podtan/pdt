@@ -35,7 +35,8 @@ mod sqlite_relation_repository;
 pub use sqlite_asset_repository::ensure_last_activity_at_column;
 pub use sqlite_asset_repository::SqliteAssetRepository;
 pub use sqlite_asset_repository::{
-    build_search_band_groups_sql, build_search_filter_sql, build_search_where, finish_search_order,
+    build_prefix_range_sql, build_search_band_groups_sql, build_search_filter_sql,
+    build_search_where, build_staleness_probe_sql, finish_search_order, prefix_range_upper_bound,
     SearchCursorKind,
 };
 pub use sqlite_audit_repository::SqliteAuditRepository;
