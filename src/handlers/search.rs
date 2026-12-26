@@ -262,19 +262,58 @@ pub async fn search(
     //    position (the SQL window end — following it continues the walk
     //    without gaps or duplicates; a denied-row stretch longer than the
     //    cap simply spans requests).
+    // v0.3.81 — THE TOTAL PASS'S COUNT FORM: the band-group aggregate
+    // first (ONE query over the match set grouped by the Cedar-entity
+    // inputs, one verdict per band, the allowed groups summed — no
+    // match-set materialization, no tag hydration; the #670 read-path
+    // analysis: the materialized pass WAS the O(store) slow-statement
+    // family on the 48k-row message store). A backend without the
+    // lane answers None → the materialized pass (today's shape) — the
+    // two forms are pinned EQUIVALENT on the sqlite backend.
     let total: Option<u64> = if params.total {
-        let all_matched = SearchService::search_authz_rows_prefiltered(
+        let prefilter = crate::cedar::enforcement::visibility_prefilter(&claims, &resolved);
+        let groups = SearchService::search_band_groups_prefiltered(
             tx.services(),
             params.q.as_deref(),
             tag_filters.clone(),
-            crate::cedar::enforcement::visibility_prefilter(&claims, &resolved).as_ref(),
+            prefilter.as_ref(),
+            &resolved.seat_workspaces,
         )
         .await?;
-        Some(
-            filter_visible(&tx, &claims, &resolved, all_matched)
-                .await?
-                .len() as u64,
-        )
+        match groups {
+            Some(groups) => {
+                if let Some(authorizer) = tx.authorizer() {
+                    Some(
+                        crate::cedar::enforcement::count_visible_by_band_resolved(
+                            tx.services(),
+                            authorizer,
+                            &claims,
+                            &resolved,
+                            tx.instance_id(),
+                            "View",
+                            groups,
+                        )
+                        .await?,
+                    )
+                } else {
+                    Some(groups.iter().map(|g| g.count).sum())
+                }
+            }
+            None => {
+                let all_matched = SearchService::search_authz_rows_prefiltered(
+                    tx.services(),
+                    params.q.as_deref(),
+                    tag_filters.clone(),
+                    prefilter.as_ref(),
+                )
+                .await?;
+                Some(
+                    filter_visible(&tx, &claims, &resolved, all_matched)
+                        .await?
+                        .len() as u64,
+                )
+            }
+        }
     } else {
         // total=false (114616ac): the O(matched) pass does not run at all.
         None

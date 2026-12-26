@@ -6,8 +6,8 @@
 use crate::error::Result;
 use crate::models::{
     AddTagRequest, Asset, AuditAction, AuditEntry, AuthContext, Collection, CreateAssetRequest,
-    CreateCollectionRequest, CreateRelationRequest, Relation, SearchIndexDrift, StalenessProbe,
-    UpdateAssetRequest, UpdateCollectionRequest,
+    CreateCollectionRequest, CreateRelationRequest, Relation, SearchBandGroup, SearchIndexDrift,
+    StalenessProbe, UpdateAssetRequest, UpdateCollectionRequest,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -152,6 +152,28 @@ pub trait AssetRepository: Send + Sync {
     ) -> Result<Vec<Asset>> {
         let _ = prefilter;
         self.search_authz_rows(query, tag_filters).await
+    }
+
+    /// THE SEARCH TOTAL PASS'S COUNT FORM (pdt v0.3.81): the same match
+    /// set as `search_authz_rows_prefiltered` (the same filter + the same
+    /// visibility prefilter) returned as ONE band-group aggregate — per
+    /// distinct Cedar-entity input tuple, the row count — so the caller
+    /// evaluates Cedar once per band and sums, instead of materializing
+    /// the whole match set (the O(store) read-path class on the message
+    /// store). `seat_workspaces` folds the per-asset seat OR into the
+    /// group key. `None` = this backend has no band-count lane; the caller
+    /// falls back to the materialized pass (byte-identical total — the
+    /// two forms are pinned equivalent on the SQLite backend). Default:
+    /// `None` (the SQLite override implements the aggregate).
+    async fn search_band_groups_prefiltered(
+        &self,
+        query: Option<&str>,
+        tag_filters: Vec<(String, String)>,
+        prefilter: Option<&VisibilityPrefilter>,
+        seat_workspaces: &[String],
+    ) -> Result<Option<Vec<SearchBandGroup>>> {
+        let _ = (query, tag_filters, prefilter, seat_workspaces);
+        Ok(None)
     }
 
     /// Count assets matching the search filter (text query + tag filters) —

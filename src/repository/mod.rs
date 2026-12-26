@@ -34,7 +34,10 @@ mod sqlite_relation_repository;
 /// at every sqlite pool site right after the 004 block.
 pub use sqlite_asset_repository::ensure_last_activity_at_column;
 pub use sqlite_asset_repository::SqliteAssetRepository;
-pub use sqlite_asset_repository::{build_search_filter_sql, finish_search_order, SearchCursorKind};
+pub use sqlite_asset_repository::{
+    build_search_band_groups_sql, build_search_filter_sql, build_search_where, finish_search_order,
+    SearchCursorKind,
+};
 pub use sqlite_audit_repository::SqliteAuditRepository;
 pub use sqlite_collection_repository::SqliteCollectionRepository;
 pub use sqlite_group_repository::SqliteGroupRepository;

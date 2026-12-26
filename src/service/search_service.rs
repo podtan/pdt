@@ -80,6 +80,23 @@ impl SearchService {
             .await
     }
 
+    /// `search_authz_rows_prefiltered`'s COUNT form (pdt v0.3.81): the
+    /// same match set as ONE band-group aggregate — the handler evaluates
+    /// Cedar once per band and sums (no match-set materialization).
+    /// `None` = no band-count lane on this backend → the materialized pass.
+    pub async fn search_band_groups_prefiltered(
+        services: &Services,
+        query: Option<&str>,
+        tag_filters: Vec<(String, String)>,
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+        seat_workspaces: &[String],
+    ) -> Result<Option<Vec<crate::models::SearchBandGroup>>> {
+        services
+            .assets()
+            .search_band_groups_prefiltered(query, tag_filters, prefilter, seat_workspaces)
+            .await
+    }
+
     /// One-query staleness aggregate (LEG 2 rider — payam contract §C.2):
     /// MAX(updated_at) + COUNT over the caller-visible conservative
     /// superset matching the filter. One aggregate query — no walk, no

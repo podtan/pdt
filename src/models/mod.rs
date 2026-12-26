@@ -13,9 +13,9 @@ mod tag;
 
 pub use access::{AccessGrant, AccessViewer, AssetAccessReport, UnenumerableGrant};
 pub use asset::{
-    generate_snippet, AdoptAssetRequest, Asset, CreateAssetRequest, MergeMetadataRequest,
-    SearchIndexDrift, SearchResult, StalenessProbe, TagSummary, UpdateAssetRequest,
-    UpdateAuthContextRequest,
+    auth_context_from_band_columns, generate_snippet, AdoptAssetRequest, Asset, CreateAssetRequest,
+    MergeMetadataRequest, SearchBandGroup, SearchIndexDrift, SearchResult, StalenessProbe,
+    TagSummary, UpdateAssetRequest, UpdateAuthContextRequest,
 };
 pub use audit::{AuditAction, AuditEntry};
 pub use auth_context::{AuthContext, WorkspaceDefaultBand};

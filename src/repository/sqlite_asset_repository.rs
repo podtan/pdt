@@ -28,24 +28,16 @@ pub enum SearchCursorKind {
     IdOnly,
 }
 
-/// The shared search FILTER-clause builder — ONE source of truth for the
-/// WHERE shape across `search`, `search_compact`, `search_authz_rows`, and
-/// `search_authz_rows_prefiltered`, and the surface the plan-pin IT
-/// asserts against (issue 114616ac pin (a): the EXPLAIN regression pins
-/// must exercise the SHIPPED SQL, never a test-local copy that can drift).
-/// Emits: `SELECT {select_list} FROM assets a WHERE a.deleted_at IS NULL`
-/// + the FTS subquery (when `fts`) + one covering tag-EXISTS probe per
-/// tag filter + the cursor clause (when present). Callers append the
-/// prefilter (prefiltered pass only) via `push_visibility_prefilter`, then
-/// the ORDER/LIMIT tail via [`finish_search_order`].
+/// The shared search WHERE clause — ONE source of truth for the filter
+/// shape across `search`, `search_compact`, `search_authz_rows`,
+/// `search_authz_rows_prefiltered`, AND the band-group COUNT aggregate
+/// (`search_band_groups_prefiltered`, v0.3.81 — the count and the page
+/// read the SAME match set by construction). Emits ` WHERE
+/// a.deleted_at IS NULL` + the FTS subquery (when `fts`) + one covering
+/// tag-EXISTS probe per tag filter + the cursor clause (when present).
 #[doc(hidden)]
-pub fn build_search_filter_sql(
-    select_list: &str,
-    fts: bool,
-    tag_filter_count: usize,
-    cursor: SearchCursorKind,
-) -> String {
-    let mut sql = format!("SELECT {select_list} FROM assets a WHERE a.deleted_at IS NULL");
+pub fn build_search_where(fts: bool, tag_filter_count: usize, cursor: SearchCursorKind) -> String {
+    let mut sql = String::from(" WHERE a.deleted_at IS NULL");
     if fts {
         sql.push_str(
             " AND a.rowid IN (SELECT assets_fts.rowid FROM assets_fts WHERE assets_fts MATCH ?)",
@@ -66,6 +58,28 @@ pub fn build_search_filter_sql(
     sql
 }
 
+/// The shared search FILTER-clause builder — ONE source of truth for the
+/// WHERE shape across `search`, `search_compact`, `search_authz_rows`, and
+/// `search_authz_rows_prefiltered`, and the surface the plan-pin IT
+/// asserts against (issue 114616ac pin (a): the EXPLAIN regression pins
+/// must exercise the SHIPPED SQL, never a test-local copy that can drift).
+/// Emits: `SELECT {select_list} FROM assets a` + [`build_search_where`]
+/// (the WHERE shape, shared with the band-group COUNT aggregate).
+/// Callers append the prefilter (prefiltered pass only) via
+/// `push_visibility_prefilter`, then the ORDER/LIMIT tail via
+/// [`finish_search_order`].
+#[doc(hidden)]
+pub fn build_search_filter_sql(
+    select_list: &str,
+    fts: bool,
+    tag_filter_count: usize,
+    cursor: SearchCursorKind,
+) -> String {
+    let mut sql = format!("SELECT {select_list} FROM assets a");
+    sql.push_str(&build_search_where(fts, tag_filter_count, cursor));
+    sql
+}
+
 /// The shared search ORDER/LIMIT tail — the ordered-index walk shape the
 /// plan pins assert (idx_assets_deleted_updated_id serves the sort; the
 /// LIMIT bounds the walk). `with_limit=false` is the total-pass shape
@@ -76,6 +90,46 @@ pub fn finish_search_order(sql: &mut String, with_limit: bool) {
     if with_limit {
         sql.push_str(" LIMIT ?");
     }
+}
+
+/// THE BAND-GROUP COUNT AGGREGATE's SQL (pdt v0.3.81) — the SHIPPED shape
+/// the plan pin asserts against (the search_plan_pins_it law: never a
+/// test-local copy). `SELECT created_by · the auth_context band columns ·
+/// each band category's FIRST-STORED tag value (lowest rowid — the
+/// hydrator's storage order) · the seat flag · COUNT(*)` over the SAME
+/// match set as the materialized total pass ([`build_search_where`] + the
+/// visibility prefilter), `GROUP BY` every selected input. Binding order
+/// = string order: the seat ids (SELECT list) → the fts text → the tag
+/// pairs → the prefilter's sub · keys · member-workspaces.
+#[doc(hidden)]
+pub fn build_search_band_groups_sql(
+    fts: bool,
+    tag_filter_count: usize,
+    prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+    seat_count: usize,
+) -> String {
+    let seat_col = if seat_count == 0 {
+        "0".to_string()
+    } else {
+        format!(
+            "CASE WHEN a.id IN ({}) THEN 1 ELSE 0 END",
+            vec!["?"; seat_count].join(",")
+        )
+    };
+    let mut sql = format!(
+        "SELECT a.created_by, a.visibility, a.confidentiality, a.owner_groups, \
+         (SELECT x.value FROM tags x WHERE x.asset_id = a.id AND x.category = 'status' ORDER BY x.rowid LIMIT 1), \
+         (SELECT x.value FROM tags x WHERE x.asset_id = a.id AND x.category = 'asset_type' ORDER BY x.rowid LIMIT 1), \
+         (SELECT x.value FROM tags x WHERE x.asset_id = a.id AND x.category = 'workspace' ORDER BY x.rowid LIMIT 1), \
+         {seat_col}, COUNT(*) \
+         FROM assets a{}",
+        build_search_where(fts, tag_filter_count, SearchCursorKind::None)
+    );
+    if let Some(pf) = prefilter {
+        SqliteAssetRepository::push_visibility_prefilter(&mut sql, pf);
+    }
+    sql.push_str(" GROUP BY 1, 2, 3, 4, 5, 6, 7, 8");
+    sql
 }
 
 impl SqliteAssetRepository {
@@ -148,9 +202,19 @@ impl SqliteAssetRepository {
         // holders (binding: the member-workspaces JSON — LAST, after the
         // keys-JSON binding; the arm is appended only when the set is
         // non-empty so the binding count always matches the clause).
+        // v0.3.81 — THE PER-ASSET SEAT ARM (80bf2bf1) joins it: the seat
+        // workspace's OWN row (a.id ∈ the seat set) is View-permitted to a
+        // seat holder through the member flag (the ROOT-store case — the
+        // team permit with workspace_member=true), so the SQL pass must
+        // keep it too; without this arm the workspace row was openable by
+        // id yet ABSENT from every listing/search and from the total for a
+        // plain seat holder (found by the band-count equivalence pin). The
+        // SAME member-workspaces JSON binds TWICE (the id arm, then the
+        // tag arm) — conservative: the superset only grows.
         if !_prefilter.member_workspaces.is_empty() {
             query_str.push_str(
-                " OR EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id \
+                " OR a.id IN (SELECT value FROM json_each(?)) \
+                 OR EXISTS (SELECT 1 FROM tags t WHERE t.asset_id = a.id \
                  AND t.category = 'workspace' \
                  AND t.value IN (SELECT value FROM json_each(?)))",
             );
@@ -160,8 +224,10 @@ impl SqliteAssetRepository {
 
     /// The ADD556 member-workspaces binding — the JSON array form of the
     /// seat set, `None` when empty (the clause arm is absent then; the
-    /// binding count must always match the clause). Shared by the three
+    /// binding count must always match the clause). Shared by the
     /// prefiltered passes so the binding order stays clause-locked.
+    /// v0.3.81: the arm binds the JSON TWICE (the per-asset seat-id arm,
+    /// then the workspace-tag arm) — every caller binds it `.bind(mw).bind(mw)`.
     #[doc(hidden)]
     pub fn member_workspaces_binding(
         pf: &crate::repository::traits::VisibilityPrefilter,
@@ -284,6 +350,18 @@ impl SqliteAssetRepository {
     /// full-match-set size (the post-filter total pass runs it over every
     /// match, store-sized for a q-less search — issue 00318672). One chunked
     /// `IN` query per 500 assets keeps it O(store/500) round-trips.
+    /// v0.3.81 — TWO CURES, found by the band-count equivalence pin:
+    /// (1) the chunk ids are now BOUND. Since 00318672 the `IN (?,?,…)`
+    /// list was built from `ids` but never bound — every placeholder read
+    /// as NULL, the query matched NOTHING, and every total-pass asset was
+    /// hydrated TAG-LESS (the honest total held only while no View verdict
+    /// read a tag; since ADD556's workspace-share arm a seat holder's total
+    /// undercounted the shared children the page itself served).
+    /// (2) the tag order is EXPLICIT storage order (`asset_id, rowid`) —
+    /// the band-group COUNT aggregate picks each band category's
+    /// FIRST-STORED value by the same rule (lowest rowid), so a row with
+    /// duplicate band-category tags builds the same Cedar entity on both
+    /// paths regardless of which tags index the planner chooses.
     async fn hydrate_compact_assets_batched(
         &self,
         rows: Vec<AssetCompactRow>,
@@ -293,13 +371,15 @@ impl SqliteAssetRepository {
         for chunk in rows.chunks(CHUNK) {
             let ids: Vec<&str> = chunk.iter().map(|r| r.id.as_str()).collect();
             let placeholders = vec!["?"; ids.len()].join(",");
-            let tag_rows: Vec<(String, String, String, String, String, String)> =
-                sqlx::query_as(&format!(
-                    "SELECT asset_id, id, category, value, added_by, added_at \
-                     FROM tags WHERE asset_id IN ({placeholders})"
-                ))
-                .fetch_all(&self.pool)
-                .await?;
+            let sql = format!(
+                "SELECT asset_id, id, category, value, added_by, added_at \
+                 FROM tags WHERE asset_id IN ({placeholders}) ORDER BY asset_id, rowid"
+            );
+            let mut q = sqlx::query_as::<_, (String, String, String, String, String, String)>(&sql);
+            for id in &ids {
+                q = q.bind(*id);
+            }
+            let tag_rows = q.fetch_all(&self.pool).await?;
             for tr in tag_rows {
                 tags_by_asset.entry(tr.0).or_default().push(Tag {
                     id: tr.1,
@@ -328,22 +408,13 @@ fn compact_row_to_asset(row: &AssetCompactRow, tags: Vec<Tag>) -> Asset {
     // has no metadata field).
     let metadata: HashMap<String, serde_json::Value> = HashMap::new();
 
-    let auth_context = if row.visibility.is_some()
-        || row.confidentiality.is_some()
-        || row.owner_groups.is_some()
-    {
-        Some(AuthContext {
-            visibility: row.visibility.clone().unwrap_or_default(),
-            owner_groups: row
-                .owner_groups
-                .as_ref()
-                .and_then(|g| serde_json::from_str(g).ok())
-                .unwrap_or_default(),
-            confidentiality: row.confidentiality.clone().unwrap_or_default(),
-        })
-    } else {
-        None
-    };
+    // The band columns → auth_context (the ONE reconstruction site —
+    // shared with the band-group representative, v0.3.81).
+    let auth_context = crate::models::auth_context_from_band_columns(
+        row.visibility.clone(),
+        row.confidentiality.clone(),
+        row.owner_groups.clone(),
+    );
 
     Asset {
         id: row.id.clone(),
@@ -976,11 +1047,131 @@ impl AssetRepository for SqliteAssetRepository {
         }
         q = q.bind(&pf.sub).bind(&keys_json);
         if let Some(mw) = &member_ws_json {
-            q = q.bind(mw);
+            // v0.3.81: bound TWICE — the per-asset seat-id arm, then the
+            // workspace-tag arm (the clause's two json_each sites).
+            q = q.bind(mw).bind(mw);
         }
 
         let rows = q.fetch_all(&self.pool).await?;
         self.hydrate_compact_assets_batched(rows).await
+    }
+
+    /// THE SEARCH TOTAL PASS'S COUNT FORM (pdt v0.3.81 — the O(store)
+    /// read-path cure; the #670 analysis: on the 48k-row payam namespace
+    /// leaf the total pass materialized every match and hydrated every
+    /// tag row into memory on a 966 MB / 1-core box — to produce a
+    /// COUNT). ONE aggregate: the match set grouped in SQL by the FULL
+    /// Cedar-entity input tuple — `created_by` · the auth_context band
+    /// columns · each band category's FIRST-STORED tag value (lowest
+    /// rowid — the hydrator's storage order, explicit on both paths since
+    /// v0.3.81) · the per-asset SEAT flag — with the row count per group.
+    /// The WHERE shape is [`build_search_where`] + the SAME visibility
+    /// prefilter the materialized pass applies, so the count and the page
+    /// read the SAME match set by construction; the caller evaluates Cedar
+    /// ONCE per distinct (band, member-flag) and sums the allowed groups
+    /// — EXACT by the honest-total law (00318672), never a materialized
+    /// walk. THE COUNT-ONLY TAG PROJECTION: exactly the three band
+    /// categories are probed (one covering-index probe each); nothing
+    /// else of the store's tag rows is read. `seat_workspaces` joins the
+    /// group key only when non-empty (the member flag is constant
+    /// otherwise). Some(..) on this backend — the trait default's `None`
+    /// keeps the materialized pass for a backend without this lane.
+    async fn search_band_groups_prefiltered(
+        &self,
+        query: Option<&str>,
+        tag_filters: Vec<(String, String)>,
+        prefilter: Option<&crate::repository::traits::VisibilityPrefilter>,
+        seat_workspaces: &[String],
+    ) -> Result<Option<Vec<crate::models::SearchBandGroup>>> {
+        let fts_query: Option<String> = query
+            .filter(|q| !q.is_empty())
+            .map(build_fts_match_query)
+            .filter(|q| !q.is_empty());
+
+        let query_str = build_search_band_groups_sql(
+            fts_query.is_some(),
+            tag_filters.len(),
+            prefilter,
+            seat_workspaces.len(),
+        );
+
+        // Hoisted so the bound JSON outlives the query (the same form as
+        // the staleness probe).
+        let keys_json: Option<String> =
+            match prefilter {
+                Some(pf) => Some(serde_json::to_string(&pf.keys).map_err(|e| {
+                    crate::error::ApiError::Internal(format!("prefilter keys: {e}"))
+                })?),
+                None => None,
+            };
+        let member_ws_json: Option<String> = match prefilter {
+            Some(pf) => Self::member_workspaces_binding(pf)?,
+            None => None,
+        };
+
+        // Bind in STRING order: the seat CASE sits in the SELECT list
+        // (before the WHERE), then the WHERE binds (fts → tag pairs →
+        // the prefilter's sub · keys · member-workspaces).
+        let mut q = sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                i64,
+                i64,
+            ),
+        >(&query_str);
+        for seat in seat_workspaces {
+            q = q.bind(seat);
+        }
+        if let Some(q_text) = &fts_query {
+            q = q.bind(q_text);
+        }
+        for (category, value) in &tag_filters {
+            q = q.bind(category).bind(value);
+        }
+        if let (Some(pf), Some(keys)) = (prefilter, keys_json.as_deref()) {
+            q = q.bind(&pf.sub).bind(keys);
+            if let Some(mw) = &member_ws_json {
+                // v0.3.81: bound TWICE — the per-asset seat-id arm, then
+                // the workspace-tag arm (the clause's two json_each sites).
+                q = q.bind(mw).bind(mw);
+            }
+        }
+
+        let rows = q.fetch_all(&self.pool).await?;
+        Ok(Some(
+            rows.into_iter()
+                .map(
+                    |(
+                        created_by,
+                        visibility,
+                        confidentiality,
+                        owner_groups,
+                        status,
+                        asset_type,
+                        workspace,
+                        seat,
+                        count,
+                    )| crate::models::SearchBandGroup {
+                        created_by,
+                        visibility,
+                        confidentiality,
+                        owner_groups,
+                        status,
+                        asset_type,
+                        workspace,
+                        seat: seat != 0,
+                        count: count.max(0) as u64,
+                    },
+                )
+                .collect(),
+        ))
     }
 
     /// Count assets matching the search filter — the true total for
@@ -1113,7 +1304,9 @@ impl AssetRepository for SqliteAssetRepository {
         }
         q = q.bind(&pf.sub).bind(&keys_json);
         if let Some(mw) = &member_ws_json {
-            q = q.bind(mw);
+            // v0.3.81: bound TWICE — the per-asset seat-id arm, then the
+            // workspace-tag arm (the clause's two json_each sites).
+            q = q.bind(mw).bind(mw);
         }
         let rows = q.fetch_all(&self.pool).await?;
         self.hydrate_compact_assets_batched(rows).await
@@ -1173,7 +1366,9 @@ impl AssetRepository for SqliteAssetRepository {
         if let (Some(pf), Some(keys)) = (prefilter, keys_json.as_deref()) {
             q = q.bind(&pf.sub).bind(keys);
             if let Some(mw) = &member_ws_json {
-                q = q.bind(mw);
+                // v0.3.81: bound TWICE — the per-asset seat-id arm, then
+                // the workspace-tag arm (the clause's two json_each sites).
+                q = q.bind(mw).bind(mw);
             }
         }
 

@@ -1714,6 +1714,49 @@ pub fn filter_by_permission_batched(
     filter_by_permission_batched_member(authorizer, claims, pdt_groups, false, &[], action, assets)
 }
 
+/// The verdict for ONE (band, member-flag) pair — evaluated on first
+/// sight and memoized under the band key; an evaluation error DENIES the
+/// band (the fail-closed outcome the per-row filter applies per asset).
+/// THE ONE EVALUATION SITE shared by the batched row filter and the
+/// band-group COUNT path (v0.3.81) — the two cannot drift in what they
+/// ask Cedar or how they key the answer.
+fn band_verdict(
+    verdicts: &mut std::collections::HashMap<String, bool>,
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    pdt_groups: &[String],
+    seat_workspaces: &[String],
+    action: &str,
+    asset: &Asset,
+    member_flag: bool,
+) -> bool {
+    let key = format!("{}#{}", cedar_band_key(asset), member_flag);
+    if let Some(v) = verdicts.get(&key) {
+        return *v;
+    }
+    let verdict = match evaluate_permission_member(
+        authorizer,
+        claims,
+        pdt_groups,
+        member_flag,
+        seat_workspaces,
+        action,
+        asset,
+    ) {
+        Ok(allowed) => allowed,
+        Err(e) => {
+            tracing::warn!(
+                "Cedar evaluation error for band (representative asset {}): {}, denying access",
+                asset.id,
+                e
+            );
+            false
+        }
+    };
+    verdicts.insert(key, verdict);
+    verdict
+}
+
 /// `filter_by_permission_batched` with the LEG 3 workspace-member flag —
 /// the resolved production paths pass `resolved.workspace_member`; the
 /// bare wrapper pins the pre-LEG 3 semantics (false).
@@ -1739,30 +1782,16 @@ pub fn filter_by_permission_batched_member(
             continue;
         }
         let member_flag = workspace_member || seat_workspaces.iter().any(|w| w == &asset.id);
-        let key = format!("{}#{}", cedar_band_key(asset), member_flag);
-        if verdicts.contains_key(&key) {
-            continue;
-        }
-        let verdict = match evaluate_permission_member(
+        band_verdict(
+            &mut verdicts,
             authorizer,
             claims,
             pdt_groups,
-            member_flag,
             seat_workspaces,
             action,
             asset,
-        ) {
-            Ok(allowed) => allowed,
-            Err(e) => {
-                tracing::warn!(
-                    "Cedar evaluation error for band (representative asset {}): {}, denying access",
-                    asset.id,
-                    e
-                );
-                false
-            }
-        };
-        verdicts.insert(key, verdict);
+            member_flag,
+        );
     }
 
     assets
@@ -1785,6 +1814,84 @@ pub fn filter_by_permission_batched_member(
             allowed
         })
         .collect()
+}
+
+/// THE TOTAL PASS'S COUNT FORM (pdt v0.3.81 — the O(store) read-path
+/// cure): the visible total over a band-group aggregate, with the SAME
+/// contract as `filter_by_permission_batched_resolved` over the
+/// materialized match set — one verdict per distinct (band, member-flag)
+/// through the shared [`band_verdict`], the admin bypass returning the
+/// whole count with ONE audit write (when any group is Cedar-enforced —
+/// the row filter's own condition), grandfathered groups always counted,
+/// and the same filter summary line. EXACT by construction: every matched
+/// row sits in exactly one group whose representative carries the Cedar
+/// inputs that row would carry; the equivalence is pinned against the
+/// materialized pass on a store seeded with duplicate band-category tags.
+pub async fn count_visible_by_band_resolved(
+    services: &Services,
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    resolved: &ResolvedAuthz,
+    instance_id: Option<&str>,
+    action: &str,
+    groups: Vec<crate::models::SearchBandGroup>,
+) -> Result<u64, ApiError> {
+    use std::collections::HashMap;
+
+    let total: u64 = groups.iter().map(|g| g.count).sum();
+    if resolved.admin_bypass && groups.iter().any(|g| g.enforced()) {
+        audit_admin_bypass(
+            services,
+            &claims.sub,
+            instance_id,
+            action,
+            serde_json::json!({ "assets_visible": total }),
+        )
+        .await?;
+        return Ok(total);
+    }
+    let mut verdicts: HashMap<String, bool> = HashMap::new();
+    for group in &groups {
+        if !group.enforced() {
+            continue;
+        }
+        let asset = group.representative();
+        let member_flag = resolved.workspace_member || group.seat;
+        band_verdict(
+            &mut verdicts,
+            authorizer,
+            claims,
+            &resolved.effective_groups,
+            &resolved.seat_workspaces,
+            action,
+            &asset,
+            member_flag,
+        );
+    }
+    let kept: u64 = groups
+        .iter()
+        .map(|group| {
+            if !group.enforced() {
+                return group.count; // Grandfathered — always counted
+            }
+            let asset = group.representative();
+            let member_flag = resolved.workspace_member || group.seat;
+            let key = format!("{}#{}", cedar_band_key(&asset), member_flag);
+            if verdicts.get(&key).copied().unwrap_or(false) {
+                group.count
+            } else {
+                0
+            }
+        })
+        .sum();
+    log_filter_summary(
+        action,
+        &claims.sub,
+        instance_id,
+        total as usize,
+        kept as usize,
+    );
+    Ok(kept)
 }
 
 /// Async wrapper (Phase 1b): the admin bypass + audit + merged groups for

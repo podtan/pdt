@@ -223,6 +223,118 @@ pub struct StalenessProbe {
     pub max_updated_at: Option<String>,
 }
 
+/// The auth_context reconstruction from the flattened band columns — the
+/// ONE place the compact projection and the band-group representative
+/// (v0.3.81) build it, so the two cannot drift: PRESENT iff any of the
+/// three columns is `Some`; an absent member reads as the empty form.
+pub fn auth_context_from_band_columns(
+    visibility: Option<String>,
+    confidentiality: Option<String>,
+    owner_groups: Option<String>,
+) -> Option<AuthContext> {
+    if visibility.is_some() || confidentiality.is_some() || owner_groups.is_some() {
+        Some(AuthContext {
+            visibility: visibility.unwrap_or_default(),
+            owner_groups: owner_groups
+                .as_ref()
+                .and_then(|g| serde_json::from_str(g).ok())
+                .unwrap_or_default(),
+            confidentiality: confidentiality.unwrap_or_default(),
+        })
+    } else {
+        None
+    }
+}
+
+/// One band-group row of the search total pass's COUNT form (pdt v0.3.81
+/// — the O(store) read-path cure; the #670 analysis). The repository
+/// aggregates the match set in SQL by the FULL Cedar-entity input tuple
+/// (`created_by` · the auth_context band columns · the first-stored
+/// `status`/`asset_type`/`workspace` tag values · the per-asset SEAT
+/// flag) and returns one row per distinct tuple with its row count; the
+/// caller evaluates Cedar ONCE per distinct (band, member-flag) — the
+/// batched row filter's own dedup law — and the visible total is the sum
+/// of the allowed groups. EXACT by the honest-total law (00318672): every
+/// matched row belongs to exactly one group, and its group's
+/// representative builds the same Cedar entity the row itself would (the
+/// resource uid — the only per-row variant left — is referenced by no
+/// policy). INTERNAL — never serialized to the wire.
+#[derive(Debug, Clone)]
+pub struct SearchBandGroup {
+    pub created_by: String,
+    /// The auth_context band columns verbatim from the row — the same
+    /// `Option`s the compact projection reads.
+    pub visibility: Option<String>,
+    pub confidentiality: Option<String>,
+    pub owner_groups: Option<String>,
+    /// The FIRST-STORED tag value of each band category (the lowest rowid
+    /// — the hydrator's storage order, pinned on both paths), `None` when
+    /// the row carries no tag of that category.
+    pub status: Option<String>,
+    pub asset_type: Option<String>,
+    pub workspace: Option<String>,
+    /// The group's rows ARE the caller's seat workspaces (the 80bf2bf1
+    /// per-asset seat OR — folded into the group key so one group carries
+    /// ONE member flag).
+    pub seat: bool,
+    pub count: u64,
+}
+
+impl SearchBandGroup {
+    /// Cedar-enforced iff the auth_context is present (the grandfathered
+    /// rule, `should_enforce_cedar`).
+    pub fn enforced(&self) -> bool {
+        self.auth_context().is_some()
+    }
+
+    /// The auth_context this group's rows carry (the compact row's rule).
+    pub fn auth_context(&self) -> Option<AuthContext> {
+        auth_context_from_band_columns(
+            self.visibility.clone(),
+            self.confidentiality.clone(),
+            self.owner_groups.clone(),
+        )
+    }
+
+    /// The representative `Asset` — the Cedar-entity inputs every row of
+    /// the group shares. The id is a sentinel: no policy references the
+    /// resource uid, and the member flag is carried by `seat`, never
+    /// derived from the id here.
+    pub fn representative(&self) -> Asset {
+        let now = Utc::now();
+        let tags: Vec<Tag> = [
+            ("status", &self.status),
+            ("asset_type", &self.asset_type),
+            ("workspace", &self.workspace),
+        ]
+        .into_iter()
+        .filter_map(|(category, value)| {
+            value.as_ref().map(|v| Tag {
+                id: String::new(),
+                category: category.to_string(),
+                value: v.clone(),
+                added_by: String::new(),
+                added_at: now,
+            })
+        })
+        .collect();
+        Asset {
+            id: "band-group".to_string(),
+            title: String::new(),
+            content: None,
+            tags,
+            metadata: HashMap::new(),
+            created_at: now,
+            updated_at: now,
+            last_activity_at: None,
+            created_by: self.created_by.clone(),
+            updated_by: self.created_by.clone(),
+            deleted_at: None,
+            auth_context: self.auth_context(),
+        }
+    }
+}
+
 /// Compact search result — returned by /api/search by default
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SearchResult {
