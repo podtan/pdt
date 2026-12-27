@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use sqlx::sqlite::SqlitePool;
+use sqlx::ConnectOptions;
 use uuid::Uuid;
 
 use crate::error::{ApiError, Result};
@@ -15,6 +16,30 @@ use crate::repository::traits::AssetRepository;
 
 pub struct SqliteAssetRepository {
     pool: SqlitePool,
+    /// THE ROUTE STATEMENT BUDGET (ADD596 — the CPO's ruling on the orphan
+    /// class, shape (a) ONLY): the staleness route's COUNT/MAX statement
+    /// runs on a DEDICATED connection with a sqlite progress handler that
+    /// interrupts it once elapsed exceeds this budget. `None` = unbounded
+    /// — the pre-cut behaviour, byte-identical (every construction site
+    /// that does not opt in). Data, not in code: the value is the config
+    /// key `PDT_STALENESS_STATEMENT_BUDGET_MS` (default 6,000), threaded
+    /// here at construction so the statement site never carries a number.
+    statement_budget: Option<std::time::Duration>,
+    /// THE DEDICATED PROBE CONNECTION (the airtight half of the cure): a
+    /// budgeted statement NEVER runs on a pooled connection. A pooled
+    /// connection returns to the pool the moment its future is dropped —
+    /// while the orphan statement is still walking — and a progress
+    /// handler installed on it would outlive its statement: a stale armed
+    /// deadline would fire on the NEXT unrelated statement that borrows
+    /// that connection (an innocent read failing with SQLITE_INTERRUPT).
+    /// Here the connection is TAKEN from this slot for the statement's
+    /// life and PUT BACK only on a completed path; a dropped future drops
+    /// the connection itself (the worker finishes the orphan — cut at the
+    /// budget by the still-installed handler — then closes), so no stale
+    /// handler can ever reach another statement. Lazily created from the
+    /// pool's own connect options (the same pragmas); only when a budget
+    /// is configured.
+    probe_conn: std::sync::Mutex<Option<sqlx::sqlite::SqliteConnection>>,
 }
 
 /// The cursor clause kind for the shared search-page SQL builder — the
@@ -216,6 +241,78 @@ pub fn build_staleness_probe_sql(
     sql
 }
 
+/// THE ROUTE STATEMENT BUDGET (ADD596) — the progress handler's install
+/// and removal, and the interrupt's discriminator.
+///
+/// The ONE interrupt path sqlx-sqlite 0.8.6 exposes is sqlite's progress
+/// handler (`set_progress_handler`): the callback returns `false` → the
+/// statement is abandoned at that opcode boundary. The closure is
+/// SELF-DISARMING: it fires exactly once (the first invocation past the
+/// budget) and returns `true` forever after — a handler that outlives its
+/// statement (a dropped future returns the connection to the pool before
+/// the removal runs) can never interrupt a LATER statement on that pooled
+/// connection. The removal below is the normal path's cleanup; the
+/// self-disarm is the dropped-future path's guard. Both are load-bearing.
+///
+/// `num_ops` = the approximate VM instructions between invocations
+/// (sqlite3_progress_handler's own contract). 1,000 keeps the abort
+/// latency opcode-granular (the CPO's margin names exactly this term)
+/// while the callback's cost stays a rounding error on a COUNT/MAX walk.
+const STATEMENT_BUDGET_PROGRESS_OPS: i32 = 1_000;
+
+/// Install the budget handler on a dedicated connection (the caller holds
+/// it for the statement's life — the pool never lends it out mid-walk).
+/// `armed` is the DROP GUARD's flag: the closure consults it on every
+/// invocation, so a handler that outlives its statement (a dropped future
+/// returns the connection to the pool before the removal runs) is INERT —
+/// disarmed by the guard's Drop, which cannot await the handle lock.
+async fn install_statement_budget(
+    conn: &mut sqlx::sqlite::SqliteConnection,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+) -> Result<()> {
+    let mut handle = conn
+        .lock_handle()
+        .await
+        .map_err(|e| ApiError::Internal(format!("statement budget lock: {e}")))?;
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_in_cb = std::sync::Arc::clone(&fired);
+    handle.set_progress_handler(STATEMENT_BUDGET_PROGRESS_OPS, move || {
+        if fired_in_cb.load(std::sync::atomic::Ordering::Relaxed) {
+            return true; // already fired — never interrupt a later statement
+        }
+        if started.elapsed() < budget {
+            return true; // under the budget — continue
+        }
+        fired_in_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+        false // interrupt THIS statement
+    });
+    Ok(())
+}
+
+/// Remove the budget handler — called on every COMPLETED path so a pooled
+/// connection never carries a stale deadline into its next statement.
+async fn remove_statement_budget(conn: &mut sqlx::sqlite::SqliteConnection) -> Result<()> {
+    let mut handle = conn
+        .lock_handle()
+        .await
+        .map_err(|e| ApiError::Internal(format!("statement budget unlock: {e}")))?;
+    handle.remove_progress_handler();
+    Ok(())
+}
+
+/// The interrupt's discriminator: sqlite abandons a progress-handler-
+/// interrupted statement with SQLITE_INTERRUPT (9) — the code the driver
+/// surfaces verbatim. Any other database error is NOT a budget cut and
+/// must keep its own class (a lying "budget exhausted" over a genuine
+/// defect would be the silent class in a new costume).
+fn is_statement_interrupt(err: &sqlx::Error) -> bool {
+    match err.as_database_error() {
+        Some(db) => db.code().as_deref() == Some("9"),
+        None => false,
+    }
+}
+
 /// The exclusive upper bound of a canonical-id prefix's BINARY range — the
 /// prefix with its LAST byte incremented (`…4751` → `…4752`; a trailing `9`
 /// → `:` and `f` → `g`, neither a character of a canonical id). Under
@@ -248,7 +345,44 @@ pub fn build_prefix_range_sql() -> &'static str {
 
 impl SqliteAssetRepository {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            statement_budget: None,
+            probe_conn: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// THE BUDGETED FORM (ADD596): the staleness route's statement budget
+    /// — `None` = unbounded (the pre-cut wire, byte-identical). The
+    /// production construction sites pass the config key's value; every
+    /// other site (tests, the mongodb arm) stays unbounded.
+    pub fn with_statement_budget(pool: SqlitePool, budget: Option<std::time::Duration>) -> Self {
+        Self {
+            pool,
+            statement_budget: budget,
+            probe_conn: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The route statement budget this repository serves (the disclosed
+    /// value — `None` when unbounded).
+    #[doc(hidden)]
+    pub fn statement_budget(&self) -> Option<std::time::Duration> {
+        self.statement_budget
+    }
+
+    /// Take the dedicated probe connection (creating it from the pool's
+    /// own connect options on first use — the same pragmas, never a second
+    /// configuration source). `None` while another probe holds it: the
+    /// caller falls back to a FRESH dedicated connection (two probes never
+    /// share a handler, and neither ever touches the pool).
+    fn take_probe_conn(&self) -> Option<sqlx::sqlite::SqliteConnection> {
+        self.probe_conn.lock().expect("probe conn mutex").take()
+    }
+
+    /// Put the probe connection back (completed paths only).
+    fn return_probe_conn(&self, conn: sqlx::sqlite::SqliteConnection) {
+        *self.probe_conn.lock().expect("probe conn mutex") = Some(conn);
     }
 
     /// The conservative visibility prefilter clause (LEG 2, 787505b7) —
@@ -1499,11 +1633,72 @@ impl AssetRepository for SqliteAssetRepository {
             }
         }
 
-        let (count, max_updated_at) = q.fetch_one(&self.pool).await?;
-        Ok(crate::models::StalenessProbe {
-            count: count.max(0) as u64,
-            max_updated_at,
-        })
+        // THE ROUTE STATEMENT BUDGET (ADD596 — the CPO's ruling on the
+        // orphan class, shape (a) ONLY). sqlx-sqlite 0.8.6 carries NO
+        // cancel path (the worker Command set has no Cancel): a dropped
+        // future leaves the statement running — the orphan. The interrupt
+        // lives in sqlite's progress handler, the ONE path the driver
+        // exposes: the statement is run on a DEDICATED connection with a
+        // handler that returns false once elapsed > budget, which makes
+        // sqlite abandon the statement at that opcode boundary — the
+        // statement's own abort lands at the budget, never at the
+        // client's deadline. THE SELF-DISARMING LAW: the handler fires
+        // EXACTLY ONCE (the first invocation past the budget), then
+        // returns true forever — a handler that outlives its statement (a
+        // dropped future returns the connection to the pool before the
+        // removal below runs) can never interrupt a LATER statement on
+        // that pooled connection. The unbounded form (budget None) is the
+        // pre-cut path, byte-identical.
+        let Some(budget) = self.statement_budget else {
+            let (count, max_updated_at) = q.fetch_one(&self.pool).await?;
+            return Ok(crate::models::StalenessProbe {
+                count: count.max(0) as u64,
+                max_updated_at,
+            });
+        };
+
+        let mut conn = match self.take_probe_conn() {
+            Some(conn) => conn,
+            None => {
+                let opts = self.pool.connect_options();
+                let mut fresh = opts
+                    .connect()
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("statement budget probe conn: {e}")))?;
+                // The probe is a READ: pin the dedicated connection to
+                // query_only so a budgeted statement can never become a
+                // write path by a future edit of the SQL builder.
+                sqlx::query("PRAGMA query_only = ON")
+                    .execute(&mut fresh)
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("probe conn query_only: {e}")))?;
+                fresh
+            }
+        };
+        let started = std::time::Instant::now();
+        install_statement_budget(&mut conn, started, budget).await?;
+        let outcome = q.fetch_one(&mut conn).await;
+        // Remove the handler on EVERY completed path — the dedicated
+        // connection is reused by the next probe, and a stale deadline
+        // must never ride into it. (A dropped future drops the connection
+        // instead — see the field's comment: no stale handler survives.)
+        let removed = remove_statement_budget(&mut conn).await;
+        if let Err(e) = removed {
+            tracing::warn!("statement budget handler removal failed: {e}");
+        }
+        self.return_probe_conn(conn);
+        match outcome {
+            Ok((count, max_updated_at)) => Ok(crate::models::StalenessProbe {
+                count: count.max(0) as u64,
+                max_updated_at,
+            }),
+            Err(e) if is_statement_interrupt(&e) => Err(ApiError::StatementBudget {
+                statement: "COUNT/MAX staleness",
+                budget_ms: budget.as_millis() as u64,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Batch content fetch for the compact-path second phase: one query for

@@ -147,6 +147,12 @@ pub struct TenantPoolManager {
     /// Entries are left in place (bounded by the store count, ~tens) — no
     /// cleanup race.
     inflight: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// THE ROUTE STATEMENT BUDGET (ADD596): the config key's value,
+    /// threaded to EVERY instance pool this manager opens — one budget
+    /// for the whole route, never a per-store number. `None` = unbounded
+    /// (the pre-cut behaviour; every construction site that does not opt
+    /// in, tests included).
+    statement_budget: Option<std::time::Duration>,
 }
 
 impl TenantPoolManager {
@@ -162,7 +168,18 @@ impl TenantPoolManager {
             instances_dir,
             seed_instance_admins,
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            statement_budget: None,
         }
+    }
+
+    /// THE BUDGETED MANAGER (ADD596): the route statement budget every
+    /// instance pool this manager opens carries — the config key's value,
+    /// one number for the whole route (the global store gets the same
+    /// value at its own construction site). `None` = unbounded (the
+    /// pre-cut behaviour — every existing construction site unchanged).
+    pub fn with_statement_budget(mut self, budget: Option<std::time::Duration>) -> Self {
+        self.statement_budget = budget;
+        self
     }
 
     /// Get services for a given tenant. Falls back to global when instance_id is None.
@@ -378,7 +395,8 @@ impl TenantPoolManager {
         info!("Instance {} migrations applied", instance_id);
 
         // Build services from the instance pool
-        let asset_repo = SqliteAssetRepository::new(pool.clone());
+        let asset_repo =
+            SqliteAssetRepository::with_statement_budget(pool.clone(), self.statement_budget);
         let relation_repo = SqliteRelationRepository::new(pool.clone());
         let collection_repo = SqliteCollectionRepository::new(pool.clone());
         let audit_repo = SqliteAuditRepository::new(pool.clone());

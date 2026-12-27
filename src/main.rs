@@ -150,7 +150,10 @@ async fn main() -> anyhow::Result<()> {
                 .ok();
             tracing::info!("FTS index rebuilt");
 
-            let asset_repo = SqliteAssetRepository::new(pool.clone());
+            let asset_repo = SqliteAssetRepository::with_statement_budget(
+                pool.clone(),
+                config.staleness_statement_budget(),
+            );
             let relation_repo = SqliteRelationRepository::new(pool.clone());
             let collection_repo = SqliteCollectionRepository::new(pool.clone());
             let audit_repo = SqliteAuditRepository::new(pool.clone());
@@ -212,7 +215,17 @@ async fn main() -> anyhow::Result<()> {
         services,
         PathBuf::from(&instances_dir),
         config.seed_instance_admins.clone(),
-    );
+    )
+    .with_statement_budget(config.staleness_statement_budget());
+    match config.staleness_statement_budget() {
+        Some(budget) => tracing::info!(
+            "Route statement budget armed: {} ms (PDT_STALENESS_STATEMENT_BUDGET_MS)",
+            budget.as_millis()
+        ),
+        None => tracing::info!(
+            "Route statement budget: UNBOUNDED (PDT_STALENESS_STATEMENT_BUDGET_MS=0 — the pre-cut behaviour)"
+        ),
+    }
     tracing::info!(
         "Multi-tenant routing enabled (instances dir: {})",
         instances_dir

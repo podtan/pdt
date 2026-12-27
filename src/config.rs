@@ -127,6 +127,48 @@ pub struct Config {
     /// Parsed from PDT_SEED_INSTANCE_ADMINS (comma-separated). Empty by
     /// default — no env, no seed, zero behavior change.
     pub seed_instance_admins: Vec<String>,
+    /// THE ROUTE STATEMENT BUDGET (ADD596, the CPO's ruling 2026-12-27 —
+    /// the orphan class's cure, shape (a) ONLY): the staleness route's
+    /// COUNT/MAX statement installs a sqlite progress handler that
+    /// interrupts it once elapsed exceeds this budget; the aborted probe
+    /// answers the TIMEOUT class WITH a body naming the budget, the
+    /// elapsed time and the statement class — never a 200-with-empty (the
+    /// lying empty), never a body-less 5xx (the silent class). A quiet/
+    /// fast store answers byte-identically to the pre-cut wire (the
+    /// disclosure IFF the cut). Data, not in code: the budget's HOME is
+    /// this key, so the owner can move it without a build. DEFAULT 6,000
+    /// ms — a quarter under payam's 8,000-ms member deadline (the margin
+    /// buys the handler's opcode-granular abort latency, the route's own
+    /// answer assembly + transit, and the client's remaining budget for
+    /// its other round-1 members). `0` = unbounded (the pre-cut
+    /// behaviour — the operator's escape hatch).
+    pub staleness_statement_budget_ms: u64,
+}
+
+/// The route statement budget's parser — ONE home for the default and the
+/// refusal, so the config load and its pin read the same code (data, not
+/// in code: the number lives here, never at a statement site).
+pub fn parse_staleness_statement_budget_ms(raw: Option<&str>) -> Result<u64> {
+    match raw {
+        None => Ok(DEFAULT_STALENESS_STATEMENT_BUDGET_MS),
+        Some(text) => text
+            .trim()
+            .parse::<u64>()
+            .context("Invalid PDT_STALENESS_STATEMENT_BUDGET_MS"),
+    }
+}
+
+/// The route statement budget's default (ADD596): 6,000 ms — a quarter
+/// under payam's 8,000-ms member deadline.
+pub const DEFAULT_STALENESS_STATEMENT_BUDGET_MS: u64 = 6_000;
+
+impl Config {
+    /// The staleness route's statement budget as a duration — `None` =
+    /// unbounded (the pre-cut behaviour; `PDT_STALENESS_STATEMENT_BUDGET_MS=0`).
+    pub fn staleness_statement_budget(&self) -> Option<std::time::Duration> {
+        (self.staleness_statement_budget_ms > 0)
+            .then(|| std::time::Duration::from_millis(self.staleness_statement_budget_ms))
+    }
 }
 
 impl Config {
@@ -194,6 +236,91 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect(),
+            staleness_statement_budget_ms: parse_staleness_statement_budget_ms(
+                env::var("PDT_STALENESS_STATEMENT_BUDGET_MS")
+                    .ok()
+                    .as_deref(),
+            )?,
         })
+    }
+}
+
+#[cfg(test)]
+mod statement_budget_tests {
+    use super::*;
+
+    /// ADD596: the budget's HOME is the config key — the default is
+    /// 6,000 ms, the wire's letter is parsed where the statement runs,
+    /// and a malformed value refuses the boot loud (never a silent
+    /// unbounded probe). `0` is the documented unbounded escape.
+    #[test]
+    fn the_statement_budget_default_is_6000_ms() {
+        assert_eq!(
+            parse_staleness_statement_budget_ms(None).expect("default parses"),
+            6_000
+        );
+    }
+
+    #[test]
+    fn the_statement_budget_parses_the_operator_value() {
+        assert_eq!(
+            parse_staleness_statement_budget_ms(Some(" 4500 ")).expect("value parses"),
+            4_500
+        );
+    }
+
+    #[test]
+    fn the_statement_budget_zero_is_the_unbounded_escape() {
+        assert_eq!(
+            parse_staleness_statement_budget_ms(Some("0")).expect("zero parses"),
+            0
+        );
+    }
+
+    #[test]
+    fn the_statement_budget_malformed_refuses_loud() {
+        let err = parse_staleness_statement_budget_ms(Some("six-thousand"))
+            .expect_err("a non-number never becomes a silent budget");
+        assert!(
+            err.to_string()
+                .contains("PDT_STALENESS_STATEMENT_BUDGET_MS"),
+            "the refusal names the key: {err}"
+        );
+    }
+
+    /// The duration view: the config's ONE conversion site — a positive
+    /// budget is a duration, `0` is None (unbounded, the pre-cut wire).
+    #[test]
+    fn the_budget_duration_view_maps_zero_to_unbounded() {
+        let mut config = Config {
+            server: ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+            },
+            database: DatabaseConfig {
+                url: String::new(),
+                username: String::new(),
+                password: String::new(),
+                database: String::new(),
+                tls: false,
+                tls_allow_invalid: false,
+            },
+            database_backend: DatabaseBackend::Mongodb,
+            // The sqlite-path field exists only under the sqlite-backend
+            // feature — the suite's `--all-features` form (the honest one,
+            // L71) carries it; the plain form does not.
+            #[cfg(feature = "sqlite-backend")]
+            sqlite_path: String::new(),
+            auth: AuthConfig::default(),
+            cedar: CedarConfig::default(),
+            seed_instance_admins: Vec::new(),
+            staleness_statement_budget_ms: 0,
+        };
+        assert!(config.staleness_statement_budget().is_none());
+        config.staleness_statement_budget_ms = 6_000;
+        assert_eq!(
+            config.staleness_statement_budget(),
+            Some(std::time::Duration::from_millis(6_000))
+        );
     }
 }

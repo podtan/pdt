@@ -84,6 +84,21 @@ pub enum ApiError {
     /// explainer would have labelled it open).
     #[error("Band refusal: {0}")]
     BandRefusal(String),
+
+    /// THE STATEMENT BUDGET'S ANSWER (ADD596 — the CPO's ruling on the
+    /// orphan class, shape (a) ONLY): the staleness route's COUNT/MAX
+    /// statement was interrupted at the route's configured budget. The
+    /// answer is the TIMEOUT class WITH a body naming the budget, the
+    /// elapsed time and the statement class — never a 200-with-empty (the
+    /// lying empty), never a body-less 5xx (the silent class). A quiet/
+    /// fast store never produces it: an uncut serve answers byte-
+    /// identically to the pre-cut wire (the disclosure IFF the cut).
+    #[error("Statement budget exhausted: {statement} ran {elapsed_ms} ms against a {budget_ms} ms budget")]
+    StatementBudget {
+        statement: &'static str,
+        budget_ms: u64,
+        elapsed_ms: u64,
+    },
 }
 
 /// Error response format
@@ -181,6 +196,40 @@ impl IntoResponse for ApiError {
                 "BAND_REFUSAL",
                 msg.clone(),
             ),
+            ApiError::StatementBudget {
+                statement,
+                budget_ms,
+                elapsed_ms,
+            } => {
+                // THE CONTRACT BODY, not the generic ErrorResponse envelope
+                // (the auth_degraded form): payam's probe and every other
+                // consumer key on the named fields — budget_ms is the
+                // configured route budget, elapsed_ms the statement's own
+                // wall-clock at the abort, `statement` the class the
+                // journal's slow-statement WARN already names. The 504
+                // (Gateway Timeout) is the TIMEOUT class — the server
+                // waited on its own store and cut the wait at the budget;
+                // never a 503 (that is auth_degraded's code) and never a
+                // bare 500 (the silent class the ruling forbids).
+                tracing::warn!(
+                    statement,
+                    budget_ms,
+                    elapsed_ms,
+                    "route statement budget exhausted — the statement was interrupted at the budget"
+                );
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(serde_json::json!({
+                        "error": "statement_budget_exhausted",
+                        "retryable": true,
+                        "statement": statement,
+                        "budget_ms": budget_ms,
+                        "elapsed_ms": elapsed_ms,
+                        "request_id": request_id,
+                    })),
+                )
+                    .into_response();
+            }
             ApiError::AuthDegraded => {
                 // Contract body, not the generic ErrorResponse envelope:
                 // callers (payam directory resolution et al.) key on

@@ -480,6 +480,7 @@ pub struct StalenessParams {
     responses(
         (status = 200, description = "Staleness aggregate over the caller-visible match set", body = StalenessProbe),
         (status = 503, description = "Auth degraded — token claims could not be verified; body {error: auth_degraded, retryable: true}. Retry after re-authentication."),
+        (status = 504, description = "Statement budget exhausted (ADD596) — the COUNT/MAX statement was interrupted at the route's configured budget (PDT_STALENESS_STATEMENT_BUDGET_MS, default 6000 ms); body {error: statement_budget_exhausted, retryable: true, statement, budget_ms, elapsed_ms, request_id}. A quiet/fast store never produces it — an uncut serve answers 200 byte-identically to the pre-budget wire (the disclosure IFF the cut)."),
     ),
     tag = "search",
 )]
