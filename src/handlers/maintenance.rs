@@ -303,8 +303,8 @@ async fn resolve_archive_dir(tx: &TenantState, state: &AppRawState) -> Result<st
     path = "/api/maintenance/audit-prune",
     request_body = AuditPruneRequest,
     responses(
-        (status = 200, description = "Audit-prune report (dry-run numbers or archive-then-delete summary)"),
-        (status = 403, description = "Requires role=admin (token claim or registry global_role); execution refused when PDT_PRUNE_ENABLED unset, or the audit-entries class is not policy-cleared (absent policy, absent section, disposition not archive_then_delete, or window below policy)"),
+        (status = 200, description = "Audit-prune report (dry-run numbers or archive-then-delete summary). v0.3.90: the archive-FILE sweep rides the same verb — archive_files_before/expired/deleted/after, archive_window_days from the policy's audit_archive section (a file's archive_then_delete = delete at the window; only the verb's own audit-archive-<ts>.jsonl files are ever touched)"),
+        (status = 403, description = "Requires role=admin (token claim or registry global_role); execution refused when PDT_PRUNE_ENABLED unset, or the audit-entries class is not policy-cleared (absent policy, absent section, disposition not archive_then_delete, or window below policy), or (v0.3.90) the audit-archive class is not policy-cleared (the audit_archive section absent or its disposition not archive_then_delete)"),
     ),
     tag = "maintenance",
 )]
@@ -346,6 +346,16 @@ pub async fn audit_prune(
         if let PruneVerdict::Refused(reason) = verdict {
             return Err(ApiError::Forbidden(reason));
         }
+        // v0.3.90 (Ruling ADD598 (e)(2)): the ARCHIVE-FILE class gate — the
+        // sweep this verb runs needs the policy's audit_archive section
+        // (disposition archive_then_delete). A staged line the verb does not
+        // read is inert; this verb reads it, and its absence refuses execution
+        // (fail-closed — the same gate, the same verb, no new surface).
+        if let Some(p) = &policy {
+            if let PruneVerdict::Refused(reason) = p.evaluate_audit_archive() {
+                return Err(ApiError::Forbidden(reason));
+            }
+        }
     }
 
     // Archive dir: dry-run resolves best-effort (the report shows the
@@ -362,7 +372,7 @@ pub async fn audit_prune(
         req.older_than_days,
         req.dry_run,
         &user.user_id,
-        archive_dir,
+        archive_dir.clone(),
     )
     .await?;
 
@@ -379,6 +389,33 @@ pub async fn audit_prune(
         "policy_loaded".to_string(),
         serde_json::Value::Bool(policy.is_some()),
     );
+    // v0.3.90 (Ruling ADD598 (e)(2)): THE ARCHIVE SWEEP rides the same verb —
+    // the dated JSONL archives this prune writes have a retention of their own
+    // (the policy's audit_archive section, read HERE). The sweep is independent
+    // of the row candidates (a zero-candidate window still sweeps). Dry-run
+    // classifies and reports only; the window is the policy's, never the
+    // request's row window.
+    let sweep = AuditService::audit_archive_sweep(
+        archive_dir.as_deref(),
+        policy.as_ref().and_then(|p| p.audit_archive_window_days()),
+        !req.dry_run,
+    )?;
+    for (k, v) in sweep {
+        body.insert(k, v);
+    }
+    if req.dry_run {
+        let archive_verdict = match &policy {
+            Some(p) => match p.evaluate_audit_archive() {
+                PruneVerdict::Allowed => "allowed".to_string(),
+                PruneVerdict::Refused(reason) => format!("refused: {reason}"),
+            },
+            None => "refused: no retention policy loaded (fail-closed)".to_string(),
+        };
+        body.insert(
+            "archive_policy_verdict".to_string(),
+            serde_json::Value::String(archive_verdict),
+        );
+    }
     // Dry-run carries the policy verdict — the CPO sight reads whether
     // execution WOULD be allowed for this window, not just the counts.
     if req.dry_run {

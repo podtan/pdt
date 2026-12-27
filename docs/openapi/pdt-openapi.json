@@ -1747,10 +1747,10 @@
                 },
                 "responses": {
                     "200": {
-                        "description": "Audit-prune report (dry-run numbers or archive-then-delete summary)"
+                        "description": "Audit-prune report (dry-run numbers or archive-then-delete summary). v0.3.90: the archive-FILE sweep rides the same verb \u2014 archive_files_before/expired/deleted/after, archive_window_days from the policy's audit_archive section (a file's archive_then_delete = delete at the window; only the verb's own audit-archive-<ts>.jsonl files are ever touched)"
                     },
                     "403": {
-                        "description": "Requires role=admin (token claim or registry global_role); execution refused when PDT_PRUNE_ENABLED unset, or the audit-entries class is not policy-cleared (absent policy, absent section, disposition not archive_then_delete, or window below policy)"
+                        "description": "Requires role=admin (token claim or registry global_role); execution refused when PDT_PRUNE_ENABLED unset, or the audit-entries class is not policy-cleared (absent policy, absent section, disposition not archive_then_delete, or window below policy), or (v0.3.90) the audit-archive class is not policy-cleared (the audit_archive section absent or its disposition not archive_then_delete)"
                     }
                 }
             }

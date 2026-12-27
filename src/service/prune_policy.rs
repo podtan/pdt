@@ -78,6 +78,24 @@ pub struct AuditEntriesClass {
     pub disposition: Disposition,
 }
 
+/// The AUDIT-ARCHIVE FILE class (pdt v0.3.90 — Ruling ADD598 (e)(2), the CPO's GO:
+/// "A POLICY LINE WITHOUT A READER IS A CLAIM, NOT A CONTROL"). The dated JSONL
+/// archives the audit-prune verb writes (`audit-archive-<ts>.jsonl`) are themselves
+/// records with a retention: a FILE's archive_then_delete = DELETE AT THE WINDOW —
+/// the file IS the archive, there is no archive-of-the-archive. The sweep's window
+/// is THIS section's (data), never the request's row window.
+///
+/// Before v0.3.90 a staged `audit_archive` key was IGNORED silently (the loader
+/// knew `classes` + `audit_entries` only; no deny_unknown_fields) and NO code swept
+/// the archive dir — the prune MOVED bytes into files nothing ever removed. Absent
+/// section = the archive files have no retention policy = the audit-prune EXECUTION
+/// is refused (fail-closed); dry-run still answers — the numbers are the gate's input.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuditArchiveClass {
+    pub window_days: u32,
+    pub disposition: Disposition,
+}
+
 /// The retention policy — a list of class entries loaded from the policy
 /// file. Duplicate (category, value) pairs: FIRST entry wins (the operator's
 /// file is authoritative; the loader never widens on duplicates).
@@ -87,6 +105,9 @@ pub struct PrunePolicy {
     classes: Vec<ClassEntry>,
     #[serde(default)]
     audit_entries: Option<AuditEntriesClass>,
+    /// v0.3.90: the archive FILE class — read by the audit-prune verb's sweep.
+    #[serde(default)]
+    audit_archive: Option<AuditArchiveClass>,
 }
 
 /// Verdict for an execution attempt against the policy.
@@ -228,6 +249,45 @@ impl PrunePolicy {
         self.audit_entries
             .as_ref()
             .map(|e| (e.window_days, e.disposition))
+    }
+
+    /// Evaluate the audit-prune's ARCHIVE-SWEEP leg (pdt v0.3.90, Ruling ADD598
+    /// (e)(2)) against the policy. The sweep takes NO request window — the
+    /// archive files' window IS the policy's (`audit_archive.window_days`).
+    ///
+    /// Guards (fail-closed at every step):
+    /// 1. Section absent → refused (the archive files have no retention policy —
+    ///    a staged line the verb does not read is inert; this verb reads it).
+    /// 2. Disposition not archive_then_delete → refused (a FILE's
+    ///    archive_then_delete = delete at the window; `archive` would mean
+    ///    "never remove an archive file", `soft_delete` is not a file verb).
+    pub fn evaluate_audit_archive(&self) -> PruneVerdict {
+        let entry = match &self.audit_archive {
+            Some(e) => e,
+            None => {
+                return PruneVerdict::Refused(
+                    "no audit-archive class in the retention policy (PDT_PRUNE_POLICY_PATH) — \
+                     execution refused (fail-closed: the archive files have no retention window; \
+                     dry-run remains available)"
+                        .to_string(),
+                )
+            }
+        };
+        match entry.disposition {
+            Disposition::ArchiveThenDelete => PruneVerdict::Allowed,
+            other => PruneVerdict::Refused(format!(
+                "audit-archive class disposition must be archive_then_delete (a FILE's \
+                 archive_then_delete = delete at the window; found {other:?}) — execution \
+                 refused"
+            )),
+        }
+    }
+
+    /// The archive files' retention window in days — the sweep's only input
+    /// from the policy. None when the section is absent (the sweep then reports
+    /// the directory's inventory only, never a verdict of its own).
+    pub fn audit_archive_window_days(&self) -> Option<u32> {
+        self.audit_archive.as_ref().map(|e| e.window_days)
     }
 }
 
@@ -454,5 +514,70 @@ mod policy_tests {
             p.evaluate("type", "report", 30),
             PruneVerdict::Refused(_)
         ));
+    }
+
+    // ---- The AUDIT-ARCHIVE FILE class (pdt v0.3.90 — Ruling ADD598 (e)(2)) ----
+
+    /// The (e)(2) line as written to the data of record on petit — the exact key
+    /// shape paydar was told NOT to apply before this cut.
+    const ARCHIVE_LINE: &str =
+        r#"{"audit_archive": {"window_days": 30, "disposition": "archive_then_delete"}}"#;
+
+    #[test]
+    fn audit_archive_line_is_read_not_ignored() {
+        // THE defect this cut cures: before v0.3.90 the loader ignored the key
+        // silently — the staged line could not bite. The reader exists now.
+        let p: PrunePolicy = serde_json::from_str(ARCHIVE_LINE).expect("parses");
+        assert_eq!(p.audit_archive_window_days(), Some(30));
+        assert_eq!(p.evaluate_audit_archive(), PruneVerdict::Allowed);
+    }
+
+    #[test]
+    fn audit_archive_section_absent_refuses_the_sweep_fail_closed() {
+        // The endorsed file WITHOUT the archive section (the pre-cut shape):
+        // the sweep leg has no window → the execution is refused, never run
+        // on a guessed window.
+        let p: PrunePolicy = serde_json::from_str(AUDIT_CLASS).expect("parses");
+        assert_eq!(p.audit_archive_window_days(), None);
+        match p.evaluate_audit_archive() {
+            PruneVerdict::Refused(reason) => {
+                assert!(reason.contains("audit-archive"), "{reason}");
+                assert!(reason.contains("fail-closed"), "{reason}");
+            }
+            PruneVerdict::Allowed => panic!("absent archive section must refuse"),
+        }
+    }
+
+    #[test]
+    fn audit_archive_wrong_dispositions_refuse() {
+        for bad in ["archive", "soft_delete"] {
+            let raw =
+                format!(r#"{{"audit_archive": {{"window_days": 30, "disposition": "{bad}"}}}}"#);
+            let p: PrunePolicy = serde_json::from_str(&raw).expect("parses");
+            match p.evaluate_audit_archive() {
+                PruneVerdict::Refused(reason) => {
+                    assert!(reason.contains("archive_then_delete"), "{reason}");
+                }
+                PruneVerdict::Allowed => panic!("disposition {bad} must refuse"),
+            }
+        }
+    }
+
+    #[test]
+    fn both_sections_coexist_in_one_file() {
+        // The operator's file of record carries BOTH classes; neither verdict
+        // reads the other's section.
+        let p: PrunePolicy = serde_json::from_str(
+            r#"{"audit_entries": {"window_days": 90, "disposition": "archive_then_delete"},
+                "audit_archive": {"window_days": 30, "disposition": "archive_then_delete"}}"#,
+        )
+        .expect("parses");
+        assert_eq!(p.evaluate_audit_entries(90), PruneVerdict::Allowed);
+        assert_eq!(p.evaluate_audit_archive(), PruneVerdict::Allowed);
+        assert_eq!(p.audit_archive_window_days(), Some(30));
+        assert_eq!(
+            p.audit_entries_class(),
+            Some((90, Disposition::ArchiveThenDelete))
+        );
     }
 }

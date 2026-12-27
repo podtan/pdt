@@ -318,11 +318,18 @@ async fn audit_prune_end_to_end_gates_dry_run_and_archive_then_delete() {
     assert_eq!(count_rows(&band_db).await, 30, "30 seeded rows");
 
     // The policy file: the endorsed audit-entries class (90d hot →
-    // archive-then-delete).
+    // archive-then-delete) AND, since v0.3.90 (Ruling ADD598 (e)(2) — the
+    // fixture law: a pin that encoded the OLD contract flips to the ruled
+    // behaviour with the ruling named), the audit-archive FILE class (30d →
+    // delete at the window). The execution phases below REQUIRE both: a file
+    // without the archive section refuses at the handler (the fail-closed gate
+    // pinned in tests/audit_archive_sweep_it.rs).
     let policy_path = dir.join("prune-policy.json");
     std::fs::write(
         &policy_path,
-        r#"{"classes": [], "audit_entries": {"window_days": 90, "disposition": "archive_then_delete"}}"#,
+        r#"{"classes": [],
+            "audit_entries": {"window_days": 90, "disposition": "archive_then_delete"},
+            "audit_archive": {"window_days": 30, "disposition": "archive_then_delete"}}"#,
     )
     .expect("policy file writes");
 

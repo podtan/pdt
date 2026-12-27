@@ -253,4 +253,214 @@ impl AuditService {
             "cutoff": cutoff.to_rfc3339(),
         }))
     }
+
+    /// THE ARCHIVE FILE NAME this verb writes (`audit-archive-<UTC ts>.jsonl`).
+    pub const AUDIT_ARCHIVE_PREFIX: &'static str = "audit-archive-";
+    /// The archive file suffix.
+    pub const AUDIT_ARCHIVE_SUFFIX: &'static str = ".jsonl";
+    /// The timestamp format inside the archive file name.
+    pub const AUDIT_ARCHIVE_STAMP_FMT: &'static str = "%Y%m%dT%H%M%SZ";
+
+    /// THE ARCHIVE SWEEP (pdt v0.3.90 — Ruling ADD598 (e)(2), the CPO's GO: "a
+    /// policy line without a reader is a claim, not a control"). The dated JSONL
+    /// archives this verb writes are records with a retention: A FILE's
+    /// archive_then_delete = DELETE AT THE WINDOW — the file IS the archive.
+    ///
+    /// BINDING GUARDS, mechanically enforced:
+    /// 1. ONLY THE VERB'S OWN FILES: a file is a candidate iff its name is the
+    ///    verb's exact `audit-archive-<ts>.jsonl` shape with a PARSEABLE stamp;
+    ///    everything else in the directory is counted (`unrecognized`) and NEVER
+    ///    touched — the sweep never deletes what it did not write.
+    /// 2. THE AGE IS THE NAME'S STAMP (the archive's own creation instant, the
+    ///    record's), never the filesystem mtime (a copy moves an mtime; the name
+    ///    is the verb's).
+    /// 3. DRY-RUN ZERO-WRITES: execute=false classifies and reports only.
+    /// 4. THE VERIFY IS A RE-READ: `files_after` is counted from the directory
+    ///    again after the deletions — never derived as before − deleted.
+    /// 5. A FAILED REMOVAL IS LOUD: the sweep returns Err naming the file and the
+    ///    files already removed (a half-swept dir is reported, never silent).
+    ///
+    /// `window_days = None` (the policy section absent — dry-run only reaches
+    /// this, the handler refuses execution): the inventory is reported, no
+    /// verdict of the sweep's own (`files_expired` stays null).
+    pub fn audit_archive_sweep(
+        archive_dir: Option<&std::path::Path>,
+        window_days: Option<u32>,
+        execute: bool,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let mut report = serde_json::Map::new();
+        let archive_dir = match archive_dir {
+            Some(d) => d,
+            None => {
+                report.insert("archive_files_before".to_string(), serde_json::Value::Null);
+                return Ok(report);
+            }
+        };
+        report.insert(
+            "archive_window_days".to_string(),
+            window_days
+                .map(serde_json::Value::from)
+                .unwrap_or(serde_json::Value::Null),
+        );
+        // CLASSIFY: the verb's own archives (stamp parsed from the name) vs the
+        // directory's other entries (never touched).
+        let mut own: Vec<(std::path::PathBuf, chrono::DateTime<Utc>)> = Vec::new();
+        let mut unrecognized = 0u64;
+        let entries = match std::fs::read_dir(archive_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // An absent archive dir is the honest empty (nothing was ever
+                // archived here) — zero files, not an error.
+                report.insert(
+                    "archive_files_before".to_string(),
+                    serde_json::Value::from(0u64),
+                );
+                report.insert(
+                    "archive_files_expired".to_string(),
+                    serde_json::Value::from(0u64),
+                );
+                report.insert(
+                    "archive_files_deleted".to_string(),
+                    serde_json::Value::from(0u64),
+                );
+                report.insert(
+                    "archive_files_after".to_string(),
+                    serde_json::Value::from(0u64),
+                );
+                report.insert(
+                    "archive_unrecognized_files".to_string(),
+                    serde_json::Value::from(0u64),
+                );
+                report.insert(
+                    "archive_expired_files".to_string(),
+                    serde_json::Value::Array(Vec::new()),
+                );
+                return Ok(report);
+            }
+            Err(e) => {
+                return Err(ApiError::Internal(format!(
+                    "audit archive directory unreadable ({}): {e} — sweep refused",
+                    archive_dir.display()
+                )))
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                unrecognized += 1;
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let stamp = name
+                .strip_prefix(Self::AUDIT_ARCHIVE_PREFIX)
+                .and_then(|rest| rest.strip_suffix(Self::AUDIT_ARCHIVE_SUFFIX));
+            match stamp
+                .and_then(|s| {
+                    chrono::NaiveDateTime::parse_from_str(s, Self::AUDIT_ARCHIVE_STAMP_FMT).ok()
+                })
+                .map(|t| t.and_utc())
+            {
+                Some(ts) => own.push((path, ts)),
+                None => unrecognized += 1,
+            }
+        }
+        let before = own.len() as u64;
+        report.insert(
+            "archive_files_before".to_string(),
+            serde_json::Value::from(before),
+        );
+        report.insert(
+            "archive_unrecognized_files".to_string(),
+            serde_json::Value::from(unrecognized),
+        );
+        let cutoff = window_days.map(|d| Utc::now() - chrono::Duration::days(d as i64));
+        let mut expired: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(cutoff) = cutoff {
+            own.sort_by_key(|(_, ts)| *ts);
+            expired.extend(
+                own.iter()
+                    .filter(|(_, ts)| *ts <= cutoff)
+                    .map(|(p, _)| p.clone()),
+            );
+        }
+        report.insert(
+            "archive_files_expired".to_string(),
+            match cutoff {
+                Some(_) => serde_json::Value::from(expired.len() as u64),
+                None => serde_json::Value::Null,
+            },
+        );
+        report.insert(
+            "archive_expired_files".to_string(),
+            serde_json::Value::Array(
+                expired
+                    .iter()
+                    .take(10)
+                    .map(|p| {
+                        serde_json::Value::String(
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        // DELETE (execute only) — a failed removal is loud and names the state.
+        let mut deleted = 0u64;
+        if execute {
+            if cutoff.is_none() {
+                return Err(ApiError::Internal(
+                    "audit archive sweep has no window (the policy's audit_archive section is \
+                     absent) — execution refused (fail-closed)"
+                        .to_string(),
+                ));
+            }
+            for path in &expired {
+                std::fs::remove_file(path).map_err(|e| {
+                    ApiError::Internal(format!(
+                        "audit archive removal failed ({}): {e} — {deleted} of {} expired files \
+                         removed before the failure; the directory is HALF-SWEPT (verify by \
+                         re-reading, never assume)",
+                        path.display(),
+                        expired.len()
+                    ))
+                })?;
+                deleted += 1;
+            }
+        }
+        report.insert(
+            "archive_files_deleted".to_string(),
+            serde_json::Value::from(deleted),
+        );
+        // THE VERIFY: a real re-read of the directory — the verb's own files
+        // that remain (never before − deleted).
+        let after = std::fs::read_dir(archive_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().is_file())
+                    .filter(|e| {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        n.starts_with(Self::AUDIT_ARCHIVE_PREFIX)
+                            && n.ends_with(Self::AUDIT_ARCHIVE_SUFFIX)
+                            && n.strip_prefix(Self::AUDIT_ARCHIVE_PREFIX)
+                                .and_then(|r| r.strip_suffix(Self::AUDIT_ARCHIVE_SUFFIX))
+                                .and_then(|s| {
+                                    chrono::NaiveDateTime::parse_from_str(
+                                        s,
+                                        Self::AUDIT_ARCHIVE_STAMP_FMT,
+                                    )
+                                    .ok()
+                                })
+                                .is_some()
+                    })
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        report.insert(
+            "archive_files_after".to_string(),
+            serde_json::Value::from(after),
+        );
+        Ok(report)
+    }
 }
