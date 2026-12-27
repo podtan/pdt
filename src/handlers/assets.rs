@@ -481,29 +481,43 @@ pub async fn build_candidate_universe(
     let mut candidates: Vec<(String, Option<String>, String)> = Vec::new(); // (sub, name, kind)
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut truncated = false;
-    let mut cursor: Option<String> = None;
-    loop {
-        if candidates.len() >= ACCESS_WALK_CAP {
-            truncated = true;
-            break;
-        }
-        let page_cap = std::cmp::min(
-            ACCESS_WALK_PAGE,
-            (ACCESS_WALK_CAP - candidates.len()) as i64,
-        );
-        let (entries, next) = DirectoryService::list(services, page_cap, cursor.as_deref()).await?;
-        for e in entries {
-            if seen.insert(e.uuid.clone()) {
-                candidates.push((
-                    e.uuid,
-                    e.name,
-                    e.kind.unwrap_or_else(|| "unknown".to_string()),
-                ));
+    // ★ THE DIRECTORY WALK IS CHAINED TOO (nghr a7f909b5 — Kavosh #551;
+    // the #671/4e121dd1 class's THIRD face): pre-cure the walk was the
+    // REQUEST store's only, so at a mailbox leaf whose own directory is
+    // EMPTY (the live estate's shape: the population lives at the
+    // PARENT) a team/org row's universe was band ∪ creator alone — every
+    // base-arm viewer omitted, and with no token_only band entry the
+    // wire presented `viewer_count` with `caveats: []`: a viewer the
+    // instrument PROVES (its own gate admits the caller) and omits,
+    // silently. The band groups were chained in v0.3.83; the directory
+    // never was. ONE store at a time, the tree's ancestors nearest-first
+    // (never a sibling — `tree_ancestor_chain` is the direction oracle).
+    for store in std::iter::once(services).chain(ancestor_services.iter()) {
+        let mut cursor: Option<String> = None;
+        loop {
+            if candidates.len() >= ACCESS_WALK_CAP {
+                truncated = true;
+                break;
             }
-        }
-        match next {
-            Some(c) => cursor = Some(c),
-            None => break,
+            let page_cap = std::cmp::min(
+                ACCESS_WALK_PAGE,
+                (ACCESS_WALK_CAP - candidates.len()) as i64,
+            );
+            let (entries, next) =
+                DirectoryService::list(store, page_cap, cursor.as_deref()).await?;
+            for e in entries {
+                if seen.insert(e.uuid.clone()) {
+                    candidates.push((
+                        e.uuid,
+                        e.name,
+                        e.kind.unwrap_or_else(|| "unknown".to_string()),
+                    ));
+                }
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
         }
     }
     if candidates.len() >= ACCESS_WALK_CAP {
@@ -724,6 +738,34 @@ pub async fn get_asset_access(
              lower bound while any unenumerable grant is present"
                 .to_string(),
         );
+    }
+    // ★ THE FLOOR IS DISCLOSED BY THE ROW'S OWN VISIBILITY, NEVER INFERRED
+    // FROM THE BAND'S SHAPE (nghr a7f909b5 — Kavosh #551; the specimen:
+    // an org row at an empty-directory leaf answered viewer_count 1 ·
+    // caveats [] while the caller — admitted by this handler's own View
+    // gate — read it 200). The base arms (workspace/org membership) admit
+    // principals NO directory row may name, so every team/org row's count
+    // is a floor by construction; a caveat that fires only when a band
+    // entry happens to be `token_only` makes the disclosure depend on the
+    // band's shape rather than the universe's coverage — the complete-
+    // looking-answer class. Unconditional for team/org: the wire names its
+    // own limit on every such row.
+    if mode == "team" || mode == "org" {
+        caveats.push(
+            "team/org visibility admits viewers through the base membership arms (workspace/org \
+             member) that no directory row may name — the list is the evaluator-verified FLOOR \
+             over the chained directory + band entries + banded groups' members + creator; treat \
+             viewer_count as a lower bound"
+                .to_string(),
+        );
+    }
+    // The walk's own coverage is part of the answer: a capped walk names
+    // its cap (the `truncated` flag is the machine leg; this is the human
+    // one on the same wire).
+    if truncated {
+        caveats.push(format!(
+            "the candidate walk hit its cap ({ACCESS_WALK_CAP}) — viewers beyond it are not evaluated"
+        ));
     }
 
     Ok(Json(AssetAccessReport {
