@@ -739,25 +739,43 @@ pub async fn get_asset_access(
                 .to_string(),
         );
     }
-    // ★ THE FLOOR IS DISCLOSED BY THE ROW'S OWN VISIBILITY, NEVER INFERRED
-    // FROM THE BAND'S SHAPE (nghr a7f909b5 — Kavosh #551; the specimen:
-    // an org row at an empty-directory leaf answered viewer_count 1 ·
-    // caveats [] while the caller — admitted by this handler's own View
-    // gate — read it 200). The base arms (workspace/org membership) admit
-    // principals NO directory row may name, so every team/org row's count
-    // is a floor by construction; a caveat that fires only when a band
-    // entry happens to be `token_only` makes the disclosure depend on the
-    // band's shape rather than the universe's coverage — the complete-
-    // looking-answer class. Unconditional for team/org: the wire names its
-    // own limit on every such row.
-    if mode == "team" || mode == "org" {
-        caveats.push(
-            "team/org visibility admits viewers through the base membership arms (workspace/org \
-             member) that no directory row may name — the list is the evaluator-verified FLOOR \
-             over the chained directory + band entries + banded groups' members + creator; treat \
-             viewer_count as a lower bound"
-                .to_string(),
-        );
+    // ★ THE DISCLOSURE FOLLOWS THE UNIVERSE'S COVERAGE, NEVER A LIST OF
+    // WORDS (nghr f2d26464 — Kavosh #552's FOURTH face of the instrument-
+    // honesty class; the PM's draft ruling, the CPO's ratification — rahnama
+    // s292). v0.3.87 keyed the floor caveat on `team || org` — a list of
+    // words — and the class produced its fourth face the same day:
+    // rbac.cedar's `public` arm (:41–47) and its no-visibility arm (:33–39,
+    // the legacy grandfathered rows) admit EVERY authenticated principal,
+    // so a public row at the same empty leaf answered `viewer_count 2 ·
+    // caveats []`. THE FORM: the caveat fires whenever the candidate
+    // universe cannot be complete by construction — for EVERY mode except
+    // `private` (the creator-only universe is the one complete case; the
+    // instance-admins bypass is its named, bounded residual). The admitting
+    // CLASS is named by the mode in the text; whether the disclosure FIRES
+    // never keys on a word list — a future visibility word never re-opens it.
+    if mode != "private" {
+        let admitting = match mode.as_str() {
+            "team" | "org" => {
+                "team/org visibility admits viewers through the base membership arms (workspace/org \
+                 member) that no directory row may name"
+            }
+            "public" => {
+                "public visibility admits EVERY authenticated principal — no directory walk can \
+                 name them all"
+            }
+            "grandfathered" => {
+                "this unbanded (grandfathered) row is open to EVERY authenticated principal — no \
+                 directory walk can name them all"
+            }
+            _ => {
+                "the stored visibility is outside the vocabulary — which principals it admits is \
+                 the policy's to decide, and no directory walk can vouch for the set"
+            }
+        };
+        caveats.push(format!(
+            "{admitting} — the list is the evaluator-verified FLOOR over the chained directory + \
+             band entries + banded groups' members + creator; treat viewer_count as a lower bound"
+        ));
     }
     // The walk's own coverage is part of the answer: a capped walk names
     // its cap (the `truncated` flag is the machine leg; this is the human

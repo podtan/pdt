@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use pdt::models::{
     AdoptAssetRequest, AuthContext, CreateAssetRequest, CreateRelationRequest, RelationType,
 };
+use pdt::repository::traits::AssetRepository;
 use pdt::repository::{
     SqliteAssetRepository, SqliteAuditRepository, SqliteCollectionRepository,
     SqliteGroupRepository, SqliteRelationRepository,
@@ -107,6 +108,12 @@ struct Topology {
     /// The ORG record at the LEAF, created by CREATOR — the specimen's
     /// shape (visibility org, no band entries).
     record_id: String,
+    /// The PUBLIC · GRANDFATHERED (unbanded) · PRIVATE records at the same
+    /// leaf — f2d26464's fixture (the FOURTH face): the open classes the
+    /// v0.3.87 word list never named, and the one complete universe.
+    public_id: String,
+    grandfathered_id: String,
+    private_id: String,
 }
 
 /// ROOT (global) store: the instance assets + the has_instance edges.
@@ -222,6 +229,79 @@ async fn topology() -> Topology {
     )
     .await
     .expect("the org record at the leaf");
+    let mk = |title: &str, band: Option<AuthContext>| CreateAssetRequest {
+        title: title.to_string(),
+        content: Some("body".to_string()),
+        tags: vec![pdt::models::AddTagRequest {
+            category: "type".to_string(),
+            value: "issue".to_string(),
+        }],
+        metadata: HashMap::new(),
+        auth_context: band,
+    };
+    let band = |visibility: &str| AuthContext {
+        visibility: visibility.to_string(),
+        owner_groups: Vec::new(),
+        confidentiality: "internal".to_string(),
+    };
+    let public = AssetService::create(
+        &leaf,
+        mk("the public record", Some(band("public"))),
+        CREATOR,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("the public record at the leaf");
+    // The grandfathered state is LEGACY-only: a band-less API create composes
+    // the ruled default on the wire (the 0e583f06 guard), and even the
+    // repository binds a None band to '' (the born-empty `invalid` form).
+    // The legacy row is INSERTED with NULL band columns — the shape the
+    // pre-Cedar estate actually holds (kavosh: "legacy-only").
+    let grandfathered_id = uuid::Uuid::new_v4().to_string();
+    {
+        let leaf_db = sqlx::sqlite::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            dir.join(&parent_id).join(&leaf_id).join("pdt.db").display()
+        ))
+        .await
+        .expect("leaf db");
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO assets (id, title, content, created_at, updated_at, last_activity_at, created_by, updated_by, deleted_at, visibility, confidentiality, owner_groups)
+             VALUES (?, ?, 'body', ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL)",
+        )
+        .bind(&grandfathered_id)
+        .bind("the grandfathered record")
+        .bind(&now)
+        .bind(&now)
+        .bind(CREATOR)
+        .bind(CREATOR)
+        .execute(&leaf_db)
+        .await
+        .expect("the legacy unbanded row");
+        leaf_db.close().await;
+    }
+    let grandfathered = leaf
+        .assets()
+        .get_by_id(&grandfathered_id)
+        .await
+        .expect("the grandfathered record at the leaf");
+    assert!(
+        grandfathered.auth_context.is_none(),
+        "the fixture's precondition: an unbanded row (the legacy shape)"
+    );
+    let private = AssetService::create(
+        &leaf,
+        mk("the private record", Some(band("private"))),
+        CREATOR,
+        &[],
+        None,
+        None,
+    )
+    .await
+    .expect("the private record at the leaf");
 
     Topology {
         dir,
@@ -230,6 +310,9 @@ async fn topology() -> Topology {
         leaf_id,
         sibling_id,
         record_id: record.id,
+        public_id: public.id,
+        grandfathered_id: grandfathered.id,
+        private_id: private.id,
     }
 }
 
@@ -354,6 +437,106 @@ async fn the_floor_caveat_is_unconditional_for_team_and_org() {
         report.unenumerable.is_empty(),
         "the fixture carries NO token_only band entry — the pre-cure trigger never fires: {:?}",
         report.unenumerable
+    );
+    let _ = std::fs::remove_dir_all(&t.dir);
+}
+
+/// ★ THE DISCLOSURE FOLLOWS THE UNIVERSE'S COVERAGE (nghr f2d26464 — the
+/// FOURTH face; the PM's draft ruling, the CPO's ratification): the floor
+/// caveat fires for EVERY mode except `private` — a PUBLIC record and an
+/// unbanded GRANDFATHERED record at the same empty-directory leaf (rbac.cedar's
+/// every-authenticated-principal arms) carry it, each naming its own
+/// admitting class; the PRIVATE record (the creator-only universe — the one
+/// complete case) carries NO floor caveat. The v0.3.87 wire answered
+/// `viewer_count 2 · caveats: []` for the public record (Kavosh's from-tag
+/// probe, 12:15:52Z).
+#[tokio::test]
+async fn the_floor_caveat_follows_the_universe_coverage_for_every_mode_except_private() {
+    let t = topology().await;
+    let leaf = t
+        .pool
+        .get_services(Some(&t.leaf_id))
+        .await
+        .expect("leaf services");
+    for (id, mode, marker) in [
+        (
+            &t.public_id,
+            "public",
+            "public visibility admits EVERY authenticated principal",
+        ),
+        (
+            &t.grandfathered_id,
+            "grandfathered",
+            "unbanded (grandfathered) row is open to EVERY authenticated principal",
+        ),
+    ] {
+        let tx = pdt::cedar::enforcement::TenantState {
+            services: leaf.clone(),
+            authorizer: Some(std::sync::Arc::new(test_authorizer())),
+            instance_id: Some(t.leaf_id.clone()),
+            pool: t.pool.clone(),
+        };
+        let json = pdt::handlers::assets::get_asset_access(
+            tx,
+            pdt::auth::AuthenticatedUser {
+                user_id: CREATOR.to_string(),
+                username: None,
+                email: None,
+                claims_extra: None,
+            },
+            axum::extract::Path(id.clone()),
+        )
+        .await
+        .expect("the explainer answers its own creator");
+        let report = json.0;
+        eprintln!(
+            "REPORT[{mode}]: {}",
+            serde_json::to_string_pretty(&report).expect("serializes")
+        );
+        assert_eq!(report.mode, mode, "the report names its own mode");
+        assert!(
+            report.caveats.iter().any(|c| c.contains(marker)),
+            "a {mode} record at the empty leaf carries the floor caveat naming its admitting class — the v0.3.87 `caveats: []` is the defect: {:?}",
+            report.caveats
+        );
+        assert!(
+            report
+                .caveats
+                .iter()
+                .any(|c| c.contains("treat viewer_count as a lower bound")),
+            "the floor is stated in the instrument's own words: {:?}",
+            report.caveats
+        );
+    }
+    // THE ONE COMPLETE UNIVERSE: the creator-only PRIVATE record carries no
+    // floor caveat (the instance-admins bypass its named, bounded residual).
+    let tx = pdt::cedar::enforcement::TenantState {
+        services: leaf.clone(),
+        authorizer: Some(std::sync::Arc::new(test_authorizer())),
+        instance_id: Some(t.leaf_id.clone()),
+        pool: t.pool.clone(),
+    };
+    let json = pdt::handlers::assets::get_asset_access(
+        tx,
+        pdt::auth::AuthenticatedUser {
+            user_id: CREATOR.to_string(),
+            username: None,
+            email: None,
+            claims_extra: None,
+        },
+        axum::extract::Path(t.private_id.clone()),
+    )
+    .await
+    .expect("the explainer answers its own creator");
+    let report = json.0;
+    assert_eq!(report.mode, "private");
+    assert!(
+        !report
+            .caveats
+            .iter()
+            .any(|c| c.contains("treat viewer_count as a lower bound")),
+        "the creator-only universe is complete — NO floor caveat: {:?}",
+        report.caveats
     );
     let _ = std::fs::remove_dir_all(&t.dir);
 }
