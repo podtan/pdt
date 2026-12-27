@@ -219,9 +219,11 @@ pub fn extract_claims_for_cedar(user: &AuthenticatedUser) -> JwtClaims {
 ///   mint gaps / enrichment failures / SPN-vs-UUID form mismatch) becomes
 ///   harmless the moment the PDT-native tables carry real memberships.
 /// - `admin_bypass`: the principal is a member of the distinguished
-///   instance-admins group — sees ALL assets within this instance
-///   (audited). Fail-closed: the bypass is a widening, so its source
-///   failing means NO bypass (never degrade-open).
+///   instance-admins group — sees ALL assets within this instance.
+///   AUDITED WHEN IT WIDENS (Ruling ADD598, pdt v0.3.88): the ordinary
+///   arms are evaluated first; an ordinary read serves unaudited, only an
+///   ordinary DENY writes the audit row. Fail-closed: the bypass is a
+///   widening, so its source failing means NO bypass (never degrade-open).
 /// - `workspace_member` (LEG 3, workstream da08eead): the principal holds
 ///   a membership row in THIS instance's membership surfaces — a team
 ///   (group_members) row in this store, or (chained resolver only) any
@@ -276,7 +278,8 @@ pub async fn resolve_instance_authz(services: &Services, claims: &JwtClaims) -> 
     };
 
     // Admin bypass: member of the distinguished instance-admins group.
-    // Fail-closed (a widening must never degrade-open).
+    // Fail-closed (a widening must never degrade-open). AUDITED ONLY WHEN
+    // IT WIDENS — the ordinary arms decide (ADD598, check_permission_resolved).
     let admin_bypass = match services.groups().is_instance_admin(&claims.sub).await {
         Ok(is_admin) => is_admin,
         Err(e) => {
@@ -1046,8 +1049,94 @@ pub fn visibility_prefilter(
     })
 }
 
-/// Audit an admin-bypass decision (147a17fc: the bypass is audited).
-/// Propagates failures — an unaudited bypass is a silent widening
+/// RULING ADD598 (pdt v0.3.88) — AUDIT THE WIDENING, NOT THE READING.
+///
+/// AN AUDIT ROW IS A CLAIM ABOUT WHAT WOULD HAVE BEEN DENIED. An
+/// instance-admins bypass is audited WHEN IT WIDENS — when the ORDINARY
+/// arms (the ones every caller has: the band arms, the LEG 3 base arm,
+/// the seat arm, the creator arm, the role arm) would DENY. An
+/// ordinary-arm allow is an ordinary read: it serves UNAUDITED like every
+/// read (the router journal is its record). A row that records no
+/// widening is not a weaker record — it is a FALSE one ("this read needed
+/// the bypass" when the ordinary arms admitted it); at the live estate's
+/// seeded-admin shape it was also 18,720 fsync'd writes an hour that
+/// widened nothing (the #678 weigh).
+///
+/// THE ORDINARY VERDICT for one asset — the SAME evaluator the non-bypass
+/// path runs (`check_permission_member`'s inputs, verbatim). `false` =
+/// the ordinary arms DENY, or cannot be evaluated: an unprovable ordinary
+/// read is recorded as a widening (fail-closed for the audit's MEANING —
+/// the access itself is still the bypass's).
+fn ordinary_arms_allow(
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    resolved: &ResolvedAuthz,
+    action: &str,
+    asset: &Asset,
+) -> bool {
+    let member_flag =
+        resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
+    match evaluate_permission_member(
+        authorizer,
+        claims,
+        &resolved.effective_groups,
+        member_flag,
+        &resolved.seat_workspaces,
+        action,
+        asset,
+    ) {
+        Ok(allowed) => allowed,
+        Err(e) => {
+            tracing::warn!(
+                "Cedar evaluation error on the ordinary arms for asset {} (sub {}): {}, recording the bypass as a widening",
+                asset.id,
+                claims.sub,
+                e
+            );
+            false
+        }
+    }
+}
+
+/// THE WIDENING SET of a list-class read under the bypass (ADD598): the
+/// enforced rows the ORDINARY arms would drop — evaluated through the
+/// shared [`band_verdict`] (ONE evaluation per distinct (band,
+/// member-flag), the batched filter's own dedup law; an evaluation error
+/// denies the band exactly as the filter does), page order preserved,
+/// never consuming the page. Grandfathered rows are never widened (they
+/// are open to everyone by rule).
+fn widened_ids_under_ordinary_arms(
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    resolved: &ResolvedAuthz,
+    action: &str,
+    assets: &[Asset],
+) -> Vec<String> {
+    let mut verdicts = std::collections::HashMap::new();
+    assets
+        .iter()
+        .filter(|asset| should_enforce_cedar(asset))
+        .filter(|asset| {
+            let member_flag = resolved.workspace_member
+                || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
+            !band_verdict(
+                &mut verdicts,
+                authorizer,
+                claims,
+                &resolved.effective_groups,
+                &resolved.seat_workspaces,
+                action,
+                asset,
+                member_flag,
+            )
+        })
+        .map(|asset| asset.id.clone())
+        .collect()
+}
+
+/// Audit an admin-bypass WIDENING (147a17fc: the bypass is audited —
+/// ADD598: audited when it widens, never for an ordinary read).
+/// Propagates failures — an unaudited widening is a silent widening
 /// (fail-loud doctrine): the caller denies when the audit write fails.
 async fn audit_admin_bypass(
     services: &Services,
@@ -1148,9 +1237,12 @@ pub fn check_permission_member(
 /// Async wrapper (Phase 1b): the admin bypass + audit + merged groups.
 ///
 /// A principal in the distinguished instance-admins group sees ALL assets
-/// within this instance — the bypass short-circuits Cedar per-asset
-/// evaluation and is AUDITED (one entry per decision; a failed audit
-/// write denies — an unaudited bypass is a silent widening).
+/// within this instance. AUDIT-WHEN-WIDENS (Ruling ADD598, pdt v0.3.88):
+/// the ORDINARY arms are evaluated FIRST — ALLOWED → an ordinary read,
+/// served unaudited like every read (the router journal is its record);
+/// DENIED → the bypass IS a widening → ONE audit row + serve; a failed
+/// audit write DENIES the widening (an unaudited widening is a silent
+/// widening — the fail-loud property, byte-identical where it matters).
 pub async fn check_permission_resolved(
     services: &Services,
     authorizer: &CedarAuthorizer,
@@ -1164,12 +1256,21 @@ pub async fn check_permission_resolved(
         return Ok(()); // Grandfathered — open access
     }
     if resolved.admin_bypass {
+        if ordinary_arms_allow(authorizer, claims, resolved, action, asset) {
+            tracing::debug!(
+                "instance-admins bypass: {} on asset {} for user {} is an ORDINARY read — served unaudited (ADD598)",
+                action,
+                asset.id,
+                claims.sub
+            );
+            return Ok(());
+        }
         audit_admin_bypass(
             services,
             &claims.sub,
             instance_id,
             action,
-            serde_json::json!({ "asset_id": asset.id }),
+            serde_json::json!({ "asset_id": asset.id, "widening": true }),
         )
         .await?;
         return Ok(());
@@ -1603,29 +1704,22 @@ pub fn filter_by_permission_member(
         .collect()
 }
 
-/// Async wrapper (Phase 1b): the admin bypass + audit + merged groups for
-/// list-class reads. A bypass returns ALL assets and audits ONCE per
-/// request (a failed audit write denies — an unaudited bypass is a
-/// silent widening).
-pub async fn filter_by_permission_resolved(
-    services: &Services,
+/// The per-row list-class filter under the resolved inputs (Phase 1b):
+/// the bypass serves the whole set; otherwise the member filter + the
+/// filter summary line. AUDIT (ADD598): this function NEVER writes — a
+/// list request's ONE widening entry is the handler's, over the page it
+/// SERVES ([`audit_bypass_widening_once`]); a total pass or a walk's
+/// intermediate page is not a served page.
+pub fn filter_by_permission_resolved(
     authorizer: &CedarAuthorizer,
     claims: &JwtClaims,
     resolved: &ResolvedAuthz,
     instance_id: Option<&str>,
     action: &str,
     assets: Vec<Asset>,
-) -> Result<Vec<Asset>, ApiError> {
-    if resolved.admin_bypass && assets.iter().any(|a| should_enforce_cedar(a)) {
-        audit_admin_bypass(
-            services,
-            &claims.sub,
-            instance_id,
-            action,
-            serde_json::json!({ "assets_visible": assets.len() }),
-        )
-        .await?;
-        return Ok(assets);
+) -> Vec<Asset> {
+    if resolved.admin_bypass {
+        return assets;
     }
     let total = assets.len();
     let kept = filter_by_permission_member(
@@ -1638,7 +1732,50 @@ pub async fn filter_by_permission_resolved(
         assets,
     );
     log_filter_summary(action, &claims.sub, instance_id, total, kept.len());
-    Ok(kept)
+    kept
+}
+
+/// THE LIST REQUEST'S ONE WRITE (Ruling ADD598): after a list handler has
+/// assembled the page it will SERVE, the bypass arm records the widening
+/// ONCE — naming the served rows the ORDINARY arms would deny (the page's
+/// rows, in page order) — or writes NOTHING when the page widened nothing.
+/// The handler's total pass and the walk's intermediate pages never write
+/// (they are not served pages): one request, one entry. A failed write
+/// DENIES the request — an unaudited widening is a silent widening. A
+/// non-bypass caller is a no-op.
+pub async fn audit_bypass_widening_once(
+    services: &Services,
+    authorizer: &CedarAuthorizer,
+    claims: &JwtClaims,
+    resolved: &ResolvedAuthz,
+    instance_id: Option<&str>,
+    action: &str,
+    served: &[Asset],
+) -> Result<(), ApiError> {
+    if !resolved.admin_bypass {
+        return Ok(());
+    }
+    let widened = widened_ids_under_ordinary_arms(authorizer, claims, resolved, action, served);
+    if widened.is_empty() {
+        tracing::debug!(
+            "instance-admins bypass: {} served {} rows, NONE widened — unaudited (ADD598)",
+            action,
+            served.len()
+        );
+        return Ok(());
+    }
+    audit_admin_bypass(
+        services,
+        &claims.sub,
+        instance_id,
+        action,
+        serde_json::json!({
+            "assets_visible": served.len(),
+            "assets_widened": widened.len(),
+            "widened_asset_ids": widened,
+        }),
+    )
+    .await
 }
 
 /// Band key: the full Cedar-entity input tuple for one asset.
@@ -1820,34 +1957,27 @@ pub fn filter_by_permission_batched_member(
 /// contract as `filter_by_permission_batched_resolved` over the
 /// materialized match set — one verdict per distinct (band, member-flag)
 /// through the shared [`band_verdict`], the admin bypass returning the
-/// whole count with ONE audit write (when any group is Cedar-enforced —
-/// the row filter's own condition), grandfathered groups always counted,
-/// and the same filter summary line. EXACT by construction: every matched
-/// row sits in exactly one group whose representative carries the Cedar
-/// inputs that row would carry; the equivalence is pinned against the
-/// materialized pass on a store seeded with duplicate band-category tags.
-pub async fn count_visible_by_band_resolved(
-    services: &Services,
+/// whole count, grandfathered groups always counted, and the same filter
+/// summary line. AUDIT (ADD598): NEVER writes — a derived total is not a
+/// served widening; the request's ONE entry is the handler's
+/// [`audit_bypass_widening_once`] over the served page. EXACT by
+/// construction: every matched row sits in exactly one group whose
+/// representative carries the Cedar inputs that row would carry; the
+/// equivalence is pinned against the materialized pass on a store seeded
+/// with duplicate band-category tags.
+pub fn count_visible_by_band_resolved(
     authorizer: &CedarAuthorizer,
     claims: &JwtClaims,
     resolved: &ResolvedAuthz,
     instance_id: Option<&str>,
     action: &str,
     groups: Vec<crate::models::SearchBandGroup>,
-) -> Result<u64, ApiError> {
+) -> u64 {
     use std::collections::HashMap;
 
     let total: u64 = groups.iter().map(|g| g.count).sum();
-    if resolved.admin_bypass && groups.iter().any(|g| g.enforced()) {
-        audit_admin_bypass(
-            services,
-            &claims.sub,
-            instance_id,
-            action,
-            serde_json::json!({ "assets_visible": total }),
-        )
-        .await?;
-        return Ok(total);
+    if resolved.admin_bypass {
+        return total;
     }
     let mut verdicts: HashMap<String, bool> = HashMap::new();
     for group in &groups {
@@ -1890,32 +2020,23 @@ pub async fn count_visible_by_band_resolved(
         total as usize,
         kept as usize,
     );
-    Ok(kept)
+    kept
 }
 
-/// Async wrapper (Phase 1b): the admin bypass + audit + merged groups for
-/// batched list-class reads. A bypass returns ALL assets and audits ONCE
-/// per request (a failed audit write denies — an unaudited bypass is a
-/// silent widening).
-pub async fn filter_by_permission_batched_resolved(
-    services: &Services,
+/// The batched list-class filter under the resolved inputs (Phase 1b):
+/// the bypass serves the whole set; otherwise the band-deduped member
+/// filter + the filter summary line. AUDIT (ADD598): NEVER writes — see
+/// [`filter_by_permission_resolved`].
+pub fn filter_by_permission_batched_resolved(
     authorizer: &CedarAuthorizer,
     claims: &JwtClaims,
     resolved: &ResolvedAuthz,
     instance_id: Option<&str>,
     action: &str,
     assets: Vec<Asset>,
-) -> Result<Vec<Asset>, ApiError> {
-    if resolved.admin_bypass && assets.iter().any(|a| should_enforce_cedar(a)) {
-        audit_admin_bypass(
-            services,
-            &claims.sub,
-            instance_id,
-            action,
-            serde_json::json!({ "assets_visible": assets.len() }),
-        )
-        .await?;
-        return Ok(assets);
+) -> Vec<Asset> {
+    if resolved.admin_bypass {
+        return assets;
     }
     let total = assets.len();
     let kept = filter_by_permission_batched_member(
@@ -1928,7 +2049,7 @@ pub async fn filter_by_permission_batched_resolved(
         assets,
     );
     log_filter_summary(action, &claims.sub, instance_id, total, kept.len());
-    Ok(kept)
+    kept
 }
 
 #[cfg(test)]
@@ -2872,7 +2993,8 @@ mod native_groups_merge_tests {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::path::PathBuf;
 
-    async fn test_services() -> Services {
+    /// The in-memory store with every migration the enforcement pins need.
+    async fn test_pool() -> sqlx::sqlite::SqlitePool {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
@@ -2902,6 +3024,11 @@ mod native_groups_merge_tests {
             .execute(&pool)
             .await
             .expect("groups migrations");
+        pool
+    }
+
+    async fn test_services() -> Services {
+        let pool = test_pool().await;
         Services::from_repositories(
             SqliteAssetRepository::new(pool.clone()),
             SqliteRelationRepository::new(pool.clone()),
@@ -3058,17 +3185,27 @@ mod native_groups_merge_tests {
         }
     }
 
-    /// PIN 3 — ADMIN BYPASS: a member of the distinguished instance-admins
-    /// group sees ALL assets within the instance (Cedar-denied ones too),
-    /// and the bypass is AUDITED.
-    #[tokio::test]
-    async fn admin_bypass_sees_all_and_audits() {
-        let services = test_services().await;
-        let authorizer = test_authorizer();
+    /// A PRIVATE row (creator-only) by another creator — the asset the
+    /// ORDINARY arms deny to everyone but its creator.
+    fn private_asset(id: &str, created_by: &str) -> Asset {
+        let mut asset = team_asset(vec![]);
+        asset.id = id.to_string();
+        asset.created_by = created_by.to_string();
+        asset.updated_by = created_by.to_string();
+        asset.auth_context = Some(AuthContext {
+            visibility: "private".to_string(),
+            owner_groups: vec![],
+            confidentiality: String::new(),
+        });
+        asset
+    }
 
-        // An asset the principal can NEVER match by band (deny arm).
-        let denied_asset = team_asset(vec!["someone-elses-group".to_string()]);
-        // The principal is an instance admin (PDT-native).
+    /// The STRANGER-ADMIN: ONLY the instance-admins membership — the live
+    /// estate's seeded shape (c0c606c6 (b)). The seed makes the admin a
+    /// workspace_member too: the LEG 3 base arm then admits every TEAM row
+    /// WITHOUT the bypass — exactly the redundancy the #678 weigh measured
+    /// (18,720/18,720 audited reads widened nothing).
+    async fn seed_stranger_admin(services: &Services, sub: &str) {
         let admins = services
             .groups()
             .get_group_by_name(INSTANCE_ADMINS_GROUP)
@@ -3077,40 +3214,553 @@ mod native_groups_merge_tests {
             .expect("the distinguished group is seeded by migration 002");
         services
             .groups()
-            .add_member(&admins.id, "admin-sub", "seeder")
+            .add_member(&admins.id, sub, "seeder")
             .await
             .expect("add admin member");
+    }
+
+    async fn admin_bypass_entries(services: &Services) -> Vec<crate::models::AuditEntry> {
+        services
+            .audit()
+            .list(None, None, None, Some("admin_bypass"), 1000, None)
+            .await
+            .expect("audit list")
+            .0
+    }
+
+    /// A FAILING AUDIT PLANE for the fail-loud pin: every verb delegates to
+    /// the real repository EXCEPT `create`, which fails.
+    struct FailingAudit(std::sync::Arc<dyn crate::repository::traits::AuditRepository>);
+
+    #[async_trait::async_trait]
+    impl crate::repository::traits::AuditRepository for FailingAudit {
+        async fn create(
+            &self,
+            _entity_type: &str,
+            _entity_id: &str,
+            _action: AuditAction,
+            _changes: serde_json::Value,
+            _user_id: &str,
+        ) -> crate::error::Result<crate::models::AuditEntry> {
+            Err(ApiError::Internal("audit plane down (test)".to_string()))
+        }
+        async fn list(
+            &self,
+            entity_type: Option<&str>,
+            entity_id: Option<&str>,
+            user_id: Option<&str>,
+            action: Option<&str>,
+            limit: i64,
+            cursor: Option<&str>,
+        ) -> crate::error::Result<(Vec<crate::models::AuditEntry>, Option<String>)> {
+            self.0
+                .list(entity_type, entity_id, user_id, action, limit, cursor)
+                .await
+        }
+        async fn get_entity_history(
+            &self,
+            entity_type: &str,
+            entity_id: &str,
+            limit: i64,
+        ) -> crate::error::Result<Vec<crate::models::AuditEntry>> {
+            self.0
+                .get_entity_history(entity_type, entity_id, limit)
+                .await
+        }
+        async fn count_before(
+            &self,
+            cutoff: chrono::DateTime<chrono::Utc>,
+        ) -> crate::error::Result<i64> {
+            self.0.count_before(cutoff).await
+        }
+        async fn sample_before(
+            &self,
+            cutoff: chrono::DateTime<chrono::Utc>,
+            limit: i64,
+        ) -> crate::error::Result<Vec<crate::models::AuditEntry>> {
+            self.0.sample_before(cutoff, limit).await
+        }
+        async fn ids_before(
+            &self,
+            cutoff: chrono::DateTime<chrono::Utc>,
+        ) -> crate::error::Result<Vec<String>> {
+            self.0.ids_before(cutoff).await
+        }
+        async fn list_by_ids(
+            &self,
+            ids: &[String],
+        ) -> crate::error::Result<Vec<crate::models::AuditEntry>> {
+            self.0.list_by_ids(ids).await
+        }
+        async fn delete_before(
+            &self,
+            cutoff: chrono::DateTime<chrono::Utc>,
+        ) -> crate::error::Result<u64> {
+            self.0.delete_before(cutoff).await
+        }
+    }
+
+    /// PIN 3 — ADMIN BYPASS, AUDIT-WHEN-WIDENS (Ruling ADD598, pdt v0.3.88;
+    /// flipped from 147a17fc's per-decision letter by the fixture law): a
+    /// member of the distinguished instance-admins group sees ALL assets
+    /// within the instance (Cedar-denied ones too). The bypass is AUDITED
+    /// only when it WIDENS — the ordinary arms deny; an ordinary-arm read
+    /// serves unaudited like every read.
+    #[tokio::test]
+    async fn admin_bypass_sees_all_and_audits_only_when_it_widens() {
+        let services = test_services().await;
+        let authorizer = test_authorizer();
+        seed_stranger_admin(&services, "admin-sub").await;
 
         let claims = claims_no_groups("admin-sub");
         let resolved = resolve_instance_authz(&services, &claims).await;
         assert!(resolved.admin_bypass, "instance-admins membership = bypass");
+        assert!(
+            resolved.workspace_member,
+            "the seeded admin IS a workspace member — the live estate's shape (the redundancy the weigh measured)"
+        );
 
-        // The bypass short-circuit: sees the Cedar-denied asset, audited.
-        let visible = filter_by_permission_batched_resolved(
+        // (1) A PRIVATE row by another creator: the ordinary arms DENY → the
+        // bypass IS a widening → served + AUDITED (one row, naming the asset).
+        let private = private_asset("private-1", "someone-else");
+        check_permission_resolved(
             &services,
             &authorizer,
             &claims,
             &resolved,
             Some("eynak-leaf"),
             "View",
-            vec![denied_asset],
+            &private,
         )
         .await
-        .expect("bypass filter succeeds");
-        assert_eq!(visible.len(), 1, "the admin bypass sees ALL assets");
+        .expect("the widening serves");
+        let entries = admin_bypass_entries(&services).await;
+        assert_eq!(entries.len(), 1, "ONE audit row per widening");
+        assert_eq!(entries[0].changes["detail"]["asset_id"], "private-1");
+        assert_eq!(entries[0].changes["detail"]["widening"], true);
+        assert_eq!(entries[0].user_id, "admin-sub");
+        assert_eq!(entries[0].entity_id, "eynak-leaf");
 
-        // AUDITED: the bypass decision is on the audit trail.
-        let entries = services
-            .audit()
-            .list(Some("instance"), Some("eynak-leaf"), None, None, 100, None)
-            .await
-            .expect("audit list")
-            .0;
+        // (2) The SAME admin's TEAM read (a band it holds no key for): the
+        // LEG 3 base arm admits it (the admin's membership row IS the
+        // workspace membership) → an ORDINARY read → served, NOT audited.
+        let team = team_asset(vec!["someone-elses-group".to_string()]);
+        check_permission_resolved(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &team,
+        )
+        .await
+        .expect("an ordinary read serves");
+        assert_eq!(
+            admin_bypass_entries(&services).await.len(),
+            1,
+            "an ordinary read writes NOTHING — still exactly the one widening row"
+        );
+
+        // (3) THE LIST REQUEST agrees: the same page serves whole (the
+        // filter form writes nothing) and the request's ONE write names
+        // ONLY the private id.
+        let page = vec![private.clone(), team.clone()];
+        let served = filter_by_permission_batched_resolved(
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            page.clone(),
+        );
+        assert_eq!(served.len(), 2, "the admin bypass sees ALL assets");
+        assert_eq!(
+            admin_bypass_entries(&services).await.len(),
+            1,
+            "the filter pass writes nothing"
+        );
+        audit_bypass_widening_once(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &page,
+        )
+        .await
+        .expect("the request's write");
+        let entries = admin_bypass_entries(&services).await;
+        assert_eq!(entries.len(), 2, "the list request wrote ONE entry");
+        // The listing is newest-first: the list entry is entries[0].
+        assert_eq!(entries[0].changes["detail"]["assets_visible"], 2);
+        assert_eq!(entries[0].changes["detail"]["assets_widened"], 1);
+        assert_eq!(
+            entries[0].changes["detail"]["widened_asset_ids"],
+            serde_json::json!(["private-1"])
+        );
+
+        // THE CONTROL — (2) was admitted by the ORDINARY arm, never by
+        // nothing: a non-admin outsider with NO membership is Forbidden on
+        // the same team row, and the bypass never fires for them.
+        let outsider = claims_no_groups("outsider-sub");
+        let outsider_resolved = resolve_instance_authz(&services, &outsider).await;
+        assert!(!outsider_resolved.admin_bypass);
+        assert!(!outsider_resolved.workspace_member);
+        let err = check_permission_resolved(
+            &services,
+            &authorizer,
+            &outsider,
+            &outsider_resolved,
+            Some("eynak-leaf"),
+            "View",
+            &team,
+        )
+        .await
+        .expect_err("the outsider has no arm");
+        assert!(matches!(err, ApiError::Forbidden(_)), "{err:?}");
+        let err = check_permission_resolved(
+            &services,
+            &authorizer,
+            &outsider,
+            &outsider_resolved,
+            Some("eynak-leaf"),
+            "View",
+            &private,
+        )
+        .await
+        .expect_err("the outsider is not the creator");
+        assert!(matches!(err, ApiError::Forbidden(_)), "{err:?}");
+        assert_eq!(
+            admin_bypass_entries(&services).await.len(),
+            2,
+            "no bypass, no audit — the stranger's denials are ordinary denials"
+        );
+    }
+
+    /// PIN — THE FAIL-LOUD PROPERTY, BYTE-IDENTICAL WHERE IT MATTERS: a
+    /// FAILED audit write DENIES the widening (never a silent widening);
+    /// an ordinary read never touches the audit plane and serves.
+    #[tokio::test]
+    async fn failed_audit_write_denies_the_widening_only() {
+        let pool = test_pool().await;
+        let real_audit: std::sync::Arc<dyn crate::repository::traits::AuditRepository> =
+            std::sync::Arc::new(SqliteAuditRepository::new(pool.clone()));
+        let services = Services::from_repositories(
+            SqliteAssetRepository::new(pool.clone()),
+            SqliteRelationRepository::new(pool.clone()),
+            SqliteCollectionRepository::new(pool.clone()),
+            FailingAudit(real_audit.clone()),
+            SqliteGroupRepository::new(pool.clone()),
+        );
+        let authorizer = test_authorizer();
+        seed_stranger_admin(&services, "admin-sub").await;
+        let claims = claims_no_groups("admin-sub");
+        let resolved = resolve_instance_authz(&services, &claims).await;
+        assert!(resolved.admin_bypass);
+
+        // The widening: the audit write fails → DENIED, loudly.
+        let err = check_permission_resolved(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &private_asset("private-1", "someone-else"),
+        )
+        .await
+        .expect_err("a widening the audit plane cannot record is denied");
+        assert!(matches!(err, ApiError::Internal(_)), "{err:?}");
+
+        // The list request's ONE write over the served page: the widening
+        // page → the write fails → DENIED (never a silent widening).
+        let page = vec![
+            private_asset("private-1", "someone-else"),
+            team_asset(vec!["someone-elses-group".to_string()]),
+        ];
         assert!(
-            entries
-                .iter()
-                .any(|e| e.action == crate::models::AuditAction::AdminBypass),
-            "the bypass must be audited (admin_bypass entry)"
+            audit_bypass_widening_once(
+                &services,
+                &authorizer,
+                &claims,
+                &resolved,
+                Some("eynak-leaf"),
+                "View",
+                &page,
+            )
+            .await
+            .is_err(),
+            "the request's widening write fails → denied"
+        );
+        // The filter passes themselves never touch the audit plane.
+        assert_eq!(
+            filter_by_permission_batched_resolved(
+                &authorizer,
+                &claims,
+                &resolved,
+                Some("eynak-leaf"),
+                "View",
+                page.clone(),
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            filter_by_permission_resolved(
+                &authorizer,
+                &claims,
+                &resolved,
+                Some("eynak-leaf"),
+                "View",
+                page.clone(),
+            )
+            .len(),
+            2
+        );
+
+        // The ordinary read: NO audit write is attempted → serves. (The
+        // audit plane is down; the ordinary arms do not depend on it.)
+        check_permission_resolved(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &team_asset(vec!["someone-elses-group".to_string()]),
+        )
+        .await
+        .expect("an ordinary read does not depend on the audit plane");
+        let quiet = vec![team_asset(vec!["someone-elses-group".to_string()]), {
+            let mut g = team_asset(vec![]);
+            g.auth_context = None;
+            g.id = "grandfathered-1".to_string();
+            g
+        }];
+        audit_bypass_widening_once(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &quiet,
+        )
+        .await
+        .expect("an all-ordinary served page writes nothing — the failing plane is never reached");
+        // Nothing was ever recorded by the failing plane — and nothing
+        // needed to be: the real repository behind it is EMPTY.
+        assert!(
+            real_audit
+                .list(None, None, None, None, 1000, None)
+                .await
+                .expect("real list")
+                .0
+                .is_empty(),
+            "an ordinary read never reached the audit plane"
+        );
+    }
+
+    /// PIN — THE LIST REQUEST'S ONE-ENTRY LETTER: the list forms (the
+    /// per-row AND the band-batched) and the count form NEVER write — they
+    /// serve; the request's ONE entry is `audit_bypass_widening_once` over
+    /// the page SERVED, naming the widened ids in page order, or NO entry
+    /// when nothing widened. The widening set IS the ordinary filter's
+    /// complement (the outsider's kept set pins it).
+    #[tokio::test]
+    async fn list_request_writes_one_entry_over_the_served_page_or_none() {
+        let services = test_services().await;
+        let authorizer = test_authorizer();
+        seed_stranger_admin(&services, "admin-sub").await;
+        let claims = claims_no_groups("admin-sub");
+        let resolved = resolve_instance_authz(&services, &claims).await;
+
+        let private = private_asset("private-1", "someone-else");
+        let team = team_asset(vec!["someone-elses-group".to_string()]);
+        let mut grandfathered = team_asset(vec![]);
+        grandfathered.auth_context = None;
+        grandfathered.id = "grandfathered-1".to_string();
+        let page = vec![private.clone(), team.clone(), grandfathered.clone()];
+        let quiet = vec![team.clone(), grandfathered.clone()];
+
+        // THE FORMS SERVE WHOLE AND WRITE NOTHING — the widening page and
+        // the quiet page alike (the passes are not served pages).
+        assert_eq!(
+            filter_by_permission_resolved(
+                &authorizer,
+                &claims,
+                &resolved,
+                Some("eynak-leaf"),
+                "View",
+                page.clone()
+            )
+            .len(),
+            3
+        );
+        assert_eq!(
+            filter_by_permission_batched_resolved(
+                &authorizer,
+                &claims,
+                &resolved,
+                Some("eynak-leaf"),
+                "View",
+                page.clone()
+            )
+            .len(),
+            3
+        );
+        let group = |visibility: Option<&str>, owner_groups: &str, count: u64| {
+            crate::models::SearchBandGroup {
+                created_by: "someone-else".to_string(),
+                visibility: visibility.map(str::to_string),
+                confidentiality: visibility.map(|_| String::new()),
+                // A NULL column is None on the wire (the repository's own
+                // row shape) — Some("NULL") would parse as the born-empty
+                // "" band, an ENFORCED row, not a grandfathered one.
+                owner_groups: if owner_groups == "NULL" {
+                    None
+                } else {
+                    Some(owner_groups.to_string())
+                },
+                status: None,
+                asset_type: None,
+                workspace: None,
+                seat: false,
+                count,
+            }
+        };
+        assert_eq!(
+            count_visible_by_band_resolved(
+                &authorizer,
+                &claims,
+                &resolved,
+                Some("eynak-leaf"),
+                "View",
+                vec![
+                    group(Some("private"), "[]", 1),
+                    group(Some("team"), "[\"someone-elses-group\"]", 1),
+                    group(None, "NULL", 1),
+                ],
+            ),
+            3,
+            "the bypass counts every live row"
+        );
+        assert!(
+            admin_bypass_entries(&services).await.is_empty(),
+            "the list forms and the count form NEVER write"
+        );
+
+        // THE REQUEST'S ONE WRITE: over the served page — ONE entry naming
+        // ONLY the private id, in page order, with the page's size.
+        audit_bypass_widening_once(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &page,
+        )
+        .await
+        .expect("the request's write");
+        let entries = admin_bypass_entries(&services).await;
+        assert_eq!(entries.len(), 1, "ONE entry per request");
+        assert_eq!(entries[0].changes["action"], "View");
+        assert_eq!(entries[0].changes["detail"]["assets_visible"], 3);
+        assert_eq!(entries[0].changes["detail"]["assets_widened"], 1);
+        assert_eq!(
+            entries[0].changes["detail"]["widened_asset_ids"],
+            serde_json::json!(["private-1"])
+        );
+        assert_eq!(entries[0].user_id, "admin-sub");
+        assert_eq!(entries[0].entity_id, "eynak-leaf");
+
+        // TWO WIDENED ROWS keep page order (private first, then a second
+        // private by yet another creator).
+        let mut page2 = page.clone();
+        page2.push(private_asset("private-2", "a-third-creator"));
+        audit_bypass_widening_once(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &page2,
+        )
+        .await
+        .expect("the request's write");
+        let entries = admin_bypass_entries(&services).await;
+        assert_eq!(
+            entries[0].changes["detail"]["widened_asset_ids"],
+            serde_json::json!(["private-1", "private-2"]),
+            "the widened ids in page order"
+        );
+
+        // THE QUIET PAGE (team + grandfathered — nothing widens): ZERO new
+        // entries; a grandfathered-only page too.
+        audit_bypass_widening_once(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &quiet,
+        )
+        .await
+        .expect("quiet page");
+        audit_bypass_widening_once(
+            &services,
+            &authorizer,
+            &claims,
+            &resolved,
+            Some("eynak-leaf"),
+            "View",
+            &[grandfathered.clone()],
+        )
+        .await
+        .expect("grandfathered page");
+        assert_eq!(
+            admin_bypass_entries(&services).await.len(),
+            2,
+            "an all-ordinary page writes NOTHING"
+        );
+
+        // A NON-BYPASS caller is a no-op (the ordinary filter already
+        // dropped what it dropped — nothing to record).
+        let outsider = claims_no_groups("outsider-sub");
+        let outsider_resolved = resolve_instance_authz(&services, &outsider).await;
+        audit_bypass_widening_once(
+            &services,
+            &authorizer,
+            &outsider,
+            &outsider_resolved,
+            Some("eynak-leaf"),
+            "View",
+            &page,
+        )
+        .await
+        .expect("no-op");
+        assert_eq!(admin_bypass_entries(&services).await.len(), 2);
+
+        // THE CONTROL: the widening set is the ordinary filter's complement —
+        // the outsider's per-row filter keeps exactly the grandfathered row
+        // (the private AND the team row are denied to a stranger).
+        let kept = filter_by_permission_resolved(
+            &authorizer,
+            &outsider,
+            &outsider_resolved,
+            Some("eynak-leaf"),
+            "View",
+            page.clone(),
+        );
+        assert_eq!(
+            kept.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["grandfathered-1"],
+            "the ordinary arms drop the private AND the team row for a stranger"
         );
     }
 

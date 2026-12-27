@@ -961,26 +961,26 @@ pub async fn list_assets(
     }
 
     // Batched Cedar filter (eea5bcff): one eval per distinct band tuple
-    // instead of one per row — the same shape search rides.
-    async fn filter_visible(
+    // instead of one per row — the same shape search rides. AUDIT (Ruling
+    // ADD598): this pass NEVER writes — the request's ONE widening entry is
+    // `audit_bypass_widening_once` over the page SERVED, below (the total
+    // pass and the walk's intermediate pages are not served pages).
+    fn filter_visible(
         tx: &TenantState,
         claims: &JwtClaims,
         resolved: &crate::cedar::enforcement::ResolvedAuthz,
         assets: Vec<Asset>,
-    ) -> crate::error::Result<Vec<Asset>> {
-        if let Some(authorizer) = tx.authorizer() {
-            crate::cedar::enforcement::filter_by_permission_batched_resolved(
-                tx.services(),
+    ) -> Vec<Asset> {
+        match tx.authorizer() {
+            Some(authorizer) => crate::cedar::enforcement::filter_by_permission_batched_resolved(
                 authorizer,
                 claims,
                 resolved,
                 tx.instance_id(),
                 "View",
                 assets,
-            )
-            .await
-        } else {
-            Ok(assets)
+            ),
+            None => assets,
         }
     }
 
@@ -1018,9 +1018,7 @@ pub async fn list_assets(
         crate::cedar::enforcement::visibility_prefilter(&claims, &resolved).as_ref(),
     )
     .await?;
-    let total = filter_visible(&tx, &claims, &resolved, all_matched)
-        .await?
-        .len() as u64;
+    let total = filter_visible(&tx, &claims, &resolved, all_matched).len() as u64;
 
     let walk_cap = params.limit.saturating_mul(20).max(400);
     let mut page_cursor = params.cursor.clone();
@@ -1037,7 +1035,7 @@ pub async fn list_assets(
         )
         .await?;
         walked += assets.len() as i64;
-        let vis = filter_visible(&tx, &claims, &resolved, assets).await?;
+        let vis = filter_visible(&tx, &claims, &resolved, assets);
         let need = (params.limit as usize).saturating_sub(visible.len());
         let page_fills = vis.len() >= need;
         let exact_fit_at_exhaustion = sql_next.is_none() && vis.len() == need;
@@ -1079,6 +1077,22 @@ pub async fn list_assets(
             }
         }
     };
+
+    // AUDIT-WHEN-WIDENS (Ruling ADD598): the request's ONE entry — over
+    // the page SERVED, naming the rows the ordinary arms would deny (or
+    // nothing when the page widened nothing). A failed write denies.
+    if let Some(authorizer) = tx.authorizer() {
+        crate::cedar::enforcement::audit_bypass_widening_once(
+            tx.services(),
+            authorizer,
+            &claims,
+            &resolved,
+            tx.instance_id(),
+            "View",
+            &visible,
+        )
+        .await?;
+    }
 
     Ok(Json(PaginatedResponse {
         data: visible,

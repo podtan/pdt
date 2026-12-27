@@ -206,27 +206,27 @@ pub async fn search(
 
     // Batched Cedar filter (eea5bcff): one eval per distinct band tuple
     // instead of one per row — a 904-row inbox was 904 Cedar evals per view.
-    // Phase 1b: the resolved inputs (merged groups + admin bypass + audit)
-    // ride the async wrapper.
-    async fn filter_visible(
+    // Phase 1b: the resolved inputs (merged groups + admin bypass) ride the
+    // wrapper. AUDIT (Ruling ADD598): this pass NEVER writes — the
+    // request's ONE widening entry is `audit_bypass_widening_once` over the
+    // page SERVED, below (the total pass and the walk's intermediate pages
+    // are not served pages).
+    fn filter_visible(
         tx: &TenantState,
         claims: &pep::oidc::types::JwtClaims,
         resolved: &crate::cedar::enforcement::ResolvedAuthz,
         assets: Vec<crate::models::Asset>,
-    ) -> crate::error::Result<Vec<crate::models::Asset>> {
-        if let Some(authorizer) = tx.authorizer() {
-            crate::cedar::enforcement::filter_by_permission_batched_resolved(
-                tx.services(),
+    ) -> Vec<crate::models::Asset> {
+        match tx.authorizer() {
+            Some(authorizer) => crate::cedar::enforcement::filter_by_permission_batched_resolved(
                 authorizer,
                 claims,
                 resolved,
                 tx.instance_id(),
                 "View",
                 assets,
-            )
-            .await
-        } else {
-            Ok(assets)
+            ),
+            None => assets,
         }
     }
 
@@ -283,18 +283,14 @@ pub async fn search(
         match groups {
             Some(groups) => {
                 if let Some(authorizer) = tx.authorizer() {
-                    Some(
-                        crate::cedar::enforcement::count_visible_by_band_resolved(
-                            tx.services(),
-                            authorizer,
-                            &claims,
-                            &resolved,
-                            tx.instance_id(),
-                            "View",
-                            groups,
-                        )
-                        .await?,
-                    )
+                    Some(crate::cedar::enforcement::count_visible_by_band_resolved(
+                        authorizer,
+                        &claims,
+                        &resolved,
+                        tx.instance_id(),
+                        "View",
+                        groups,
+                    ))
                 } else {
                     Some(groups.iter().map(|g| g.count).sum())
                 }
@@ -307,11 +303,7 @@ pub async fn search(
                     prefilter.as_ref(),
                 )
                 .await?;
-                Some(
-                    filter_visible(&tx, &claims, &resolved, all_matched)
-                        .await?
-                        .len() as u64,
-                )
+                Some(filter_visible(&tx, &claims, &resolved, all_matched).len() as u64)
             }
         }
     } else {
@@ -345,7 +337,7 @@ pub async fn search(
             .await?
         };
         walked += assets.len() as i64;
-        let vis = filter_visible(&tx, &claims, &resolved, assets).await?;
+        let vis = filter_visible(&tx, &claims, &resolved, assets);
         let need = (params.limit as usize).saturating_sub(visible.len());
         let page_fills = vis.len() >= need;
         let exact_fit_at_exhaustion = sql_next.is_none() && vis.len() == need;
@@ -383,6 +375,22 @@ pub async fn search(
                 break;
             }
         }
+    }
+
+    // AUDIT-WHEN-WIDENS (Ruling ADD598): the request's ONE entry — over
+    // the page SERVED, naming the rows the ordinary arms would deny (or
+    // nothing when the page widened nothing). A failed write denies.
+    if let Some(authorizer) = tx.authorizer() {
+        crate::cedar::enforcement::audit_bypass_widening_once(
+            tx.services(),
+            authorizer,
+            &claims,
+            &resolved,
+            tx.instance_id(),
+            "View",
+            &visible,
+        )
+        .await?;
     }
 
     if params.full_content {

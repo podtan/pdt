@@ -494,7 +494,6 @@ async fn assert_equivalence(
     );
 
     let materialized = filter_by_permission_batched_resolved(
-        services,
         authorizer,
         &scenario.claims,
         &scenario.resolved,
@@ -502,20 +501,15 @@ async fn assert_equivalence(
         "View",
         rows,
     )
-    .await
-    .expect("the materialized filter runs")
     .len() as u64;
     let counted = count_visible_by_band_resolved(
-        services,
         authorizer,
         &scenario.claims,
         &scenario.resolved,
         Some("leaf"),
         "View",
         groups,
-    )
-    .await
-    .expect("the band count runs");
+    );
 
     assert_eq!(
         counted, materialized,
@@ -582,16 +576,13 @@ async fn band_count_equals_the_materialized_total_across_seats_and_filters() {
     let summed: u64 = groups.iter().map(|g| g.count).sum();
     assert_eq!(summed, 8, "the seat holder's prefiltered superset: 5 open + the team seat row + its child + the PRIVATE seat row");
     let counted = count_visible_by_band_resolved(
-        &services,
         &authorizer,
         &holder.claims,
         &holder.resolved,
         Some("leaf"),
         "View",
         groups,
-    )
-    .await
-    .unwrap();
+    );
     assert_eq!(
         counted, 7,
         "and the verdicts narrow it to 7 — the private seat row is denied"
@@ -805,11 +796,15 @@ async fn band_shape_grandfathered_empty_tag_and_seat_fold() {
     pool.close().await;
 }
 
-/// ★ THE ADMIN CONTRACT: the bypass returns the whole count (12 — the
-/// match set, verdicts never consulted) and audits EXACTLY ONCE — the
-/// same single write the materialized path makes over the same set.
+/// ★ THE ADMIN CONTRACT under Ruling ADD598 (pdt v0.3.88): the bypass
+/// returns the whole count (13 — every live row) and the two FORMS write
+/// NOTHING (a form is a pass, not a served page — the request's ONE entry
+/// is the handler's `audit_bypass_widening_once` over the served page,
+/// pinned on the wire by tests/audit_when_widens_it.rs). This fixture DOES
+/// widen (a1 is another creator's PRIVATE row) — the materialized form
+/// and the count form still agree under the bypass.
 #[tokio::test]
-async fn admin_bypass_counts_the_whole_match_set_and_audits_once() {
+async fn admin_bypass_counts_the_whole_match_set_and_the_forms_never_write() {
     let pool = migrated_pool().await;
     seed(&pool).await;
     let services = services(pool.clone());
@@ -837,22 +832,18 @@ async fn admin_bypass_counts_the_whole_match_set_and_audits_once() {
         .unwrap()
         .unwrap();
     let counted = count_visible_by_band_resolved(
-        &services,
         &authorizer,
         &scenario.claims,
         &scenario.resolved,
         Some("leaf"),
         "View",
         groups,
-    )
-    .await
-    .expect("counted");
+    );
     assert_eq!(counted, 13, "the bypass counts every live row");
-    let after_count = audit_rows(&pool).await;
     assert_eq!(
-        after_count - before,
-        1,
-        "the bypass audits EXACTLY once per count"
+        audit_rows(&pool).await - before,
+        0,
+        "the count form NEVER writes (ADD598 — the request writes once, over the served page)"
     );
 
     let rows = services
@@ -861,7 +852,6 @@ async fn admin_bypass_counts_the_whole_match_set_and_audits_once() {
         .await
         .unwrap();
     let materialized = filter_by_permission_batched_resolved(
-        &services,
         &authorizer,
         &scenario.claims,
         &scenario.resolved,
@@ -869,18 +859,15 @@ async fn admin_bypass_counts_the_whole_match_set_and_audits_once() {
         "View",
         rows,
     )
-    .await
-    .unwrap()
     .len() as u64;
     assert_eq!(
         materialized, counted,
         "the two forms agree under the bypass too"
     );
-    let after_both = audit_rows(&pool).await;
     assert_eq!(
-        after_both - after_count,
-        1,
-        "the materialized path audits once as well"
+        audit_rows(&pool).await - before,
+        0,
+        "the materialized form NEVER writes either"
     );
     pool.close().await;
 }
@@ -1219,7 +1206,6 @@ async fn wire_total_rides_the_count_lane_and_matches_the_materialized_total() {
         .unwrap();
     assert_eq!(rows.len(), 10, "the match set holds all 10 live rows");
     let materialized = filter_by_permission_batched_resolved(
-        &band_services,
         &test_authorizer(),
         &dev_claims,
         &dev_resolved,
@@ -1227,8 +1213,6 @@ async fn wire_total_rides_the_count_lane_and_matches_the_materialized_total() {
         "View",
         rows,
     )
-    .await
-    .unwrap()
     .len();
     assert_eq!(
         materialized, 10,

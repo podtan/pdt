@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "pdt"
-version = "0.3.87"
+version = "0.3.88"
 dependencies = [
  "anyhow",
  "async-trait",
