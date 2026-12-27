@@ -15,7 +15,9 @@ use std::collections::HashMap;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
-use pdt::models::{CreateAssetRequest, CreateRelationRequest, RelationType, UpdateAssetRequest};
+use pdt::models::{
+    AdoptAssetRequest, CreateAssetRequest, CreateRelationRequest, RelationType, UpdateAssetRequest,
+};
 use pdt::repository::traits::AssetRepository;
 use pdt::repository::{
     SqliteAssetRepository, SqliteAuditRepository, SqliteCollectionRepository,
@@ -147,6 +149,86 @@ async fn an_uppercase_uuid_is_the_same_asset_on_every_id_lane() {
         matches!(err, pdt::error::ApiError::MalformedId(_)),
         "{err:?}"
     );
+}
+
+/// KAVOSH 5dca7a0b (v0.3.85): adopt is the ONE id-carrying write — the lane
+/// the v0.3.72 normalization missed. It stored its caller's id VERBATIM, so
+/// an UPPERCASE-adopted row was reachable by the v0.3.83 LIKE prefix and
+/// silently 404'd by v0.3.84's BINARY range while staying listed +
+/// searchable (a 404 that reads as honest absence; the ambiguity verdict
+/// itself moved with it). The cure is the same canonicalization every other
+/// lane takes, at the service boundary: "every stored id is the canonical
+/// form" holds by construction at the write.
+#[tokio::test]
+async fn an_uppercase_adopt_is_stored_canonical_and_stays_prefix_reachable() {
+    let services = setup_services().await;
+    let upper = "863CBAFF-1111-2222-3333-444444444444";
+    let canonical = "863cbaff-1111-2222-3333-444444444444";
+    let adopted = AssetService::adopt(
+        &services,
+        upper,
+        AdoptAssetRequest {
+            title: "k549 upper-adopt".to_string(),
+            content: None,
+            tags: Vec::new(),
+            metadata: HashMap::new(),
+            auth_context: None,
+            provenance: "kavosh 5dca7a0b — the case-twin fixture".to_string(),
+        },
+        "tester",
+    )
+    .await
+    .expect("adopt");
+    assert_eq!(adopted.id, canonical, "the stored id is the canonical form");
+
+    // No verbatim twin: the RAW getter (no service normalization) finds the
+    // row ONLY under the canonical spelling.
+    let err = services
+        .assets()
+        .get_by_id(upper)
+        .await
+        .expect_err("no uppercase-stored twin");
+    assert!(matches!(err, pdt::error::ApiError::NotFound(_)), "{err:?}");
+    let stored = services
+        .assets()
+        .get_by_id(canonical)
+        .await
+        .expect("the canonical row");
+    assert_eq!(stored.id, canonical);
+
+    // THE REGRESSION'S OWN HOLE, CLOSED: the hex-prefix lane reaches the row
+    // (v0.3.84's BINARY range is correct now that the stored form is
+    // canonical — the probe-side normalization was never the defect).
+    let by_prefix = AssetService::resolve(&services, "863cbaff")
+        .await
+        .expect("the 8-hex prefix reaches the adopted row");
+    assert_eq!(by_prefix.id, canonical);
+    let matches = services
+        .assets()
+        .get_by_id_prefix("863cbaff")
+        .await
+        .expect("prefix scan");
+    assert_eq!(matches.len(), 1, "exactly the canonical row: {matches:?}");
+
+    // The duplicate bar sees through case: the same uuid in any spelling is
+    // ONE row (before the cure a lowercase re-adopt created a case-twin —
+    // the verdict itself moved).
+    let err = AssetService::adopt(
+        &services,
+        canonical,
+        AdoptAssetRequest {
+            title: "the case twin".to_string(),
+            content: None,
+            tags: Vec::new(),
+            metadata: HashMap::new(),
+            auth_context: None,
+            provenance: "kavosh 5dca7a0b — the duplicate-bar probe".to_string(),
+        },
+        "tester",
+    )
+    .await
+    .expect_err("the duplicate bar refuses the case twin");
+    assert!(matches!(err, pdt::error::ApiError::Conflict(_)), "{err:?}");
 }
 
 /// KAVOSH'S COLLECTIONS DATUM (2026-12-24, via rahnama): the collection's

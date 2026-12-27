@@ -274,6 +274,15 @@ impl AssetService {
                     .to_string(),
             ));
         }
+        // KAVOSH 5dca7a0b (v0.3.85): adopt is the ONE id-carrying write, and
+        // it stored its caller's id VERBATIM — the lane the v0.3.72 case
+        // normalization missed. An UPPERCASE-adopted row was prefix-200 on
+        // the v0.3.83 LIKE and silently 404 on the v0.3.84 BINARY range
+        // while staying listed + searchable (a 404 that reads as honest
+        // absence). The same canonicalization every other lane takes
+        // (ADD576): "every stored id is the canonical form" is true by
+        // construction at the write — the live census stops being the guard.
+        let id = canonical_uuid_input(id);
         let inner = CreateAssetRequest {
             title: request.title,
             content: request.content,
@@ -283,7 +292,7 @@ impl AssetService {
         };
         services
             .assets()
-            .adopt(id, inner, user_id, &request.provenance)
+            .adopt(&id, inner, user_id, &request.provenance)
             .await
     }
 
