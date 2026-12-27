@@ -261,6 +261,42 @@ impl AuditService {
     /// The timestamp format inside the archive file name.
     pub const AUDIT_ARCHIVE_STAMP_FMT: &'static str = "%Y%m%dT%H%M%SZ";
 
+    /// The archive's creation instant from its NAME — `Some` iff the name is
+    /// the verb's exact `audit-archive-<stamp>.jsonl` shape with a parseable
+    /// stamp. THE classifier's one definition: the classification and the
+    /// verify re-read share it, so they can never disagree about what "own"
+    /// means.
+    fn own_archive_stamp(name: &str) -> Option<chrono::DateTime<Utc>> {
+        name.strip_prefix(Self::AUDIT_ARCHIVE_PREFIX)
+            .and_then(|rest| rest.strip_suffix(Self::AUDIT_ARCHIVE_SUFFIX))
+            .and_then(|s| {
+                chrono::NaiveDateTime::parse_from_str(s, Self::AUDIT_ARCHIVE_STAMP_FMT).ok()
+            })
+            .map(|t| t.and_utc())
+    }
+
+    /// ONE loud pass over a directory read: the verb's own files (path + the
+    /// name's stamp) and the count of every other entry (never touched). An
+    /// entry the read cannot deliver is an ERROR, never a skipped file — a
+    /// silent skip undercounts the inventory this verb reports.
+    fn classify_archives(
+        entries: std::fs::ReadDir,
+    ) -> std::io::Result<(Vec<(std::path::PathBuf, chrono::DateTime<Utc>)>, u64)> {
+        let mut own: Vec<(std::path::PathBuf, chrono::DateTime<Utc>)> = Vec::new();
+        let mut unrecognized = 0u64;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            match Self::own_archive_stamp(&name) {
+                Some(ts) if path.is_file() => own.push((path, ts)),
+                _ => unrecognized += 1,
+            }
+        }
+        Ok((own, unrecognized))
+    }
+
     /// THE ARCHIVE SWEEP (pdt v0.3.90 — Ruling ADD598 (e)(2), the CPO's GO: "a
     /// policy line without a reader is a claim, not a control"). The dated JSONL
     /// archives this verb writes are records with a retention: A FILE's
@@ -276,7 +312,11 @@ impl AuditService {
     ///    is the verb's).
     /// 3. DRY-RUN ZERO-WRITES: execute=false classifies and reports only.
     /// 4. THE VERIFY IS A RE-READ: `files_after` is counted from the directory
-    ///    again after the deletions — never derived as before − deleted.
+    ///    again after the deletions — never derived as before − deleted — by
+    ///    the SAME classifier; a re-read that cannot happen is an error naming
+    ///    the half-known state, never a zero (v0.3.91: both faces pinned at
+    ///    the unit layer — the in-process IT cannot see them, every phase's
+    ///    arithmetic equals its re-read).
     /// 5. A FAILED REMOVAL IS LOUD: the sweep returns Err naming the file and the
     ///    files already removed (a half-swept dir is reported, never silent).
     ///
@@ -303,9 +343,9 @@ impl AuditService {
                 .unwrap_or(serde_json::Value::Null),
         );
         // CLASSIFY: the verb's own archives (stamp parsed from the name) vs the
-        // directory's other entries (never touched).
-        let mut own: Vec<(std::path::PathBuf, chrono::DateTime<Utc>)> = Vec::new();
-        let mut unrecognized = 0u64;
+        // directory's other entries (never touched). ONE shared LOUD read —
+        // the same classifier the verify re-reads with (v0.3.91: an entry the
+        // read cannot deliver is an error, never a skipped file).
         let entries = match std::fs::read_dir(archive_dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -344,26 +384,13 @@ impl AuditService {
                 )))
             }
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                unrecognized += 1;
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let stamp = name
-                .strip_prefix(Self::AUDIT_ARCHIVE_PREFIX)
-                .and_then(|rest| rest.strip_suffix(Self::AUDIT_ARCHIVE_SUFFIX));
-            match stamp
-                .and_then(|s| {
-                    chrono::NaiveDateTime::parse_from_str(s, Self::AUDIT_ARCHIVE_STAMP_FMT).ok()
-                })
-                .map(|t| t.and_utc())
-            {
-                Some(ts) => own.push((path, ts)),
-                None => unrecognized += 1,
-            }
-        }
+        let (mut own, unrecognized) = Self::classify_archives(entries).map_err(|e| {
+            ApiError::Internal(format!(
+                "audit archive directory read failed ({}): {e} — sweep refused (a skipped \
+                     entry would undercount the inventory)",
+                archive_dir.display()
+            ))
+        })?;
         let before = own.len() as u64;
         report.insert(
             "archive_files_before".to_string(),
@@ -434,33 +461,179 @@ impl AuditService {
             serde_json::Value::from(deleted),
         );
         // THE VERIFY: a real re-read of the directory — the verb's own files
-        // that remain (never before − deleted).
+        // that remain (never before − deleted). v0.3.91: a re-read that
+        // CANNOT happen is LOUD — the remaining count is unknown, never a
+        // zero on a 200 over a directory nobody just read.
+        run_before_verify_hook();
         let after = std::fs::read_dir(archive_dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| e.path().is_file())
-                    .filter(|e| {
-                        let n = e.file_name().to_string_lossy().to_string();
-                        n.starts_with(Self::AUDIT_ARCHIVE_PREFIX)
-                            && n.ends_with(Self::AUDIT_ARCHIVE_SUFFIX)
-                            && n.strip_prefix(Self::AUDIT_ARCHIVE_PREFIX)
-                                .and_then(|r| r.strip_suffix(Self::AUDIT_ARCHIVE_SUFFIX))
-                                .and_then(|s| {
-                                    chrono::NaiveDateTime::parse_from_str(
-                                        s,
-                                        Self::AUDIT_ARCHIVE_STAMP_FMT,
-                                    )
-                                    .ok()
-                                })
-                                .is_some()
-                    })
-                    .count() as u64
-            })
-            .unwrap_or(0);
+            .and_then(|rd| Self::classify_archives(rd).map(|(remaining, _)| remaining.len() as u64))
+            .map_err(|e| {
+                ApiError::Internal(format!(
+                    "audit archive directory unreadable after the sweep ({}): {e} — {deleted} of \
+                     {} expired files removed; the remaining-files count is UNKNOWN, never \
+                     assumed 0 — re-read the directory",
+                    archive_dir.display(),
+                    expired.len()
+                ))
+            })?;
         report.insert(
             "archive_files_after".to_string(),
             serde_json::Value::from(after),
         );
         Ok(report)
+    }
+
+    /// TEST-ONLY (compiled out of every non-test build): arm the before-verify
+    /// seam — one shot, consumed by the next sweep on this thread.
+    #[cfg(test)]
+    pub(crate) fn test_set_before_verify_hook(hook: impl FnOnce() + 'static) {
+        TEST_HOOK_BEFORE_VERIFY.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// TEST-ONLY: disarm the seam (a sweep that returned early never leaks an
+    /// armed hook into the next test).
+    #[cfg(test)]
+    pub(crate) fn test_clear_before_verify_hook() {
+        TEST_HOOK_BEFORE_VERIFY.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+// TEST-ONLY seam (compiled out of every non-test build): fires once between
+// the delete loop and the verify re-read — the ONE window in which
+// "before − deleted" and the directory disagree when the directory changes.
+// Guard #4 is unobservable without it: in every IT phase the arithmetic
+// equals the re-read (Kavosh #554's M-C survived the v0.3.90 instrument).
+#[cfg(test)]
+thread_local! {
+    static TEST_HOOK_BEFORE_VERIFY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[inline]
+fn run_before_verify_hook() {
+    if let Some(hook) = TEST_HOOK_BEFORE_VERIFY.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn run_before_verify_hook() {}
+
+#[cfg(test)]
+mod archive_sweep_tests {
+    use super::*;
+
+    /// A per-pid, per-test scratch dir (the fixed-path collision class) that
+    /// removes itself.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "pdt_audit_sweep_unit_{}_{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            Scratch(dir)
+        }
+
+        /// Plant one of the verb's own archives, aged `days` by the NAME's stamp.
+        fn own(&self, days: i64) -> String {
+            let name = own_name(days);
+            std::fs::write(self.0.join(&name), b"{}\n").expect("plant own archive");
+            name
+        }
+
+        /// The directory's own-archive count, read by the TEST — independent
+        /// of the report under test.
+        fn own_count(&self) -> usize {
+            let entries = std::fs::read_dir(&self.0).expect("test re-read");
+            AuditService::classify_archives(entries)
+                .expect("test classify")
+                .0
+                .len()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn own_name(days: i64) -> String {
+        let stamp = (Utc::now() - chrono::Duration::days(days))
+            .format(AuditService::AUDIT_ARCHIVE_STAMP_FMT)
+            .to_string();
+        format!(
+            "{}{stamp}{}",
+            AuditService::AUDIT_ARCHIVE_PREFIX,
+            AuditService::AUDIT_ARCHIVE_SUFFIX
+        )
+    }
+
+    fn u(report: &serde_json::Map<String, serde_json::Value>, key: &str) -> u64 {
+        report
+            .get(key)
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| panic!("{key} must be a u64 in {report:?}"))
+    }
+
+    /// GUARD #4 PINNED (Kavosh #554 — M-C `after = before − deleted` survived
+    /// the v0.3.90 instrument): the after-count is the DIRECTORY's re-read,
+    /// never arithmetic. The seam plants a fresh own archive between the
+    /// delete loop and the verify: the arithmetic says 1, the directory says 2.
+    #[test]
+    fn verify_is_a_reread_never_before_minus_deleted() {
+        let scratch = Scratch::new();
+        let _expired = scratch.own(40);
+        let _fresh = scratch.own(2);
+        let dir = scratch.0.clone();
+        AuditService::test_set_before_verify_hook(move || {
+            std::fs::write(dir.join(own_name(1)), b"{}\n").expect("plant mid-sweep");
+        });
+        let report =
+            AuditService::audit_archive_sweep(Some(&scratch.0), Some(30), true).expect("execute");
+        AuditService::test_clear_before_verify_hook();
+        assert_eq!(u(&report, "archive_files_before"), 2, "{report:?}");
+        assert_eq!(u(&report, "archive_files_deleted"), 1, "{report:?}");
+        assert_eq!(
+            u(&report, "archive_files_after"),
+            2,
+            "THE RE-READ (fresh + the mid-sweep archive); before − deleted would say 1: {report:?}"
+        );
+        assert_eq!(
+            scratch.own_count(),
+            2,
+            "the directory agrees with the report"
+        );
+    }
+
+    /// THE LYING ZERO (guard #5's sibling, found while pinning #4): a re-read
+    /// that CANNOT happen after deletions is loud — never `archive_files_after:
+    /// 0` on a 200 over a half-known directory. The seam removes the directory
+    /// between the delete loop and the verify.
+    #[test]
+    fn unreadable_verify_is_loud_never_a_zero() {
+        let scratch = Scratch::new();
+        let _expired = scratch.own(40);
+        let _fresh = scratch.own(2);
+        let dir = scratch.0.clone();
+        AuditService::test_set_before_verify_hook(move || {
+            std::fs::remove_dir_all(&dir).expect("vanish the directory mid-sweep");
+        });
+        let err = AuditService::audit_archive_sweep(Some(&scratch.0), Some(30), true)
+            .expect_err("a re-read that cannot happen is an error, never a 200");
+        AuditService::test_clear_before_verify_hook();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unreadable after the sweep")
+                && msg.contains("1 of 1 expired files removed")
+                && msg.contains("UNKNOWN"),
+            "{msg}"
+        );
     }
 }
