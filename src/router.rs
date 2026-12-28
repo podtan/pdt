@@ -17,10 +17,12 @@
 use std::sync::Arc;
 
 use axum::{
+    http::{Method, Request, Response, StatusCode},
     routing::{delete, get, patch, post, put},
     Router,
 };
 use tower_http::{
+    classify::{ClassifiedResponse, MakeClassifier, NeverClassifyEos, ServerErrorsFailureClass},
     cors::{Any, CorsLayer},
     trace::TraceLayer,
 };
@@ -74,6 +76,88 @@ async fn request_duration_logger(
         tracing::info!("{method} {path} → {status} {ms}ms caller={caller}");
     }
     resp
+}
+
+// ─────────── THE LOG CLASS of the statement budget's answer (nghr c494f29e) ───────────
+//
+// `TraceLayer::new_for_http()` is tower-http's DEFAULT classifier
+// (`ServerErrorsAsFailures`): EVERY 5xx is a failure, and `DefaultOnFailure` logs it at
+// ERROR — one line per DESIGNED answer, so an operator's `-p err` census read non-zero
+// BY DESIGN wherever the walker polled a hot store (43 lines at kavosh's census; 24 by
+// 03:50Z after the 02:15Z boot). A LOG LEVEL IS A CLAIM ABOUT AN EVENT'S MEANING
+// (ADD598's W331 law): the budget's in-contract 504 on the staleness route is the
+// route's ANSWER by construction (the route has no upstream — nothing timed out
+// except the route's own wait on its store), so it is not a failure. The cure is the
+// classification at the SERVICE, keyed on the ROUTE + the STATUS — never on a body a
+// classifier cannot read, never on a new header the document would have to carry. The
+// WARN + BUDGET lines (paydar's pairing instrument) come from `ApiError::StatementBudget`,
+// not from this layer, and are untouched. The default layer on every OTHER route keeps
+// the stock behaviour byte for byte (pinned against `ServerErrorsAsFailures` itself).
+
+/// The one route that installs the statement budget (RULING AO, ADD596): its GET's 504
+/// is the budget's answer. An exact path — a sub-path is not the route.
+pub const STALENESS_PATH: &str = "/api/search/staleness";
+
+/// THE CLASSIFIER AS A PURE FUNCTION: `(status, is_budget_route) → class`. A 504 ON the
+/// budget route is `Ok(())` — the in-contract answer; every other 5xx there, and a 504
+/// anywhere else, keeps the default class (`Err` = ERROR). Pinned in `classify_tests`;
+/// the wire leg in `tests/statement_budget_it.rs` (a cut leaves no `on_failure` event).
+pub(crate) fn classify_budget_response(
+    status: StatusCode,
+    budget_route: bool,
+) -> Result<(), ServerErrorsFailureClass> {
+    if status.is_server_error() && !(budget_route && status == StatusCode::GATEWAY_TIMEOUT) {
+        Err(ServerErrorsFailureClass::StatusCode(status))
+    } else {
+        Ok(())
+    }
+}
+
+/// The route key: exactly the GET on the staleness path.
+pub(crate) fn is_statement_budget_route(method: &Method, path: &str) -> bool {
+    *method == Method::GET && path == STALENESS_PATH
+}
+
+/// The response classifier for ONE request (its route key fixed at the request).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BudgetRouteClassifier {
+    budget_route: bool,
+}
+
+impl tower_http::classify::ClassifyResponse for BudgetRouteClassifier {
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn classify_response<B>(
+        self,
+        res: &Response<B>,
+    ) -> ClassifiedResponse<Self::FailureClass, Self::ClassifyEos> {
+        ClassifiedResponse::Ready(classify_budget_response(res.status(), self.budget_route))
+    }
+
+    fn classify_error<E>(self, error: &E) -> Self::FailureClass
+    where
+        E: std::fmt::Display + 'static,
+    {
+        ServerErrorsFailureClass::Error(error.to_string())
+    }
+}
+
+/// The make-classifier: the stock `ServerErrorsAsFailures` on every route, the budget
+/// route's in-contract 504 excepted — the ONLY difference from `new_for_http()`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BudgetRouteMakeClassifier;
+
+impl MakeClassifier for BudgetRouteMakeClassifier {
+    type Classifier = BudgetRouteClassifier;
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn make_classifier<B>(&self, req: &Request<B>) -> Self::Classifier {
+        BudgetRouteClassifier {
+            budget_route: is_statement_budget_route(req.method(), req.uri().path()),
+        }
+    }
 }
 
 /// Build the PDT router: public health route + authenticated-by-default
@@ -188,7 +272,7 @@ pub fn build_router(
         // Staleness probe (LEG 2 rider — payam contract §C.2): ONE
         // indexed aggregate (max updated_at + count) over the
         // caller-visible match set. Authenticated like every read plane.
-        .route("/api/search/staleness", get(handlers::search::staleness))
+        .route(STALENESS_PATH, get(handlers::search::staleness))
         // Role model (1552c098) — sub-keyed resolution for the PEP authz path
         .route("/api/roles/{sub}", get(handlers::roles::get_roles))
         // Groups (PDT-native per-instance groups, a9f91cfb — the authz
@@ -302,7 +386,7 @@ pub fn build_router(
         )
         // Middleware (auth + tracing + CORS + the duration logger)
         .layer(axum::middleware::from_fn(request_duration_logger))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new(BudgetRouteMakeClassifier))
         .layer(auth_layer.clone())
         .layer(
             CorsLayer::new()
@@ -332,4 +416,150 @@ pub fn build_router(
         .merge(protected_routes)
         .merge(swagger_routes)
         .with_state((tenant_manager, authorizer.map(Arc::new)))
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+    use tower_http::classify::{ClassifyResponse, ServerErrorsAsFailures};
+
+    fn is_failure(status: StatusCode, budget_route: bool) -> bool {
+        classify_budget_response(status, budget_route).is_err()
+    }
+
+    fn stock_is_failure(status: StatusCode) -> bool {
+        let res: Response<()> = Response::builder()
+            .status(status)
+            .body(())
+            .expect("response");
+        matches!(
+            ServerErrorsAsFailures::default().classify_response(&res),
+            ClassifiedResponse::Ready(Err(_))
+        )
+    }
+
+    /// THE PIN (1): the budget route's own 504 is NOT a failure — the in-contract answer.
+    #[test]
+    fn the_budget_route_s_own_504_is_not_a_failure() {
+        assert!(!is_failure(StatusCode::GATEWAY_TIMEOUT, true));
+        assert!(matches!(
+            classify_budget_response(StatusCode::GATEWAY_TIMEOUT, true),
+            Ok(())
+        ));
+    }
+
+    /// THE PIN (2): a 500 on the same route is STILL a failure — the exception is one status.
+    #[test]
+    fn a_500_on_the_budget_route_is_still_a_failure() {
+        assert!(is_failure(StatusCode::INTERNAL_SERVER_ERROR, true));
+        assert!(matches!(
+            classify_budget_response(StatusCode::INTERNAL_SERVER_ERROR, true),
+            Err(ServerErrorsFailureClass::StatusCode(
+                StatusCode::INTERNAL_SERVER_ERROR
+            ))
+        ));
+    }
+
+    /// THE PIN (3): a 504 on ANY other route is still a failure (rahnama's re-open line keeps its teeth).
+    #[test]
+    fn a_504_on_any_other_route_is_still_a_failure() {
+        assert!(is_failure(StatusCode::GATEWAY_TIMEOUT, false));
+        assert!(matches!(
+            classify_budget_response(StatusCode::GATEWAY_TIMEOUT, false),
+            Err(ServerErrorsFailureClass::StatusCode(
+                StatusCode::GATEWAY_TIMEOUT
+            ))
+        ));
+    }
+
+    /// Every OTHER 5xx on the budget route stays a failure — 503 included (the cold-set lane's
+    /// future retryable answer is its own class, never this exception's).
+    #[test]
+    fn every_other_5xx_on_the_budget_route_stays_a_failure() {
+        for s in [
+            StatusCode::NOT_IMPLEMENTED,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+            StatusCode::INSUFFICIENT_STORAGE,
+        ] {
+            assert!(is_failure(s, true), "{s} on the budget route");
+        }
+    }
+
+    /// Non-5xx is never a failure on either route (the stock class's other half).
+    #[test]
+    fn non_5xx_is_never_a_failure_on_either_route() {
+        for s in [
+            StatusCode::OK,
+            StatusCode::CREATED,
+            StatusCode::NOT_FOUND,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::CONFLICT,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(!is_failure(s, true), "{s} on the budget route");
+            assert!(!is_failure(s, false), "{s} elsewhere");
+        }
+    }
+
+    /// THE DEFAULT LAYER ON EVERY OTHER ROUTE IS THE STOCK CLASSIFIER, status for status.
+    #[test]
+    fn off_the_budget_route_the_class_is_the_stock_class_status_for_status() {
+        for code in 100..=599 {
+            let s = StatusCode::from_u16(code).expect("status");
+            assert_eq!(is_failure(s, false), stock_is_failure(s), "{s}");
+        }
+    }
+
+    /// THE ROUTE KEY is exactly the GET on the staleness path — never a sub-path, a sibling,
+    /// the query-string form, or another method.
+    #[test]
+    fn the_route_key_is_exactly_the_get_on_the_staleness_path() {
+        assert!(is_statement_budget_route(
+            &Method::GET,
+            "/api/search/staleness"
+        ));
+        assert!(!is_statement_budget_route(
+            &Method::POST,
+            "/api/search/staleness"
+        ));
+        assert!(!is_statement_budget_route(&Method::GET, "/api/search"));
+        assert!(!is_statement_budget_route(
+            &Method::GET,
+            "/api/search/staleness/extra"
+        ));
+        assert!(!is_statement_budget_route(
+            &Method::GET,
+            "/api/search/stalenessx"
+        ));
+        assert!(!is_statement_budget_route(&Method::GET, "/api/assets"));
+    }
+
+    /// The make-classifier fixes the key from the REQUEST: the budget route's request gets the
+    /// keyed classifier; the registry's own route table names the path by the const (one definition).
+    #[test]
+    fn the_make_classifier_reads_the_key_from_the_request() {
+        let budget_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/search/staleness?tag=type%3Amessage")
+            .body(())
+            .expect("request");
+        assert!(
+            BudgetRouteMakeClassifier
+                .make_classifier(&budget_req)
+                .budget_route
+        );
+        let other_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/search?q=x")
+            .body(())
+            .expect("request");
+        assert!(
+            !BudgetRouteMakeClassifier
+                .make_classifier(&other_req)
+                .budget_route
+        );
+    }
 }

@@ -500,3 +500,116 @@ async fn a_prefilter_carrying_probe_is_cut_at_the_budget_too() {
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ─────────────── the LOG CLASS: the budget's answer is not a failure ───────────────
+// nghr c494f29e (pdt v0.3.92): through the production router, a cut leaves ZERO
+// `tower_http::trace::on_failure` events — the default classifier logged EVERY 5xx at
+// ERROR, one line per designed answer, so an operator's `-p err` census was non-zero BY
+// DESIGN wherever the walker polled a hot store — while the WARN + BUDGET lines the
+// pairing pin reads (paydar's ×3 · kavosh's ×43) are UNMOVED: they come from
+// `ApiError::StatementBudget`, never from the trace layer. THE PRE-CURE (v0.3.91): this
+// leg RED — the on_failure event present. The capture is a process-global subscriber
+// with ONE recording layer (WARN and above), installed once; a probe event proves the
+// capture is live before any verdict (an uninstalled capture FAILS this leg — a vacuous
+// pass is not a pass).
+
+#[derive(Clone, Default)]
+struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S> tracing_subscriber::Layer<S> for Capture
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct V(String);
+        impl tracing::field::Visit for V {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0.push_str(&format!(" {:?}", value));
+                } else {
+                    self.0.push_str(&format!(" {}={:?}", field.name(), value));
+                }
+            }
+        }
+        let mut v = V(String::new());
+        event.record(&mut v);
+        self.0.lock().unwrap().push(format!(
+            "{} {}{}",
+            event.metadata().target(),
+            event.metadata().level(),
+            v.0
+        ));
+    }
+}
+
+static CAPTURE: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
+
+fn capture() -> &'static Capture {
+    CAPTURE.get_or_init(Capture::default)
+}
+
+/// Install once; then PROVE the capture is live with a probe event — never a vacuous pass.
+fn capture_live_from() -> usize {
+    use tracing_subscriber::prelude::*;
+    let _ = tracing_subscriber::registry()
+        .with(capture().clone())
+        .with(tracing_subscriber::filter::LevelFilter::WARN)
+        .try_init();
+    let before = capture().0.lock().unwrap().len();
+    tracing::warn!("canary-probe: the log-class leg's capture probe");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let events = capture().0.lock().unwrap();
+    let live = events[before..]
+        .iter()
+        .any(|e| e.contains("the log-class leg's capture probe"));
+    assert!(
+        live,
+        "the capture is NOT installed — this leg would pass vacuously; refuse"
+    );
+    events.len()
+}
+
+#[tokio::test]
+async fn the_budget_answer_is_not_a_failure_a_cut_leaves_no_on_failure_event() {
+    let from = capture_live_from();
+    let dir = scratch_dir("logclass");
+    let pool = migrated_file_pool(&dir).await;
+    seed_hot_shape(&pool, 200_000).await;
+    let services = services_with_budget(pool.clone(), Some(Duration::from_millis(1)));
+    let tenant_manager = TenantPoolManager::new(services, dir.clone(), Vec::new());
+    let app = build_router(tenant_manager, dev_auth(), None);
+
+    let (status, body) = get(&app, WALKER_FORM).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "the cut: {body}");
+    assert_eq!(body["error"].as_str(), Some("statement_budget_exhausted"));
+
+    let events: Vec<String> = capture().0.lock().unwrap()[from..].to_vec();
+    let on_failure: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("tower_http::trace::on_failure"))
+        .collect();
+    assert!(
+        on_failure.is_empty(),
+        "the designed 504 is the budget's IN-CONTRACT answer — never a failure; on_failure events: {on_failure:?}"
+    );
+    let budget_warn: Vec<&String> = events
+        .iter()
+        .filter(|e| e.contains("statement budget exhausted"))
+        .collect();
+    assert!(
+        !budget_warn.is_empty(),
+        "the WARN + BUDGET line (the pairing pin's instrument) is UNMOVED: {events:?}"
+    );
+    assert!(
+        budget_warn.iter().all(|e| e.contains("budget_ms=")
+            && e.contains("elapsed_ms=")
+            && e.contains("statement=")),
+        "the pairing's fields ride the line: {budget_warn:?}"
+    );
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

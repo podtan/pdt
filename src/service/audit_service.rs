@@ -284,6 +284,12 @@ impl AuditService {
     ) -> std::io::Result<(Vec<(std::path::PathBuf, chrono::DateTime<Utc>)>, u64)> {
         let mut own: Vec<(std::path::PathBuf, chrono::DateTime<Utc>)> = Vec::new();
         let mut unrecognized = 0u64;
+        // TEST-ONLY: the per-dirent fault plane this filesystem does not have (nghr 9d438189's
+        // M-F — the per-entry loudness below was unpinned because no real ReadDir could be made to
+        // fail on ONE entry). Compiled out of every non-test build; the injected error rides the
+        // loop's own `entry?` — the SAME path a real per-entry read failure takes.
+        #[cfg(test)]
+        let entries = TestEntryFault::wrap(entries);
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
@@ -483,6 +489,20 @@ impl AuditService {
         Ok(report)
     }
 
+    /// TEST-ONLY (compiled out of every non-test build): arm the per-dirent
+    /// fault plane at the given ordinal (1-based) — every pin clears it at its
+    /// first line and its end (a leaked arm would fault the next test's read).
+    #[cfg(test)]
+    pub(crate) fn test_set_entry_fault_at(ordinal: u64) {
+        TEST_ENTRY_FAULT_AT.with(|c| c.set(Some(ordinal)));
+    }
+
+    /// TEST-ONLY: disarm the per-dirent fault plane.
+    #[cfg(test)]
+    pub(crate) fn test_clear_entry_fault() {
+        TEST_ENTRY_FAULT_AT.with(|c| c.set(None));
+    }
+
     /// TEST-ONLY (compiled out of every non-test build): arm the before-verify
     /// seam — one shot, consumed by the next sweep on this thread.
     #[cfg(test)]
@@ -507,6 +527,49 @@ impl AuditService {
 thread_local! {
     static TEST_HOOK_BEFORE_VERIFY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// TEST-ONLY (compiled out of every non-test build): the per-dirent fault plane — a wrapper over
+/// the real `ReadDir` that yields ONE injected `Err` at the armed ordinal (1-based), then passes
+/// every real entry through. The classifier's `entry?` is the line under pin: under M-F
+/// (`Err(_) => continue`) the injected failure is swallowed and the pin goes red.
+#[cfg(test)]
+struct TestEntryFault {
+    inner: std::fs::ReadDir,
+    fault_at: Option<u64>,
+    seen: u64,
+}
+
+#[cfg(test)]
+impl TestEntryFault {
+    fn wrap(inner: std::fs::ReadDir) -> Self {
+        TestEntryFault {
+            inner,
+            fault_at: TEST_ENTRY_FAULT_AT.with(std::cell::Cell::get),
+            seen: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Iterator for TestEntryFault {
+    type Item = std::io::Result<std::fs::DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.seen += 1;
+        if Some(self.seen) == self.fault_at {
+            return Some(Err(std::io::Error::other(
+                "injected per-entry read failure (test seam, nghr 9d438189 M-F)",
+            )));
+        }
+        self.inner.next()
+    }
+}
+
+// A `//` on purpose: a `///` on a thread_local! warns "unused doc comment" in the lib-TEST profile only.
+#[cfg(test)]
+thread_local! {
+    static TEST_ENTRY_FAULT_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -628,6 +691,39 @@ mod archive_sweep_tests {
             foreign.is_file(),
             "the foreign-prefixed file is never counted, never touched"
         );
+    }
+
+    /// THE PER-ENTRY LOUDNESS (nghr 9d438189's M-F — saman's NAMED-UNPINNED at v0.3.91,
+    /// kavosh-confirmed): a directory entry the read cannot deliver is an ERROR, never a skipped
+    /// file — a skip undercounts the inventory the verb reports. The fault plane is test-only (the
+    /// wrapper yields one injected Err at the armed ordinal); the fault rides the loop's own
+    /// `entry?` — under M-F (`Err(_) => continue`) the sweep proceeds and this pin goes RED.
+    #[test]
+    fn entry_read_failure_refuses_the_sweep_never_a_skip() {
+        AuditService::test_clear_entry_fault();
+        let scratch = Scratch::new();
+        let _expired = scratch.own(40);
+        let _fresh = scratch.own(2);
+        AuditService::test_set_entry_fault_at(1);
+        let err = AuditService::audit_archive_sweep(Some(&scratch.0), Some(30), true)
+            .expect_err("a per-entry read failure REFUSES the sweep");
+        AuditService::test_clear_entry_fault();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("read failed")
+                && msg.contains("sweep refused")
+                && msg.contains("undercount"),
+            "the refusal names its class: {msg}"
+        );
+        assert_eq!(
+            scratch.own_count(),
+            2,
+            "NOTHING was deleted — the classification is the gate before the delete loop"
+        );
+        // The control: the same scratch, the plane disarmed, sweeps exactly the expired file.
+        let report = AuditService::audit_archive_sweep(Some(&scratch.0), Some(30), true)
+            .expect("disarmed: sweeps");
+        assert_eq!(u(&report, "archive_files_deleted"), 1, "{report:?}");
     }
 
     /// THE LYING ZERO (guard #5's sibling, found while pinning #4): a re-read
