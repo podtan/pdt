@@ -586,11 +586,19 @@ mod archive_sweep_tests {
     /// the v0.3.90 instrument): the after-count is the DIRECTORY's re-read,
     /// never arithmetic. The seam plants a fresh own archive between the
     /// delete loop and the verify: the arithmetic says 1, the directory says 2.
+    /// ★ THE SHARED CLASSIFIER PINNED (Kavosh #555 — M-E: a verify counting a
+    /// LOOSER own-set (prefix + suffix, no stamp parse) survived a scratch of
+    /// own files only): a foreign file with the verb's prefix and an
+    /// unparseable stamp sits in the scratch BEFORE the sweep — unrecognized
+    /// by the classification, never counted by the verify, never touched. The
+    /// IT's own foreign specimen, adopted at the unit layer.
     #[test]
     fn verify_is_a_reread_never_before_minus_deleted() {
         let scratch = Scratch::new();
         let _expired = scratch.own(40);
         let _fresh = scratch.own(2);
+        let foreign = scratch.0.join("audit-archive-not-a-stamp.jsonl");
+        std::fs::write(&foreign, b"foreign\n").expect("plant the foreign-prefixed file (M-E)");
         let dir = scratch.0.clone();
         AuditService::test_set_before_verify_hook(move || {
             std::fs::write(dir.join(own_name(1)), b"{}\n").expect("plant mid-sweep");
@@ -601,14 +609,24 @@ mod archive_sweep_tests {
         assert_eq!(u(&report, "archive_files_before"), 2, "{report:?}");
         assert_eq!(u(&report, "archive_files_deleted"), 1, "{report:?}");
         assert_eq!(
+            u(&report, "archive_unrecognized_files"),
+            1,
+            "the foreign-prefixed file is unrecognized, never a candidate: {report:?}"
+        );
+        assert_eq!(
             u(&report, "archive_files_after"),
             2,
-            "THE RE-READ (fresh + the mid-sweep archive); before − deleted would say 1: {report:?}"
+            "THE RE-READ (fresh + the mid-sweep archive); before − deleted would say 1; a verify \
+             counting a looser own-set would say 3 (M-E): {report:?}"
         );
         assert_eq!(
             scratch.own_count(),
             2,
             "the directory agrees with the report"
+        );
+        assert!(
+            foreign.is_file(),
+            "the foreign-prefixed file is never counted, never touched"
         );
     }
 
