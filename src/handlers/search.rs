@@ -198,7 +198,7 @@ pub async fn search(
     // memberships, so Degraded only refuses when BOTH sources are empty
     // (zero = zero, honestly).
     let claims = crate::cedar::enforcement::extract_claims_for_cedar(&user);
-    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
     if enrichment == crate::auth::AuthEnrichment::Degraded && resolved.effective_groups.is_empty() {
         return Err(ApiError::AuthDegraded);
     }
@@ -499,7 +499,7 @@ pub async fn staleness(
     Query(params): Query<StalenessParams>,
 ) -> Result<Json<StalenessProbe>> {
     let claims = crate::cedar::enforcement::extract_claims_for_cedar(&user);
-    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
     if enrichment == crate::auth::AuthEnrichment::Degraded && resolved.effective_groups.is_empty() {
         return Err(ApiError::AuthDegraded);
     }

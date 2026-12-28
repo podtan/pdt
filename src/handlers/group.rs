@@ -276,6 +276,14 @@ pub async fn resolve_member_groups(
     if let Some(instance_id) = tx.instance_id() {
         let walk =
             crate::cedar::enforcement::chain_memberships(&tx.pool, instance_id, &member_id).await;
+        // ★ THE ANCESTOR-UNOPENABLE FACE (ADD603 — pdt v0.3.94): a resolve
+        // served without an ancestor's groups is a lying absence on a read
+        // — 503 retryable:true, the same refusal the evaluator answers.
+        if let Some(ancestor) = &walk.unopenable_ancestor {
+            return Err(crate::error::ApiError::AncestorStoreUnopenable {
+                ancestor: ancestor.clone(),
+            });
+        }
         groups.extend(walk.groups.iter().cloned());
         groups.sort();
         groups.dedup();

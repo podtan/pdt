@@ -1,7 +1,7 @@
 //! Error types for PDT API
 
 use axum::{
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -99,6 +99,29 @@ pub enum ApiError {
         budget_ms: u64,
         elapsed_ms: u64,
     },
+
+    /// THE COLD-START CLASS's OWN-STORE FACE (pdt v0.3.94 — nghr 8ea72a5c,
+    /// design 07d0724d piece (3)): the request's own tenant store could
+    /// not be opened because a writer held it past the busy_timeout — a
+    /// TRANSIENT contention state, retryable by construction (a failed
+    /// lazy open is not cached; the next request re-pays it and succeeds
+    /// once the lock clears). 503 + Retry-After so the client classifies
+    /// retryable from the STATUS — never the 500 that said "I broke" for
+    /// "busy, try again". Every OTHER resolution error stays 500 (the
+    /// honesty of the split is the point).
+    #[error("Tenant store busy: instance {instance} — {detail}")]
+    TenantStoreBusy { instance: String, detail: String },
+
+    /// THE ANCESTOR-UNOPENABLE FACE (ADD603 — the cold-start class's
+    /// SECOND face): the chain-walk's ancestor store could not be opened
+    /// within the wait, and an authorization decision computed WITHOUT the
+    /// ancestor's native groups is not a decision — a narrower one served
+    /// as if complete (a lying absence on a read, a false deny on a write).
+    /// The rider's degrade-to-200 is RETIRED for this face: the request
+    /// answers 503 retryable:true and the decision is NOT served; the WARN
+    /// stays as the operator's instrument.
+    #[error("Ancestor store unopenable: {ancestor}")]
+    AncestorStoreUnopenable { ancestor: String },
 }
 
 /// Error response format
@@ -239,6 +262,48 @@ impl IntoResponse for ApiError {
                     Json(serde_json::json!({
                         "error": "auth_degraded",
                         "retryable": true,
+                        "request_id": request_id,
+                    })),
+                )
+                    .into_response();
+            }
+            ApiError::TenantStoreBusy { instance, detail } => {
+                // THE COLD-START CLASS's OWN-STORE FACE (pdt v0.3.94): the
+                // contract-body form (the auth_degraded / budget form) —
+                // `retryable:true` by the FIELD and by the STATUS, plus
+                // Retry-After so a client's one bounded retry is timed by
+                // the server, never guessed. The WARN (not ERROR) is the
+                // operator's census line: a designed retryable answer is
+                // not a defect.
+                tracing::warn!(
+                    instance,
+                    detail,
+                    "tenant store busy — the lazy open waited out the busy_timeout (503 retryable)"
+                );
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "1")],
+                    Json(serde_json::json!({
+                        "error": "tenant_store_busy",
+                        "retryable": true,
+                        "instance": instance,
+                        "request_id": request_id,
+                    })),
+                )
+                    .into_response();
+            }
+            ApiError::AncestorStoreUnopenable { ancestor } => {
+                // THE ANCESTOR-UNOPENABLE FACE (ADD603): the decision is NOT
+                // served without the ancestor's native groups — the same
+                // contract-body form; the chain-walk's own WARN line is the
+                // operator's census (the rider's instrument stays).
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "1")],
+                    Json(serde_json::json!({
+                        "error": "ancestor_store_unopenable",
+                        "retryable": true,
+                        "ancestor": ancestor,
                         "request_id": request_id,
                     })),
                 )

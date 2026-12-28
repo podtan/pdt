@@ -87,43 +87,21 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .context("Failed to connect to SQLite")?;
 
-            // Run migrations
-            let migration_sql = include_str!("../migrations/sqlite/001_initial.sql");
-            sqlx::raw_sql(migration_sql)
-                .execute(&pool)
-                .await
-                .context("Failed to run SQLite migrations")?;
-            let groups_sql = include_str!("../migrations/sqlite/002_groups.sql");
-            sqlx::raw_sql(groups_sql)
-                .execute(&pool)
-                .await
-                .context("Failed to run groups migrations (002_groups)")?;
-            let listing_sort_sql =
-                include_str!("../migrations/sqlite/003_assets_listing_sort_index.sql");
-            sqlx::raw_sql(listing_sort_sql)
-                .execute(&pool)
-                .await
-                .context("Failed to run listing-sort index migration (003)")?;
-            let owner_groups_sql =
-                include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql");
-            sqlx::raw_sql(owner_groups_sql)
-                .execute(&pool)
-                .await
-                .context("Failed to run owner-groups side-table migration (004)")?;
-            // 006: the tag-driving covering index the staleness aggregate's
-            // tag filters ride (nghr 24dbb1dd) — the repository's SQL names
-            // it with INDEXED BY, so a store opened without it fails loud
-            // on the first probe, never silently slow.
-            let tag_driving_sql =
-                include_str!("../migrations/sqlite/006_tags_category_value_asset_id.sql");
-            sqlx::raw_sql(tag_driving_sql)
-                .execute(&pool)
-                .await
-                .context("Failed to run tag-driving index migration (006)")?;
+            // THE MIGRATION SET — ONE definition for both connect sites
+            // (pdt v0.3.94, nghr 8ea72a5c): the global store rides the same
+            // read-gate as the lazy per-instance open (`tenant::
+            // apply_migrations`) — a schema-current store takes no write
+            // lock at boot either, so the twin process's cold boot has
+            // nothing to collide with here.
+            let behind = pdt::tenant::apply_migrations(&pool).await?;
             pdt::repository::ensure_last_activity_at_column(&pool)
                 .await
                 .context("Failed to run activity-column migration (005)")?;
-            tracing::info!("SQLite migrations applied");
+            if behind.is_empty() {
+                tracing::info!("SQLite schema current (the read-gate: replay skipped)");
+            } else {
+                tracing::info!("SQLite migrations replayed ({})", behind.join(", "));
+            }
 
             // Rebuild FTS index for any pre-existing data (e.g. from migration script)
             sqlx::raw_sql("INSERT INTO assets_fts(assets_fts) VALUES('rebuild');")

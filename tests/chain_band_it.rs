@@ -301,7 +301,9 @@ async fn the_evaluation_of_an_ancestor_banded_record_is_already_chained() {
     let tx = leaf_tx(&t).await;
     let authorizer = test_authorizer();
     let claims = make_claims(SUB);
-    let resolved = resolve_instance_authz_chained(&tx, &claims).await;
+    let resolved = resolve_instance_authz_chained(&tx, &claims)
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     eprintln!(
         "LEAF resolved for {SUB}: effective_groups={:?} native={:?} member={}",
         resolved.effective_groups, resolved.native_groups, resolved.workspace_member
@@ -362,7 +364,9 @@ async fn a_sibling_store_group_does_not_resolve_at_the_leaf() {
     // edges into the sibling — and the ANCESTOR's group still resolves
     // (the narrowing's positive side: the cure is not a chainectomy).
     let claims = make_claims(SUB);
-    let resolved = resolve_instance_authz_chained(&tx, &claims).await;
+    let resolved = resolve_instance_authz_chained(&tx, &claims)
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     eprintln!(
         "LEAF resolved for {SUB}: effective_groups={:?} member={}",
         resolved.effective_groups, resolved.workspace_member
@@ -409,7 +413,9 @@ async fn a_sibling_store_group_does_not_resolve_at_the_leaf() {
     // 2026-12-15; the tree walk never reaches the sibling: NOTHING resolves
     // for it at the leaf's chain — DENY on the band arm AND the base arm.
     let claims2 = make_claims(SIBLING_ONLY);
-    let resolved2 = resolve_instance_authz_chained(&tx, &claims2).await;
+    let resolved2 = resolve_instance_authz_chained(&tx, &claims2)
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     eprintln!(
         "LEAF resolved for {SIBLING_ONLY}: effective_groups={:?} member={}",
         resolved2.effective_groups, resolved2.workspace_member
@@ -659,7 +665,9 @@ async fn an_unprovisioned_start_never_traverses_its_edges() {
         instance_id: Some(start_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     eprintln!(
         "FALLBACK resolution from the unprovisioned start: effective_groups={:?}",
         resolved.effective_groups

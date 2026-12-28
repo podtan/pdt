@@ -239,7 +239,9 @@ async fn chain_walk_aggregates_workspace_store_memberships_into_leaf_evaluation(
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved.effective_groups.iter().any(|g| g == "tarrah-team"),
         "chain-walk must aggregate the workspace-store group into the leaf evaluation; got {:?}",
@@ -321,7 +323,9 @@ async fn chain_walk_grants_nothing_without_a_workspace_store_seat() {
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         !resolved.effective_groups.iter().any(|g| g == "tarrah-team"),
         "no seat → no chain grant (the no-widening control); got {:?}",
@@ -361,7 +365,9 @@ async fn chain_walk_degrades_to_leaf_local_when_the_parent_edge_is_missing() {
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved
             .effective_groups
@@ -446,7 +452,9 @@ async fn chain_walk_cache_serves_the_ttl_window() {
     };
 
     // Call 1 — no group yet: the empty chain is cached.
-    let first = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let first = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(!first.effective_groups.iter().any(|g| g == "tarrah-team"));
 
     // The membership lands AFTER the first call.
@@ -459,7 +467,9 @@ async fn chain_walk_cache_serves_the_ttl_window() {
 
     // Call 2 INSIDE the TTL — the cached (stale) result serves. The
     // designed staleness bound: the change lands within 30s, never later.
-    let second = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let second = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         !second.effective_groups.iter().any(|g| g == "tarrah-team"),
         "inside the TTL the cache serves — the designed staleness bound"
@@ -572,7 +582,9 @@ async fn roles_wire_parity_root_only_seat_appears_as_the_leaf_workspace_row() {
     };
 
     // ENFORCEMENT half: the seat resolves workspace_member=true in the leaf.
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved.workspace_member,
         "enforcement: the workspace seat resolves workspace_member=true in the leaf"
@@ -664,7 +676,9 @@ async fn roles_wire_grants_no_inherited_row_without_a_chain_seat() {
         pool: pool.clone(),
     };
 
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         !resolved.workspace_member,
         "enforcement: no seat → no workspace-member base arm"
@@ -1160,7 +1174,9 @@ async fn chain_walk_reads_the_tocpi_parent_to_child_edge_form() {
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved
             .effective_groups
@@ -1243,7 +1259,9 @@ async fn chain_walk_never_traverses_into_a_principal_asset() {
     };
     // The walk must complete without opening a store for the user asset —
     // and the scratch instances-dir must NOT carry a user-id directory.
-    let _ = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let _ = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         !temp.join(&user_id).exists(),
         "the walk must never open an instance store for a principal asset"
@@ -1334,7 +1352,9 @@ async fn seat_on_workspace_admits_when_evaluating_the_workspace_asset() {
         instance_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved.seat_workspaces.iter().any(|w| w == &ws_id),
         "the seat-workspace set must carry W; got {:?}",
@@ -1461,7 +1481,9 @@ async fn seat_on_workspace_admits_on_the_headerless_production_shape() {
     claims
         .extra
         .insert("groups".to_string(), serde_json::Value::Array(vec![]));
-    let resolved = resolve_instance_authz_chained(&tx, &claims).await;
+    let resolved = resolve_instance_authz_chained(&tx, &claims)
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved.seat_workspaces.iter().any(|w| w == &ws_id),
         "HEADERLESS: the seat-workspace set must carry W (the hoisted seat leg); got {:?}",
@@ -1490,7 +1512,9 @@ async fn seat_on_workspace_admits_on_the_headerless_production_shape() {
     // THE STRANGER (the 403 half of the pin): a sub with NO seat resolves
     // an empty seat-workspace set → the OR never fires.
     let stranger = "99999999-8888-7777-6666-555555555555";
-    let resolved_stranger = resolve_instance_authz_chained(&tx, &make_claims(stranger)).await;
+    let resolved_stranger = resolve_instance_authz_chained(&tx, &make_claims(stranger))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved_stranger.seat_workspaces.is_empty(),
         "a stranger with no seat must resolve an empty seat-workspace set; got {:?}",

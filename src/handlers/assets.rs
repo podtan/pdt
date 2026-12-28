@@ -174,7 +174,7 @@ pub async fn create_asset(
         };
         let claims = extract_claims(&user);
         let resolved =
-            crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+            crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
         crate::cedar::enforcement::check_permission_resolved(
             tx.services(),
             authorizer,
@@ -295,7 +295,7 @@ pub async fn get_asset(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -601,7 +601,7 @@ pub async fn get_asset_access(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -678,7 +678,7 @@ pub async fn get_asset_access(
             ..JwtClaims::default()
         };
         let resolved =
-            crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+            crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
         let allowed = crate::cedar::enforcement::evaluate_view_noaudit(
             authorizer, &resolved, &claims, &asset,
         )?;
@@ -829,7 +829,7 @@ pub async fn update_asset(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -880,7 +880,7 @@ pub async fn merge_asset_metadata(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -924,7 +924,7 @@ pub async fn delete_asset(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -968,7 +968,7 @@ pub async fn list_assets(
     // ceiling. The default (20) is untouched.
     params.limit = params.limit.clamp(1, MAX_PAGE_LIMIT);
     let claims = extract_claims(&user);
-    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+    let resolved = crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
 
     // 365be03f: refuse lying absence — same contract as search. Phase 1b
     // (147a17fc): the merge makes the transport failure harmless — a
@@ -1147,7 +1147,7 @@ pub async fn add_tag(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -1192,7 +1192,7 @@ pub async fn remove_tag(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,
@@ -1251,7 +1251,7 @@ pub async fn update_auth_context(
         if crate::cedar::enforcement::should_enforce_cedar(&asset) {
             let claims = extract_claims(&user);
             let resolved =
-                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await;
+                crate::cedar::enforcement::resolve_instance_authz_chained(&tx, &claims).await?;
             crate::cedar::enforcement::check_permission_resolved(
                 tx.services(),
                 authorizer,

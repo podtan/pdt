@@ -276,7 +276,9 @@ async fn tagged_pdt_zero_idp_derived_visibility() {
     seed_native_team(&pool, &leaf_id, "tarrah-team").await;
 
     let tx = leaf_tx(&pool, &leaf_id).await;
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups())).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups()))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
 
     assert_eq!(
         resolved.effective_groups,
@@ -317,7 +319,9 @@ async fn tagged_merge_is_the_union() {
     seed_native_team(&pool, &leaf_id, "tarrah-team").await;
 
     let tx = leaf_tx(&pool, &leaf_id).await;
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups())).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups()))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
 
     assert_eq!(
         resolved.effective_groups,
@@ -347,7 +351,9 @@ async fn tagged_idp_token_groups_only() {
     seed_native_team(&pool, &leaf_id, "tarrah-team").await;
 
     let tx = leaf_tx(&pool, &leaf_id).await;
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups())).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups()))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
 
     assert_eq!(
         resolved.effective_groups,
@@ -379,7 +385,9 @@ async fn nearest_tag_wins_inherits_from_the_ancestor() {
     seed_native_team(&pool, &leaf_id, "tarrah-team").await;
 
     let tx = leaf_tx(&pool, &leaf_id).await;
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups())).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups()))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert_eq!(
         resolved.effective_groups,
         vec!["tarrah-team".to_string()],
@@ -400,7 +408,9 @@ async fn nearest_tag_wins_inherits_from_the_ancestor() {
     .await;
     seed_native_team(&pool2, &leaf2, "tarrah-team").await;
     let tx2 = leaf_tx(&pool2, &leaf2).await;
-    let resolved2 = resolve_instance_authz_chained(&tx2, &make_claims(idp_claims_groups())).await;
+    let resolved2 = resolve_instance_authz_chained(&tx2, &make_claims(idp_claims_groups()))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert_eq!(
         resolved2.effective_groups.len(),
         3,
@@ -423,7 +433,9 @@ async fn unknown_tag_value_falls_to_the_default() {
     seed_native_team(&pool, &leaf_id, "tarrah-team").await;
 
     let tx = leaf_tx(&pool, &leaf_id).await;
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups())).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(idp_claims_groups()))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert_eq!(
         resolved.effective_groups.len(),
         3,

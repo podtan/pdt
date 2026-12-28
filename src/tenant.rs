@@ -96,6 +96,129 @@ pub fn sqlite_connect_options(
         )
 }
 
+/// THE MIGRATION SET — ONE definition, BOTH connect sites (pdt v0.3.94,
+/// nghr 8ea72a5c — design 07d0724d piece (1)): the global store at boot
+/// (`main.rs`) and the per-instance lazy open (`open_instance_services`)
+/// both call [`apply_migrations`], so a migration can never land on one
+/// site and miss the other, and the read-gate can never be half-applied
+/// (the v0.3.93 connect-shape lesson in its schema form).
+///
+/// Each entry pairs a script with the PROBE for the LAST artifact that
+/// script creates (its last CREATE / its one INSERT): when every probe
+/// answers yes the store is schema-CURRENT and the replay is SKIPPED —
+/// the open takes no write lock. THE CLASS THIS CLOSES: pre-cure the
+/// replay ran on EVERY open of EVERY store, and 002_groups ends in an
+/// `INSERT OR IGNORE` — a WRITE even on a schema-current store — so two
+/// processes cold-opening one file (pdt + pdt-baktan on the one-core box)
+/// collided at the busy_timeout and the loser answered 500 (the cold-start
+/// class, ×3 at the 0.3.89 boot; ×2 more through the chain-walk rider at
+/// 0.3.90). The probe for a store whose table is absent ERRORS ("no such
+/// table") — an errored probe reads as BEHIND, never as a failure: the
+/// replay is the authority, the probe only gates it. A store that is
+/// behind replays the WHOLE set (idempotent — exactly the pre-cut
+/// behaviour). 005 stays the self-gating code call
+/// (`ensure_last_activity_at_column`: PRAGMA table_info, ALTER only when
+/// absent) — a read on every current store, so it needs no probe.
+pub const MIGRATIONS: &[(&str, &str, &str)] = &[
+    (
+        "001_initial",
+        include_str!("../migrations/sqlite/001_initial.sql"),
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='assets_au')",
+    ),
+    (
+        "002_groups",
+        include_str!("../migrations/sqlite/002_groups.sql"),
+        "SELECT EXISTS(SELECT 1 FROM groups WHERE id='00000000-0000-0000-0000-0000000000a1')",
+    ),
+    (
+        "003_assets_listing_sort_index",
+        include_str!("../migrations/sqlite/003_assets_listing_sort_index.sql"),
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_assets_deleted_created_id')",
+    ),
+    (
+        "004_asset_owner_groups_side_table",
+        include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql"),
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='asset_owner_groups_ad')",
+    ),
+    (
+        "006_tags_category_value_asset_id",
+        include_str!("../migrations/sqlite/006_tags_category_value_asset_id.sql"),
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_tags_category_value_asset_id')",
+    ),
+];
+
+/// THE READ-GATE: probe every migration's last artifact; replay the set
+/// ONLY when a probe says the store is behind. Returns the names that were
+/// behind (empty = the store was current and nothing was written).
+pub async fn apply_migrations(pool: &sqlx::SqlitePool) -> Result<Vec<&'static str>> {
+    let mut behind: Vec<&'static str> = Vec::new();
+    for (name, _sql, probe) in MIGRATIONS {
+        let applied = matches!(
+            sqlx::query_as::<_, (i64,)>(probe).fetch_one(pool).await,
+            Ok((1,))
+        );
+        if !applied {
+            behind.push(name);
+        }
+    }
+    if behind.is_empty() {
+        return Ok(behind);
+    }
+    for (name, sql, _probe) in MIGRATIONS {
+        sqlx::raw_sql(sql)
+            .execute(pool)
+            .await
+            .with_context(|| format!("Failed to run SQLite migration {name}"))?;
+    }
+    Ok(behind)
+}
+
+/// THE FTS REBUILD OFF THE REQUEST PATH (design 07d0724d piece (2)): the
+/// index is trigger-maintained in the same transaction as every content
+/// write — the rebuild is belt-and-braces for a store that got out of
+/// sync. Pre-cure it ran INLINE on every lazy open, so the first request
+/// to a cold store waited for the whole rebuild and the twin process's
+/// rebuild held the write lock against the first request's writers. Now
+/// it is spawned and never awaited by the request; a failure stays the
+/// non-fatal WARN it always was.
+pub fn spawn_fts_rebuild(pool: sqlx::SqlitePool, instance_id: &str) {
+    let instance_id = instance_id.to_string();
+    tokio::spawn(async move {
+        if let Err(e) = sqlx::raw_sql("INSERT INTO assets_fts(assets_fts) VALUES('rebuild');")
+            .execute(&pool)
+            .await
+        {
+            warn!(
+                "Instance {} FTS rebuild skipped (non-fatal, off the request path): {}",
+                instance_id, e
+            );
+        }
+    });
+}
+
+/// THE BUSY CLASS in an anyhow chain (pdt v0.3.94 — design 07d0724d piece
+/// (3)): a sqlx database error whose SQLite PRIMARY result code is
+/// SQLITE_BUSY (5). sqlx carries the EXTENDED code, so the low byte is
+/// the test — BUSY (5) · BUSY_SNAPSHOT (517) · BUSY_RECOVERY (261) ·
+/// BUSY_TIMEOUT (773) share the primary code and the same retryable
+/// meaning: a writer held the store past the busy_timeout. The
+/// tenant-resolution arm splits on this — busy → 503 retryable (the
+/// cold-start class's own-store face); every other resolution error stays
+/// 500. The chain is walked because the sqlx error sits under the
+/// context layers (`Failed to run SQLite migration 002_groups: … (code: 5)
+/// database is locked`).
+pub fn is_sqlite_busy(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| match cause.downcast_ref::<sqlx::Error>() {
+            Some(sqlx::Error::Database(db)) => db
+                .code()
+                .as_deref()
+                .and_then(|c| c.parse::<i32>().ok())
+                .is_some_and(|code| code & 0xff == 5),
+            _ => false,
+        })
+}
+
 use crate::repository::{
     SqliteAssetRepository, SqliteAuditRepository, SqliteCollectionRepository,
     SqliteGroupRepository, SqliteRelationRepository,
@@ -397,50 +520,32 @@ impl TenantPoolManager {
             .await
             .context("Failed to connect to instance SQLite")?;
 
-        // Run migrations
-        let migration_sql = include_str!("../migrations/sqlite/001_initial.sql");
-        sqlx::raw_sql(migration_sql)
-            .execute(&pool)
-            .await
-            .context("Failed to run instance SQLite migrations")?;
-        let groups_sql = include_str!("../migrations/sqlite/002_groups.sql");
-        sqlx::raw_sql(groups_sql)
-            .execute(&pool)
-            .await
-            .context("Failed to run instance groups migrations (002_groups)")?;
-        let listing_sort_sql =
-            include_str!("../migrations/sqlite/003_assets_listing_sort_index.sql");
-        sqlx::raw_sql(listing_sort_sql)
-            .execute(&pool)
-            .await
-            .context("Failed to run instance listing-sort index migration (003)")?;
-        let owner_groups_sql =
-            include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql");
-        sqlx::raw_sql(owner_groups_sql)
-            .execute(&pool)
-            .await
-            .context("Failed to run instance owner-groups side-table migration (004)")?;
-        // 006: the tag-driving covering index (nghr 24dbb1dd) — the
-        // staleness aggregate's tag filters name it with INDEXED BY; a
-        // store opened without it fails loud on the first probe.
-        let tag_driving_sql =
-            include_str!("../migrations/sqlite/006_tags_category_value_asset_id.sql");
-        sqlx::raw_sql(tag_driving_sql)
-            .execute(&pool)
-            .await
-            .context("Failed to run instance tag-driving index migration (006)")?;
+        // THE READ-GATE (pdt v0.3.94 — nghr 8ea72a5c, design 07d0724d (1)):
+        // a schema-CURRENT open takes NO write lock — the replay runs only
+        // when a probe says the store is behind (ONE definition for both
+        // connect sites: `apply_migrations`). 005 stays the self-gating
+        // code call (a PRAGMA read on every current store).
+        let behind = apply_migrations(&pool).await?;
         crate::repository::ensure_last_activity_at_column(&pool)
             .await
             .context("Failed to run instance activity-column migration (005)")?;
 
-        // Rebuild FTS index
-        sqlx::raw_sql("INSERT INTO assets_fts(assets_fts) VALUES('rebuild');")
-            .execute(&pool)
-            .await
-            .map_err(|e| warn!("Instance FTS rebuild skipped (non-fatal): {}", e))
-            .ok();
+        // THE FTS REBUILD OFF THE REQUEST PATH (design piece (2)) — spawned,
+        // never awaited by the request.
+        spawn_fts_rebuild(pool.clone(), instance_id);
 
-        info!("Instance {} migrations applied", instance_id);
+        if behind.is_empty() {
+            info!(
+                "Instance {} opened — schema current (the read-gate: replay skipped)",
+                instance_id
+            );
+        } else {
+            info!(
+                "Instance {} opened — schema replayed ({})",
+                instance_id,
+                behind.join(", ")
+            );
+        }
 
         // Build services from the instance pool
         let asset_repo =
@@ -939,6 +1044,131 @@ mod tests {
             assert_eq!(again, i64::from(WAL_JOURNAL_SIZE_LIMIT_BYTES));
 
             pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// pdt v0.3.94 — THE READ-GATE (nghr 8ea72a5c, design 07d0724d (1)):
+        /// a FRESH store is behind on the whole set (002's probe ERRORS —
+        /// no table yet — and reads as behind, never as a failure); a
+        /// schema-CURRENT store replays NOTHING; a store with one artifact
+        /// of each class dropped (002's ROW · 006's INDEX · 001's TRIGGER)
+        /// names exactly those behind, in set order, and is restored. The
+        /// mutation (the gate removed — the set always replaying) is seen
+        /// by the strong-form wire IT (a unit test cannot observe a lock
+        /// not taken); THIS pin guards the probes — a probe that could
+        /// never answer yes would leave every store "behind" forever (the
+        /// pre-cut behaviour wearing the cure's name).
+        #[tokio::test]
+        async fn read_gate_probes_every_artifact_and_replays_only_when_behind() {
+            let dir =
+                std::env::temp_dir().join(format!("pdt_tenant_read_gate_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("pdt.db");
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlite_connect_options(&db, true))
+                .await
+                .unwrap();
+
+            let behind = apply_migrations(&pool).await.unwrap();
+            assert_eq!(
+                behind,
+                MIGRATIONS.iter().map(|m| m.0).collect::<Vec<_>>(),
+                "a fresh store is behind on the whole set (an errored probe reads as behind)"
+            );
+            let behind = apply_migrations(&pool).await.unwrap();
+            assert!(
+                behind.is_empty(),
+                "a schema-current store replays nothing: {behind:?}"
+            );
+
+            sqlx::raw_sql(
+                "DELETE FROM groups WHERE id='00000000-0000-0000-0000-0000000000a1';\
+                 DROP INDEX idx_tags_category_value_asset_id;\
+                 DROP TRIGGER assets_au;",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let behind = apply_migrations(&pool).await.unwrap();
+            assert_eq!(
+                behind,
+                vec![
+                    "001_initial",
+                    "002_groups",
+                    "006_tags_category_value_asset_id"
+                ],
+                "each dropped artifact is named behind, in set order"
+            );
+            let behind = apply_migrations(&pool).await.unwrap();
+            assert!(behind.is_empty(), "restored: {behind:?}");
+            let (row,): (i64,) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM groups WHERE id='00000000-0000-0000-0000-0000000000a1')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row, 1, "the replay restored the dropped row");
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// pdt v0.3.94 — THE BUSY CLASS (design 07d0724d (3)): a REAL
+        /// SQLITE_BUSY met under the context layers classifies true (the
+        /// EXTENDED code's low byte is the primary code 5); a non-busy
+        /// sqlx error and a plain anyhow error classify false — the 500
+        /// arm keeps every other resolution error.
+        #[tokio::test]
+        async fn busy_class_is_the_sqlite_primary_code_5_in_the_chain() {
+            let dir = std::env::temp_dir()
+                .join(format!("pdt_tenant_busy_class_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("pdt.db");
+            let holder = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlite_connect_options(&db, true)
+                        .busy_timeout(std::time::Duration::from_secs(1)),
+                )
+                .await
+                .unwrap();
+            apply_migrations(&holder).await.unwrap();
+            let tx = holder.begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+            let loser = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlite_connect_options(&db, false)
+                        .busy_timeout(std::time::Duration::from_millis(50)),
+                )
+                .await
+                .unwrap();
+            let err = sqlx::query(
+                "INSERT INTO groups (id, name, description, created_at, created_by) VALUES ('x','x','x','x','x')",
+            )
+            .execute(&loser)
+            .await
+            .expect_err("the INSERT must meet the held write lock");
+            let wrapped =
+                anyhow::Error::new(err).context("Failed to run SQLite migration 002_groups");
+            assert!(
+                is_sqlite_busy(&wrapped),
+                "a real SQLITE_BUSY under the context layers is the busy class"
+            );
+
+            tx.rollback().await.unwrap();
+            let syntax = sqlx::query("THIS IS NOT SQL")
+                .execute(&loser)
+                .await
+                .expect_err("a syntax error");
+            assert!(!is_sqlite_busy(
+                &anyhow::Error::new(syntax).context("Failed to run SQLite migration 002_groups")
+            ));
+            assert!(!is_sqlite_busy(&anyhow::anyhow!("boom")));
+
+            holder.close().await;
+            loser.close().await;
             let _ = std::fs::remove_dir_all(&dir);
         }
 

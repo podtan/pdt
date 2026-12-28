@@ -311,7 +311,9 @@ async fn workspace_seat_holder_views_team_assets_in_the_leaf() {
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved.workspace_member,
         "a seat on the workspace must resolve workspace_member=true in the leaf"
@@ -369,7 +371,9 @@ async fn team_member_views_bandless_team_asset_in_the_leaf() {
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved.workspace_member,
         "a team row up the chain must resolve workspace_member=true"
@@ -463,7 +467,9 @@ async fn no_membership_stays_denied_on_team_assets() {
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         !resolved.workspace_member,
         "no membership rows → no base arm (the no-widening control)"
@@ -539,7 +545,9 @@ async fn seat_on_unrelated_workspace_does_not_widen() {
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         !resolved.workspace_member,
         "a seat on workspace X must NOT light the base arm for a leaf under W (chain-scoped)"
@@ -595,7 +603,9 @@ async fn private_stays_creator_only_for_workspace_members() {
         instance_id: Some(ws_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(resolved.workspace_member, "the seat lights the base arm");
 
     let authorizer = test_authorizer();
@@ -655,7 +665,9 @@ async fn band_entry_grants_additively_via_membership_resolution() {
         instance_id: Some(leaf_id.clone()),
         pool: pool.clone(),
     };
-    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB)).await;
+    let resolved = resolve_instance_authz_chained(&tx, &make_claims(SUB))
+        .await
+        .expect("resolved — no unopenable ancestor in this fixture");
     assert!(
         resolved.effective_groups.iter().any(|g| g == "tarrah-team"),
         "the walk aggregates the workspace-store team into the caller's effective groups"

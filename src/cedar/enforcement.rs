@@ -126,36 +126,55 @@ where
                 // errors, never a 500 and never a silent database creation:
                 // - NotProvisioned (unknown-but-valid UUID) → 404 naming the id
                 // - InvalidId (malformed header) → 400
-                // - anything else (pool/migration/I/O) → 500
-                match e.downcast_ref::<crate::tenant::TenantError>() {
-                    Some(crate::tenant::TenantError::NotProvisioned(id)) => {
-                        tracing::warn!(
-                            "Tenant resolution: instance {} not provisioned (request path never creates — 44b13a5f)",
-                            id
-                        );
-                        crate::error::ApiError::NotFound(format!(
-                            "Instance {} is not provisioned (no database found on disk)",
-                            id
-                        ))
-                        .into_response()
-                    }
-                    Some(crate::tenant::TenantError::InvalidId(id)) => {
-                        tracing::warn!("Tenant resolution: invalid instance id {}", id);
-                        crate::error::ApiError::BadRequest(format!(
-                            "invalid instance id (not a UUID): {}",
-                            id
-                        ))
-                        .into_response()
-                    }
-                    _ => {
-                        tracing::error!("Failed to resolve tenant services: {}", e);
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Failed to resolve tenant: {}", e),
-                        )
+                    // - anything else (pool/migration/I/O) → 500
+                    //   EXCEPT the BUSY class (pdt v0.3.94, design 07d0724d
+                    //   piece (3)): a lazy open that waited out the
+                    //   busy_timeout is a transient contention state → 503
+                    //   retryable + Retry-After, never the 500 that read
+                    //   "I broke" for "busy, try again".
+                    match e.downcast_ref::<crate::tenant::TenantError>() {
+                        Some(crate::tenant::TenantError::NotProvisioned(id)) => {
+                            tracing::warn!(
+                                "Tenant resolution: instance {} not provisioned (request path never creates — 44b13a5f)",
+                                id
+                            );
+                            crate::error::ApiError::NotFound(format!(
+                                "Instance {} is not provisioned (no database found on disk)",
+                                id
+                            ))
                             .into_response()
+                        }
+                        Some(crate::tenant::TenantError::InvalidId(id)) => {
+                            tracing::warn!("Tenant resolution: invalid instance id {}", id);
+                            crate::error::ApiError::BadRequest(format!(
+                                "invalid instance id (not a UUID): {}",
+                                id
+                            ))
+                            .into_response()
+                        }
+                        _ => {
+                            if crate::tenant::is_sqlite_busy(&e) {
+                                tracing::warn!(
+                                    "Failed to resolve tenant services (busy — 503 retryable): {}",
+                                    e
+                                );
+                                crate::error::ApiError::TenantStoreBusy {
+                                    instance: instance_id
+                                        .clone()
+                                        .unwrap_or_else(|| "global".to_string()),
+                                    detail: format!("{:#}", e),
+                                }
+                                .into_response()
+                            } else {
+                                tracing::error!("Failed to resolve tenant services: {}", e);
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("Failed to resolve tenant: {}", e),
+                                )
+                                    .into_response()
+                            }
+                        }
                     }
-                }
             })?;
 
         Ok(TenantState {
@@ -416,6 +435,14 @@ pub(crate) struct ChainWalk {
     pub(crate) groups: Vec<String>,
     nodes: Vec<String>,
     authz_chain: Vec<(String, NodeAuthzTags)>,
+    /// THE ANCESTOR-UNOPENABLE FACE (ADD603 — pdt v0.3.94): the ancestor
+    /// whose STORE could not be opened within the wait. `Some` = this
+    /// walk is a REFUSAL, not a result: the decision consumers (the
+    /// enforcement resolver, the roles wire, the resolve surface) answer
+    /// 503 retryable:true instead of serving a narrower answer as if
+    /// complete; the walk is never cached in this state (a retry must
+    /// re-attempt the open). The WARN stays as the operator's census.
+    pub(crate) unopenable_ancestor: Option<String>,
 }
 
 /// THE DIRECTION ORACLE's tree read (Ruling AK, ADD592 — pdt v0.3.83):
@@ -504,6 +531,7 @@ pub(crate) async fn chain_memberships(
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     visited.insert(start_instance.to_string());
     let mut degraded = false;
+    let mut unopenable_ancestor: Option<String> = None;
     // The BFS visit order (leaf first) + each visited node's authz tags
     // (c8ad40e3 §1) — the nearest-tag-wins scan input.
     let mut visit_order: Vec<String> = Vec::new();
@@ -594,8 +622,9 @@ pub(crate) async fn chain_memberships(
                 },
                 Err(e) => {
                     degraded = true;
+                    unopenable_ancestor = Some(parent.clone());
                     tracing::warn!(
-                        "chain-walk: ancestor store {} unopenable for sub {} (degrading — FAIL-LOUD rider): {}",
+                        "chain-walk: ancestor store {} unopenable for sub {} (REFUSING 503 retryable — the cold-start class's second face, ADD603): {}",
                         parent,
                         sub,
                         e
@@ -645,20 +674,28 @@ pub(crate) async fn chain_memberships(
         groups: aggregated,
         nodes: visited.into_iter().collect(),
         authz_chain,
+        unopenable_ancestor,
     };
 
     // Cache store — bounded: prune expired first, then drop everything if
     // still over the cap (a 30s cold-restart of the cache is cheaper than
-    // unbounded growth).
-    if let Ok(mut cache) = CHAIN_CACHE.lock() {
-        if cache.len() >= CHAIN_CACHE_MAX_ENTRIES {
-            let ttl = std::time::Duration::from_secs(CHAIN_CACHE_TTL_SECS);
-            cache.retain(|_, (born, _)| born.elapsed() < ttl);
+    // unbounded growth). ★ AN UNOPENABLE WALK IS NEVER CACHED (pdt v0.3.94):
+    // the refusal is retryable by construction and a retry must re-attempt
+    // the ancestor's open — a cached refusal would answer 503 for the whole
+    // TTL after the lock cleared. The other degraded faces (an unfetchable
+    // asset row, a failed membership read) keep the pre-cut cache: their
+    // results carry every resolvable ancestor and are not refusals.
+    if walk.unopenable_ancestor.is_none() {
+        if let Ok(mut cache) = CHAIN_CACHE.lock() {
             if cache.len() >= CHAIN_CACHE_MAX_ENTRIES {
-                cache.clear();
+                let ttl = std::time::Duration::from_secs(CHAIN_CACHE_TTL_SECS);
+                cache.retain(|_, (born, _)| born.elapsed() < ttl);
+                if cache.len() >= CHAIN_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
             }
+            cache.insert(cache_key, (std::time::Instant::now(), walk.clone()));
         }
-        cache.insert(cache_key, (std::time::Instant::now(), walk.clone()));
     }
 
     if degraded {
@@ -809,7 +846,10 @@ pub(crate) fn leaf_idp_group_scope(walk: &ChainWalk) -> Option<String> {
 /// surgery stay gated: a headerless evaluation has no chain — the
 /// deployment default governs (the existing warn-once), and the seat
 /// admits through the per-asset OR alone.
-pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims) -> ResolvedAuthz {
+pub async fn resolve_instance_authz_chained(
+    tx: &TenantState,
+    claims: &JwtClaims,
+) -> crate::error::Result<ResolvedAuthz> {
     let mut resolved = resolve_instance_authz(tx.services(), claims).await;
 
     // (c) seats in the ROOT store — resolved on EVERY evaluation, NOT
@@ -847,6 +887,18 @@ pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims
 
     if let Some(instance_id) = tx.instance_id() {
         let walk = chain_memberships(&tx.pool, instance_id, &claims.sub).await;
+        // ★ THE ANCESTOR-UNOPENABLE FACE (ADD603 — pdt v0.3.94): the
+        // decision is NOT served without the ancestor's native groups — a
+        // narrower answer served as if complete is a lying absence on a
+        // read and a false deny on a write. 503 retryable:true; the walk's
+        // WARN is the operator's census. The `Result` signature is the
+        // completeness proof: no caller can consume a resolved value
+        // without passing this point.
+        if let Some(ancestor) = &walk.unopenable_ancestor {
+            return Err(crate::error::ApiError::AncestorStoreUnopenable {
+                ancestor: ancestor.clone(),
+            });
+        }
 
         // ─── THE MODE SURGERY (c8ad40e3 spec §2) ───
         // The per-workspace mode decides which group SOURCE feeds authz.
@@ -897,7 +949,7 @@ pub async fn resolve_instance_authz_chained(tx: &TenantState, claims: &JwtClaims
             }
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 /// ─── ADD488: the ROLES-WIRE assembly (the chain-resolved membership form) ───
@@ -944,6 +996,14 @@ pub async fn resolve_roles_wire(tx: &TenantState, sub: &str) -> crate::error::Re
     let (mode, mode_provenance) = if let Some(instance_id) = tx.instance_id() {
         // Call site 2 of the ONE walk (enforcement is call site 1).
         let walk = chain_memberships(&tx.pool, instance_id, sub).await;
+        // ★ THE ANCESTOR-UNOPENABLE FACE (ADD603 — pdt v0.3.94): a roles
+        // answer assembled without an ancestor's groups is a lying absence
+        // on a read — refused, never served partial.
+        if let Some(ancestor) = &walk.unopenable_ancestor {
+            return Err(crate::error::ApiError::AncestorStoreUnopenable {
+                ancestor: ancestor.clone(),
+            });
+        }
         let resolved_mode = resolve_mode_from_walk(&walk, instance_id);
 
         // The inherited leaf row — only when the leaf is not already
@@ -1418,7 +1478,7 @@ pub async fn check_asset_permission_by_id(
     // 80bf2bf1 (the work-order leg, f2f4adb6): the CHAINED resolver — the
     // walk + the seat-workspace OR ride the relation-write gates too (the
     // non-chained resolve left the base arm inert on this path).
-    let resolved = resolve_instance_authz_chained(tx, claims).await;
+    let resolved = resolve_instance_authz_chained(tx, claims).await?;
     let member_flag =
         resolved.workspace_member || resolved.seat_workspaces.iter().any(|w| w == &asset.id);
     if let Some(authz) = check_permission_member(
