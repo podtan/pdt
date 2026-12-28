@@ -38,6 +38,64 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use crate::models::WorkspaceDefaultBand;
 use tracing::{info, warn};
 
+/// THE WAL RETENTION BOUND (pdt v0.3.93 — nghr 59dff093's capacity half,
+/// datum (3); the PM's ruling (vi) ADD604: its own patch-class tag).
+///
+/// SQLite keeps a WAL at its HIGH-WATER forever unless something truncates
+/// it: `journal_size_limit` is unset (-1) by default, so one large
+/// transaction's page image stays allocated after every checkpoint. The
+/// measured cost on this estate (2026-12-28): the root workspace's WAL at
+/// 387,926,872 B and the org leaf's at 153,255,792 B — both retained until
+/// a MANUAL `PRAGMA wal_checkpoint(TRUNCATE)`, an operator's hands per
+/// store, forever. The cost of the retention is an OPEN-COST: the wal-index
+/// scan at each store's first open after a restart (the cold-set family —
+/// nghr 8ea72a5c), not a per-request cost.
+///
+/// THE BOUND: 64 MiB. The pragma truncates a WAL to this size at each
+/// checkpoint when it is larger, so it bounds the RETAINED size and never
+/// the in-flight growth — a transaction still writes every page it needs
+/// and the truncation happens after. 64 MiB is ≈13× the largest
+/// post-truncate WAL on this estate (the root's 4,758,632 B at 15:42Z) and
+/// ≈1/15 of the 978.7 MB pathological high-water: the cold-open scan stays
+/// bounded without ever refusing a legitimate write.
+///
+/// REOPEN BAR (rahnama's s298): the pragma ABSENT at connect (read back -1
+/// on a pooled connection), or a WAL high-water surviving a checkpoint.
+pub const WAL_JOURNAL_SIZE_LIMIT_BYTES: u32 = 64 * 1024 * 1024;
+
+/// THE ONE CONNECT-SHAPE DEFINITION (pdt v0.3.93): both connect sites — the
+/// global store (`main.rs`) and the per-instance lazy open (`below`) —
+/// build their options here, so a sizing decision can never land on one
+/// site and silently miss the other (the `busy_timeout` was pinned at both
+/// by hand; the WAL bound is pinned at both by construction).
+pub fn sqlite_connect_options(
+    db_path: impl AsRef<std::path::Path>,
+    create_if_missing: bool,
+) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(db_path)
+        .create_if_missing(create_if_missing)
+        .foreign_keys(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        // Explicit sizing of the write-lock wait (paydar's db-locked datum
+        // 2026-11-30): sqlx's default is 5s — pinned here so the next
+        // sizing look starts from evidence, not an implicit default. The
+        // 2–3 ms fast-fail events are the NON-waitable snapshot-upgrade
+        // class (fixed at the tx layer: BEGIN IMMEDIATE); only genuine >5s
+        // lock-holders expire this. Reopen bar: post-rider events with ≥5s
+        // signatures at ≥2/day → revisit sizing with the verbatim statement
+        // captures.
+        .busy_timeout(std::time::Duration::from_secs(5))
+        // THE WAL RETENTION BOUND — see `WAL_JOURNAL_SIZE_LIMIT_BYTES`.
+        // Applied at connect on EVERY pooled connection: a pragma set on one
+        // connection is not a store property, and the bound is a property of
+        // every connection that can checkpoint.
+        .pragma(
+            "journal_size_limit",
+            WAL_JOURNAL_SIZE_LIMIT_BYTES.to_string(),
+        )
+}
+
 use crate::repository::{
     SqliteAssetRepository, SqliteAuditRepository, SqliteCollectionRepository,
     SqliteGroupRepository, SqliteRelationRepository,
@@ -335,17 +393,7 @@ impl TenantPoolManager {
             // idle connections after 5 min — the class self-heals.
             .max_lifetime(std::time::Duration::from_secs(1800))
             .idle_timeout(std::time::Duration::from_secs(300))
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(db_path)
-                    .create_if_missing(create_if_missing)
-                    .foreign_keys(true)
-                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-                    // Explicit sizing of the write-lock wait — see main.rs
-                    // (sqlx default 5s pinned; the non-waitable snapshot-
-                    // upgrade class is fixed at the tx layer: BEGIN IMMEDIATE).
-                    .busy_timeout(std::time::Duration::from_secs(5)),
-            )
+            .connect_with(sqlite_connect_options(db_path, create_if_missing))
             .await
             .context("Failed to connect to instance SQLite")?;
 
@@ -840,6 +888,59 @@ mod tests {
     #[cfg(feature = "sqlite-backend")]
     mod integration {
         use super::super::*;
+
+        /// pdt v0.3.93 — THE WAL RETENTION BOUND IS APPLIED AT CONNECT
+        /// (rahnama's s298 reopen bar, first half: "the pragma absent at
+        /// connect"). Read back from a REAL pooled connection through the
+        /// ONE builder both connect sites use — never from the options
+        /// struct, where a set pragma is only a claim until a connection
+        /// answers. The mutation (the `.pragma(...)` removed from the
+        /// builder) turns this red by reading -1.
+        #[tokio::test]
+        async fn wal_retention_bound_is_applied_at_connect() {
+            let dir =
+                std::env::temp_dir().join(format!("pdt_tenant_wal_bound_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("pdt.db");
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(2)
+                .connect_with(sqlite_connect_options(&db, true))
+                .await
+                .unwrap();
+
+            let (got,): (i64,) = sqlx::query_as("PRAGMA journal_size_limit")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                got,
+                i64::from(WAL_JOURNAL_SIZE_LIMIT_BYTES),
+                "the WAL retention bound must be set on every pooled connection"
+            );
+
+            // The bound is a RETAINED-size bound, never a mid-transaction
+            // refusal: the store stays in WAL mode (SQLite keeps every
+            // in-flight page and truncates at the checkpoint — the pragma's
+            // own contract).
+            let (mode,): (String,) = sqlx::query_as("PRAGMA journal_mode")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(mode.to_lowercase(), "wal");
+
+            // The bound is a property of the CONNECT SHAPE, so a SECOND
+            // pooled connection must carry it too — a pragma applied to one
+            // connection only would leave the store's other checkpointers
+            // unbounded (the pool is where a store's writers live).
+            let (again,): (i64,) = sqlx::query_as("PRAGMA journal_size_limit")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(again, i64::from(WAL_JOURNAL_SIZE_LIMIT_BYTES));
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         async fn global_services() -> Services {
             let pool = sqlx::sqlite::SqlitePoolOptions::new()
