@@ -247,19 +247,63 @@ pub enum TenantError {
     /// Malformed instance id (not a bare UUID) — path-safety rejection.
     #[error("invalid instance id (not a UUID): {0}")]
     InvalidId(String),
+
+    /// The NIL UUID (all zeros) — the uninitialized sentinel, never a
+    /// workspace identity. It PARSES as a UUID, so the shape check alone
+    /// cannot refuse it; the provisioning boundary must, or an empty
+    /// workspace is born and then swept at every boot (nghr 6c1cd715, leg A).
+    #[error("invalid instance id (the NIL UUID is not a workspace identity): {0}")]
+    NilInstanceId(String),
 }
 
-/// Validate that an instance ID is a bare UUID (RFC 4122, hyphenated form).
+/// Validate that an instance ID is a bare UUID in its CANONICAL form (RFC
+/// 4122, hyphenated, lowercase) — and not the NIL sentinel.
 ///
 /// Instance IDs are used to build filesystem paths, so they must never
 /// contain separators, traversal sequences, or any other path component.
-/// Accepting only canonical UUIDs makes path joining safe. The failure is
-/// carried as a typed [`TenantError::InvalidId`] so the request path can
-/// map it to 400 instead of 500 (issue 44b13a5f).
+/// The failure is carried as a typed [`TenantError::InvalidId`] so the
+/// request path can map it to 400 instead of 500 (issue 44b13a5f).
+///
+/// THE TWO REFUSALS THE SHAPE CHECK ALONE CANNOT MAKE (nghr 6c1cd715):
+/// `Uuid::parse_str` is LENIENT — it also accepts the braced (`{…}`), the
+/// simple (32-hex) and the URN spellings, and it accepts the NIL UUID. The
+/// RAW string then becomes the registry key AND the directory name, so:
+///  * a second spelling of one UUID would birth a SECOND workspace for it,
+///    born invisible to every canonical-keyed consumer (leg B);
+///  * the NIL UUID would birth an empty workspace that the reconciler then
+///    sweeps at every boot (leg A).
+/// Both are refused here, at the boundary, BEFORE any identity or path use.
 fn validate_uuid(id: &str) -> Result<()> {
-    uuid::Uuid::parse_str(id)
-        .map(|_| ())
-        .map_err(|_| anyhow::Error::new(TenantError::InvalidId(id.to_string())))
+    let parsed = uuid::Uuid::parse_str(id)
+        .map_err(|_| anyhow::Error::new(TenantError::InvalidId(id.to_string())))?;
+    if parsed.is_nil() {
+        return Err(anyhow::Error::new(TenantError::NilInstanceId(
+            id.to_string(),
+        )));
+    }
+    // ONE SPELLING PER UUID: the parsed value must render back to the
+    // caller's exact bytes. Anything else (braced, simple, URN, uppercase)
+    // is a different spelling of the same identity — refused, never
+    // silently rewritten (a rewrite on a write arm is the PM's decision,
+    // and the document already promises the canonical form).
+    if parsed.to_string() != id {
+        return Err(anyhow::Error::new(TenantError::InvalidId(id.to_string())));
+    }
+    Ok(())
+}
+
+/// What a provisioning call ACTUALLY did — the wire's body must say the
+/// truth of it (nghr 6c1cd715, leg C: a no-op re-provision answered
+/// "created and migrated" while the log said "already provisioned").
+///
+/// Idempotent-200 is the design; a body that describes work that did not
+/// happen is not. The handler maps this to its message — nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvisionOutcome {
+    /// The store was created and its schema applied.
+    Created,
+    /// A store already existed at that path — NOTHING was written.
+    AlreadyProvisioned,
 }
 
 /// Extracts the `X-Instance-Id` header from the request.
@@ -595,7 +639,7 @@ impl TenantPoolManager {
         &self,
         instance_id: &str,
         parent_id: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<ProvisionOutcome> {
         validate_uuid(instance_id)?;
         if let Some(parent) = parent_id {
             validate_uuid(parent)?;
@@ -620,12 +664,13 @@ impl TenantPoolManager {
         };
 
         if db_path.exists() {
-            // Already provisioned — idempotent
+            // Already provisioned — idempotent, and the caller is TOLD so
+            // (the body's message is the record of what happened).
             info!(
                 "Instance {} already provisioned at {:?}",
                 instance_id, db_path
             );
-            return Ok(());
+            return Ok(ProvisionOutcome::AlreadyProvisioned);
         }
 
         self.open_instance_services(instance_id, &db_path, true)
@@ -634,7 +679,7 @@ impl TenantPoolManager {
             "Instance {} provisioned under parent {:?} at {:?}",
             instance_id, parent_id, db_path
         );
-        Ok(())
+        Ok(ProvisionOutcome::Created)
     }
 
     /// Provision a workspace and all of its children in one call.
@@ -986,8 +1031,59 @@ mod tests {
         assert!(validate_uuid("not-a-uuid").is_err());
         assert!(validate_uuid("").is_err());
         assert!(validate_uuid("550e8400-e29b-41d4-a716-446655440000").is_ok());
-        // Uppercase and non-hyphenated forms are valid UUIDs; path-safe.
-        assert!(validate_uuid("550E8400E29B41D4A716446655440000").is_ok());
+        // ★ FLIPPED AT pdt v0.3.95 (nghr 6c1cd715, leg B — ONE SPELLING PER
+        // UUID). This line used to assert that the uppercase simple form is
+        // ACCEPTED ("valid UUIDs; path-safe") — that was the defect's own
+        // contract: the raw spelling became the registry key and the
+        // directory name, so a second spelling of one UUID birthed a second,
+        // born-invisible workspace. A test is a contract record, not a
+        // relic; the pin now carries the ruled behaviour.
+        assert!(validate_uuid("550E8400E29B41D4A716446655440000").is_err());
+    }
+
+    /// pdt v0.3.95 — THE PROVISIONING BOUNDARY REFUSES WHAT THE SHAPE CHECK
+    /// CANNOT (nghr 6c1cd715, legs A + B). `Uuid::parse_str` is lenient: it
+    /// accepts the NIL sentinel and every spelling of a UUID. Each of these
+    /// is a workspace that must never be born.
+    #[test]
+    fn validate_uuid_refuses_the_nil_and_every_non_canonical_spelling() {
+        // LEG A — the NIL UUID parses, and must still be refused.
+        let nil = "00000000-0000-0000-0000-000000000000";
+        let err = validate_uuid(nil).expect_err("the NIL UUID is not a workspace identity");
+        assert!(
+            matches!(
+                err.downcast_ref::<TenantError>(),
+                Some(TenantError::NilInstanceId(_))
+            ),
+            "the nil refusal is NAMED, never folded into the shape error: {err}"
+        );
+        assert!(
+            err.to_string().contains("NIL UUID"),
+            "the message names the nil: {err}"
+        );
+
+        // LEG B — one spelling per UUID: the braced, simple and URN forms
+        // all parse, and all must be refused (each would otherwise become
+        // the directory name and the registry key verbatim).
+        let canonical = "550e8400-e29b-41d4-a716-446655440000";
+        for spelling in [
+            format!("{{{canonical}}}"),      // braced
+            canonical.replace('-', ""),      // simple (32-hex)
+            format!("urn:uuid:{canonical}"), // URN
+            canonical.to_uppercase(),        // uppercase
+        ] {
+            let err = validate_uuid(&spelling).expect_err("a non-canonical spelling is refused");
+            assert!(
+                matches!(
+                    err.downcast_ref::<TenantError>(),
+                    Some(TenantError::InvalidId(_))
+                ),
+                "a non-canonical spelling is refused as an invalid id: {spelling} → {err}"
+            );
+        }
+
+        // THE CONTROL — the canonical form is the one spelling that passes.
+        assert!(validate_uuid(canonical).is_ok());
     }
 
     #[cfg(feature = "sqlite-backend")]
