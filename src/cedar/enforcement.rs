@@ -152,6 +152,19 @@ where
                             ))
                             .into_response()
                         }
+                        // A TWINS (ccbced13, pdt v0.3.99): the read plane
+                        // REFUSES — never a 200 from the wrong store. The
+                        // pre-v0.3.99 resolution returned the top-level
+                        // store first; after a process start a stray twin
+                        // hijacked the id (kavosh 2dadecf5). The tenant
+                        // layer wrote the ERROR census line.
+                        Some(crate::tenant::TenantError::AmbiguousStore { instance_id, paths }) => {
+                            crate::error::ApiError::InstanceStoreAmbiguous {
+                                instance_id: instance_id.clone(),
+                                paths: paths.clone(),
+                            }
+                            .into_response()
+                        }
                         _ => {
                             if crate::tenant::is_sqlite_busy(&e) {
                                 tracing::warn!(

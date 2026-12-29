@@ -7,6 +7,7 @@
 
 use axum::{
     extract::{Path, Query, State},
+    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -50,7 +51,8 @@ pub struct ProvisionQuery {
     responses(
         (status = 200, description = "Instance provisioned successfully", body = ProvisionResponse),
         (status = 400, description = "Invalid instance ID or missing parent"),
-        (status = 500, description = "Provisioning failed"),
+        (status = 409, description = "ONE UUID, ONE STORE (ccbced13): the id is already provisioned at ANOTHER position (a parent-less provision of a nested id, or a `?parent=` of a top-level one) — refused, naming the existing path; body {error: instance_exists_elsewhere, retryable: false, instance_id, existing, request_id}. Nothing is created."),
+        (status = 500, description = "Provisioning failed — or the id already resolves at two or more positions (a twin): refused, naming every position; body {error: instance_store_ambiguous, retryable: false, instance_id, paths, request_id}. Never a third store."),
     ),
     tag = "instances",
 )]
@@ -58,11 +60,35 @@ pub async fn provision_instance(
     State(manager): State<TenantPoolManager>,
     Path(instance_id): Path<String>,
     Query(query): Query<ProvisionQuery>,
-) -> Result<Json<ProvisionResponse>, (axum::http::StatusCode, String)> {
+) -> Result<Json<ProvisionResponse>, axum::response::Response> {
     let provisioned = manager
         .provision_instance(&instance_id, query.parent.as_deref())
         .await
         .map_err(|e| {
+            // ONE UUID, ONE STORE (ccbced13, pdt v0.3.99): the boundary's two
+            // refusals carry the contract body — the 409 names the EXISTING
+            // position (the CPO's ADD613 letter), the 500 names every position
+            // of a twin. The tenant layer wrote the census line for each.
+            match e.downcast_ref::<crate::tenant::TenantError>() {
+                Some(crate::tenant::TenantError::StoreExistsElsewhere {
+                    instance_id,
+                    existing,
+                }) => {
+                    return crate::error::ApiError::InstanceExistsElsewhere {
+                        instance_id: instance_id.clone(),
+                        existing: existing.clone(),
+                    }
+                    .into_response()
+                }
+                Some(crate::tenant::TenantError::AmbiguousStore { instance_id, paths }) => {
+                    return crate::error::ApiError::InstanceStoreAmbiguous {
+                        instance_id: instance_id.clone(),
+                        paths: paths.clone(),
+                    }
+                    .into_response()
+                }
+                _ => {}
+            }
             let status = if e.to_string().contains("invalid instance id")
                 || e.to_string().contains("not provisioned")
             {
@@ -71,7 +97,7 @@ pub async fn provision_instance(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR
             };
             tracing::error!("Failed to provision instance {}: {}", instance_id, e);
-            (status, e.to_string())
+            (status, e.to_string()).into_response()
         })?;
 
     let nested = query.parent.is_some();
@@ -112,14 +138,28 @@ pub async fn provision_instance(
         (status = 200, description = "Instance deleted"),
         (status = 400, description = "Invalid instance ID"),
         (status = 404, description = "Instance not found"),
+        (status = 500, description = "ONE UUID, ONE POSITION (ccbced13): the id sits at two or more positions (a twin) — the destructive verb REFUSES, naming every position; body {error: instance_store_ambiguous, retryable: false, instance_id, paths, request_id}. Nothing is deleted; the disposition is the operator's, by hand."),
     ),
     tag = "instances",
 )]
 pub async fn delete_instance(
     State(manager): State<TenantPoolManager>,
     Path(instance_id): Path<String>,
-) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
     manager.delete_instance(&instance_id).await.map_err(|e| {
+        // The destructive verb never picks (ccbced13, pdt v0.3.99): a twin
+        // is refused with the contract body naming every position — the
+        // pre-v0.3.99 form preferred the top-level directory, which would
+        // have evicted the live nested pool along with a stray.
+        if let Some(crate::tenant::TenantError::AmbiguousStore { instance_id, paths }) =
+            e.downcast_ref::<crate::tenant::TenantError>()
+        {
+            return crate::error::ApiError::InstanceStoreAmbiguous {
+                instance_id: instance_id.clone(),
+                paths: paths.clone(),
+            }
+            .into_response();
+        }
         let status = if e.to_string().contains("invalid instance id") {
             axum::http::StatusCode::BAD_REQUEST
         } else if e.to_string().contains("not found") {
@@ -128,7 +168,7 @@ pub async fn delete_instance(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
         };
         tracing::error!("Failed to delete instance {}: {}", instance_id, e);
-        (status, e.to_string())
+        (status, e.to_string()).into_response()
     })?;
 
     Ok(Json(
@@ -140,6 +180,11 @@ pub async fn delete_instance(
 #[derive(Debug, Serialize, ToSchema)]
 pub struct InstanceInfo {
     pub instance_id: String,
+    /// The id sits at two or more positions on disk (a twin — nghr
+    /// ccbced13): the flat list is keyed by id and would otherwise show it
+    /// once; the tree endpoint names the positions. A twinned id is
+    /// refused on every plane until the operator disambiguates it by hand.
+    pub twinned: bool,
 }
 
 /// List all active instances (workspaces and children, flattened).
@@ -155,7 +200,10 @@ pub async fn list_instances(State(manager): State<TenantPoolManager>) -> Json<Ve
     let instances = manager
         .list_instances()
         .into_iter()
-        .map(|id| InstanceInfo { instance_id: id })
+        .map(|(instance_id, twinned)| InstanceInfo {
+            instance_id,
+            twinned,
+        })
         .collect();
     Json(instances)
 }

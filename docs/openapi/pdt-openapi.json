@@ -1551,6 +1551,9 @@
                     },
                     "404": {
                         "description": "Instance not found"
+                    },
+                    "500": {
+                        "description": "ONE UUID, ONE POSITION (ccbced13): the id sits at two or more positions (a twin) \u2014 the destructive verb REFUSES, naming every position; body {error: instance_store_ambiguous, retryable: false, instance_id, paths, request_id}. Nothing is deleted; the disposition is the operator's, by hand."
                     }
                 }
             }
@@ -1728,8 +1731,11 @@
                     "400": {
                         "description": "Invalid instance ID or missing parent"
                     },
+                    "409": {
+                        "description": "ONE UUID, ONE STORE (ccbced13): the id is already provisioned at ANOTHER position (a parent-less provision of a nested id, or a `?parent=` of a top-level one) \u2014 refused, naming the existing path; body {error: instance_exists_elsewhere, retryable: false, instance_id, existing, request_id}. Nothing is created."
+                    },
                     "500": {
-                        "description": "Provisioning failed"
+                        "description": "Provisioning failed \u2014 or the id already resolves at two or more positions (a twin): refused, naming every position; body {error: instance_store_ambiguous, retryable: false, instance_id, paths, request_id}. Never a third store."
                     }
                 }
             }
@@ -3093,11 +3099,16 @@
                 "type": "object",
                 "description": "Simple response for instance list.",
                 "required": [
-                    "instance_id"
+                    "instance_id",
+                    "twinned"
                 ],
                 "properties": {
                     "instance_id": {
                         "type": "string"
+                    },
+                    "twinned": {
+                        "type": "boolean",
+                        "description": "The id sits at two or more positions on disk (a twin \u2014 nghr\nccbced13): the flat list is keyed by id and would otherwise show it\nonce; the tree endpoint names the positions. A twinned id is\nrefused on every plane until the operator disambiguates it by hand."
                     }
                 }
             },

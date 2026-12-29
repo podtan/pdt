@@ -36,7 +36,7 @@ use axum::http::request::Parts;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::models::WorkspaceDefaultBand;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// THE WAL RETENTION BOUND (pdt v0.3.93 — nghr 59dff093's capacity half,
 /// datum (3); the PM's ruling (vi) ADD604: its own patch-class tag).
@@ -376,6 +376,48 @@ pub enum TenantError {
     /// workspace is born and then swept at every boot (nghr 6c1cd715, leg A).
     #[error("invalid instance id (the NIL UUID is not a workspace identity): {0}")]
     NilInstanceId(String),
+
+    /// ONE UUID, ONE STORE — ACROSS THE WHOLE TREE (nghr ccbced13, pdt
+    /// v0.3.99; the CPO's ADD613): a provisioning request would place a
+    /// store for an id that already lives at ANOTHER path — a parent-less
+    /// provision of a nested id, or a `?parent=` of a top-level one. The
+    /// boundary refuses, 409 naming the existing position, instead of
+    /// birthing a second store the parent-relative existence check could
+    /// not see. v0.3.96 cured the spelling dimension; this is the parent
+    /// dimension (L131: the invariant is dimensional).
+    #[error(
+        "instance {instance_id} is already provisioned at {existing} — one UUID, one store: a second position is refused (ccbced13)"
+    )]
+    StoreExistsElsewhere {
+        instance_id: String,
+        existing: String,
+    },
+
+    /// AN ID THAT RESOLVES AT TWO PATHS IS A TWIN, and NO plane may pick
+    /// between the stores: a silent pick serves the wrong store — the
+    /// pre-v0.3.99 resolution returned the top-level store first, so after
+    /// a process start a stray twin hijacked the id and the request was
+    /// served from an empty store in silence (kavosh 2dadecf5). The request
+    /// fails LOUD naming every position; the destructive verb refuses the
+    /// same way — it never picks by directory preference. The disposition
+    /// of a twinned id is the operator's, by hand.
+    #[error(
+        "instance {instance_id} resolves to {} stores — the request path never picks between stores: {paths:?} (ccbced13)",
+        .paths.len()
+    )]
+    AmbiguousStore {
+        instance_id: String,
+        paths: Vec<String>,
+    },
+}
+
+/// Record one on-disk position for an instance id: the first sighting
+/// enters the set, every further one marks the id TWINS (ccbced13 — the
+/// flat list's oracle; the tree endpoint is where the positions show).
+fn note_position(name: &str, seen: &mut HashSet<String>, twinned: &mut HashSet<String>) {
+    if !seen.insert(name.to_string()) {
+        twinned.insert(name.to_string());
+    }
 }
 
 /// Validate that an instance ID is a bare UUID (RFC 4122) — the REQUEST
@@ -649,31 +691,76 @@ impl TenantPoolManager {
     /// 44b13a5f); creation flows only through
     /// [`TenantPoolManager::provision_instance`]. One rule for top-level
     /// and child, no special case.
-    async fn locate_db(&self, instance_id: &str) -> Result<PathBuf> {
-        let top = self.instances_dir.join(instance_id).join("pdt.db");
-        if top.exists() {
-            return Ok(top);
+    /// Every DIRECTORY named `instance_id` under the instances root — the
+    /// top-level `{instances_dir}/{id}/` first, then every nested
+    /// `{instances_dir}/{parent}/{id}/`, in directory order. The order is
+    /// for the MESSAGE, never a preference: a caller that finds more than
+    /// one has a twinned id and must refuse, not pick (ccbced13).
+    fn locate_dirs(&self, instance_id: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let top = self.instances_dir.join(instance_id);
+        if top.is_dir() {
+            out.push(top);
         }
-
-        // Search one level down for a child instance with this UUID.
         if let Ok(entries) = std::fs::read_dir(&self.instances_dir) {
             for entry in entries.flatten() {
                 if !entry.path().is_dir() {
                     continue;
                 }
-                let candidate = entry.path().join(instance_id).join("pdt.db");
-                if candidate.exists() {
-                    return Ok(candidate);
+                let candidate = entry.path().join(instance_id);
+                if candidate.is_dir() {
+                    out.push(candidate);
                 }
             }
         }
+        out
+    }
 
-        // Not found anywhere: fail loud naming the instance id. The request
-        // path never creates a database (issue 44b13a5f) — the explicit
-        // provisioning path (`provision_instance`) is the only creator.
-        Err(anyhow::Error::new(TenantError::NotProvisioned(
-            instance_id.to_string(),
-        )))
+    /// Every STORE (`pdt.db`) for `instance_id` across the WHOLE tree —
+    /// the existence oracle the provisioning boundary and the request path
+    /// share (ONE definition, two arms). The parent-relative
+    /// `db_path.exists()` it replaces saw only the position it was about
+    /// to write — the hole a parent-less provision of a nested id walked
+    /// through (ccbced13).
+    fn locate_stores(&self, instance_id: &str) -> Vec<PathBuf> {
+        self.locate_dirs(instance_id)
+            .into_iter()
+            .map(|dir| dir.join("pdt.db"))
+            .filter(|db| db.exists())
+            .collect()
+    }
+
+    /// Resolve the ONE store for an instance id — or refuse loud.
+    ///
+    /// Checks the top-level position and every nested position
+    /// (`{instances_dir}/{parent}/{id}/pdt.db`, any parent) — and never
+    /// picks between them: an id at ONE position resolves to it; an id at
+    /// NO position is the typed 404 (issue 44b13a5f); an id at TWO OR MORE
+    /// is `AmbiguousStore` — the request fails LOUD naming every position
+    /// (ccbced13, pdt v0.3.99). The request path never creates a database
+    /// (CPO ruling 2026-10-29); creation flows only through
+    /// [`TenantPoolManager::provision_instance`]. One rule for top-level
+    /// and child, no special case.
+    async fn locate_db(&self, instance_id: &str) -> Result<PathBuf> {
+        let stores = self.locate_stores(instance_id);
+        match stores.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => Err(anyhow::Error::new(TenantError::NotProvisioned(
+                instance_id.to_string(),
+            ))),
+            many => {
+                error!(
+                    "Instance {} resolves to {} stores — refusing to pick (ccbced13): {:?}",
+                    instance_id,
+                    many.len(),
+                    many
+                );
+                Err(anyhow::Error::new(TenantError::AmbiguousStore {
+                    instance_id: instance_id.to_string(),
+                    paths: many.iter().map(|p| p.display().to_string()).collect(),
+                }))
+            }
+        }
     }
 
     /// Resolve the audit-archive home for an instance (issue 2c71e4e6 — the
@@ -833,17 +920,53 @@ impl TenantPoolManager {
             }
         };
 
-        if db_path.exists() {
-            // Already provisioned — idempotent, and the caller is TOLD so
-            // (the body's message is the record of what happened).
-            info!(
-                "Instance {} already provisioned at {:?}",
-                instance_id, db_path
-            );
-            return Ok(Provisioned {
-                instance_id: instance_id.to_string(),
-                outcome: ProvisionOutcome::AlreadyProvisioned,
-            });
+        // ONE UUID, ONE STORE — ACROSS THE WHOLE TREE (ccbced13, pdt
+        // v0.3.99): the existence check reads EVERY position the id could
+        // already occupy, not only the one this request is about to write.
+        // The parent-relative `db_path.exists()` it replaces let a
+        // parent-less provision of a NESTED id (or a `?parent=` of a
+        // top-level one) birth a second, empty store for an id already
+        // provisioned elsewhere — invisible to this process's cache and
+        // hijacking the id at the next process start.
+        match self.locate_stores(instance_id).as_slice() {
+            [] => {}
+            // Already provisioned HERE — idempotent, and the caller is
+            // TOLD so (the body's message is the record of what happened).
+            [only] if only == &db_path => {
+                info!(
+                    "Instance {} already provisioned at {:?}",
+                    instance_id, db_path
+                );
+                return Ok(Provisioned {
+                    instance_id: instance_id.to_string(),
+                    outcome: ProvisionOutcome::AlreadyProvisioned,
+                });
+            }
+            // Already provisioned ELSEWHERE — refused, naming the position.
+            [elsewhere] => {
+                info!(
+                    "Instance {} already provisioned at {:?} — refusing the second position {:?} (ccbced13)",
+                    instance_id, elsewhere, db_path
+                );
+                return Err(anyhow::Error::new(TenantError::StoreExistsElsewhere {
+                    instance_id: instance_id.to_string(),
+                    existing: elsewhere.display().to_string(),
+                }));
+            }
+            // Already twinned — never "already provisioned" about an
+            // ambiguous id, never a third store.
+            many => {
+                error!(
+                    "Instance {} resolves to {} stores — refusing to provision (ccbced13): {:?}",
+                    instance_id,
+                    many.len(),
+                    many
+                );
+                return Err(anyhow::Error::new(TenantError::AmbiguousStore {
+                    instance_id: instance_id.to_string(),
+                    paths: many.iter().map(|p| p.display().to_string()).collect(),
+                }));
+            }
         }
 
         self.open_instance_services(instance_id, &db_path, true)
@@ -996,26 +1119,28 @@ impl TenantPoolManager {
     pub async fn delete_instance(&self, instance_id: &str) -> Result<()> {
         validate_uuid(instance_id)?;
 
-        // Determine whether this is a top-level (workspace) or nested instance.
-        let top_dir = self.instances_dir.join(instance_id);
-
-        let target_dir = if top_dir.is_dir() {
-            top_dir
-        } else {
-            // Nested: find the parent that contains this child
-            let mut found: Option<PathBuf> = None;
-            if let Ok(entries) = std::fs::read_dir(&self.instances_dir) {
-                for entry in entries.flatten() {
-                    let candidate = entry.path().join(instance_id);
-                    if candidate.is_dir() {
-                        found = Some(candidate);
-                        break;
-                    }
-                }
-            }
-            match found {
-                Some(dir) => dir,
-                None => anyhow::bail!("Instance {} not found on disk", instance_id),
+        // ONE UUID, ONE POSITION — the destructive verb never picks
+        // (ccbced13, pdt v0.3.99): an id that sits at two or more positions
+        // is refused LOUD naming every one of them. The pre-v0.3.99 form
+        // preferred the top-level directory when one existed — exactly why
+        // the API path was refused for the live twin: that preference would
+        // have removed the stray AND evicted the pool of the live nested
+        // store. The disposition of a twinned id is the operator's, by hand.
+        let target_dir = match self.locate_dirs(instance_id).as_slice() {
+            [] => anyhow::bail!("Instance {} not found on disk", instance_id),
+            [only] => only.clone(),
+            many => {
+                let paths: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
+                error!(
+                    "Instance {} resolves to {} positions — refusing to delete (ccbced13): {:?}",
+                    instance_id,
+                    paths.len(),
+                    paths
+                );
+                return Err(anyhow::Error::new(TenantError::AmbiguousStore {
+                    instance_id: instance_id.to_string(),
+                    paths,
+                }));
             }
         };
 
@@ -1046,15 +1171,41 @@ impl TenantPoolManager {
     ///
     /// Scans the instances directory for provisioned databases.
     /// Includes both cached (in-memory) and disk-only instances.
-    pub fn list_instances(&self) -> Vec<String> {
-        let mut ids: HashSet<String> = self.instances.read().unwrap().keys().cloned().collect();
-
-        // Also scan the directory for provisioned instances on disk
-        for (dir, _) in self.scan_workspace_dirs() {
-            ids.insert(dir);
+    /// Get a list of all active instance IDs (workspaces and children),
+    /// each with its TWINS flag — `(id, twinned)`.
+    ///
+    /// Scans the instances directory for provisioned databases.
+    /// Includes both cached (in-memory) and disk-only instances. The set is
+    /// keyed by ID, so an id that sits at two positions would appear ONCE —
+    /// hidden (ccbced13, the flat list's face; the TREE endpoint shows it
+    /// twice). `twinned` is the flat list's honesty: the operator reads the
+    /// flag here and the positions in the tree (kavosh's leg 4).
+    pub fn list_instances(&self) -> Vec<(String, bool)> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut twinned: HashSet<String> = HashSet::new();
+        for (name, path) in self.scan_workspace_dirs() {
+            note_position(&name, &mut seen, &mut twinned);
+            if let Ok(children) = std::fs::read_dir(&path) {
+                for child in children.flatten() {
+                    let cpath = child.path();
+                    if cpath.is_dir() && cpath.join("pdt.db").exists() {
+                        if let Some(cname) = cpath.file_name().and_then(|n| n.to_str()) {
+                            note_position(cname, &mut seen, &mut twinned);
+                        }
+                    }
+                }
+            }
         }
 
-        ids.into_iter().collect()
+        let mut ids: HashSet<String> = self.instances.read().unwrap().keys().cloned().collect();
+        ids.extend(seen.iter().cloned());
+
+        ids.into_iter()
+            .map(|id| {
+                let t = twinned.contains(&id);
+                (id, t)
+            })
+            .collect()
     }
 
     /// List all provisioned instances as (workspace_id, Option<child_id>) pairs.
@@ -1634,6 +1785,66 @@ mod tests {
                 std::env::temp_dir().join(format!("pdt_tenant_test_{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             TenantPoolManager::new(global_services().await, dir, Vec::new())
+        }
+
+        /// pdt v0.3.99 — ONE UUID, ONE STORE ACROSS THE WHOLE TREE (nghr
+        /// ccbced13): `locate_dirs`/`locate_stores` see EVERY position an
+        /// id occupies (top-level, then nested), `locate_db` resolves
+        /// exactly ONE and REFUSES two — never a pick. The mutation (the
+        /// refusal removed, the first store returned) turns the twin
+        /// assertions ALONE red (a resolved path where the error was owed).
+        #[tokio::test]
+        async fn locate_sees_every_position_and_locate_db_never_picks() {
+            let mgr = manager_with_dir().await;
+            let dir = mgr.instances_dir.clone();
+            let _ = std::fs::remove_dir_all(&dir);
+            let p = uuid::Uuid::new_v4().to_string();
+            let c = uuid::Uuid::new_v4().to_string();
+
+            // Nothing yet: no position, no store, the typed 404.
+            assert!(mgr.locate_dirs(&c).is_empty());
+            assert!(mgr.locate_stores(&c).is_empty());
+            assert!(matches!(
+                mgr.locate_db(&c)
+                    .await
+                    .unwrap_err()
+                    .downcast_ref::<TenantError>(),
+                Some(TenantError::NotProvisioned(_))
+            ));
+
+            // One store, nested under P — resolves to exactly that path.
+            mgr.provision_instance(&p, None).await.unwrap();
+            mgr.provision_instance(&c, Some(&p)).await.unwrap();
+            let nested = dir.join(&p).join(&c).join("pdt.db");
+            assert_eq!(mgr.locate_stores(&c), vec![nested.clone()]);
+            assert_eq!(mgr.locate_dirs(&c), vec![dir.join(&p).join(&c)]);
+            assert_eq!(mgr.locate_db(&c).await.unwrap(), nested);
+
+            // The twin, placed by hand — the live estate's exact shape (an
+            // empty top-level position for a nested id). v0.3.99 makes the
+            // API unable to birth it (the wire pins), so the test places it.
+            let top = dir.join(&c);
+            std::fs::create_dir_all(&top).unwrap();
+            std::fs::copy(&nested, top.join("pdt.db")).unwrap();
+            let positions = mgr.locate_dirs(&c);
+            assert_eq!(positions.len(), 2, "every position is seen");
+            assert_eq!(positions[0], top, "top-level first — for the MESSAGE");
+            assert_eq!(mgr.locate_stores(&c).len(), 2);
+            let err = mgr.locate_db(&c).await.unwrap_err();
+            match err.downcast_ref::<TenantError>() {
+                Some(TenantError::AmbiguousStore { instance_id, paths }) => {
+                    assert_eq!(instance_id, &c);
+                    assert_eq!(paths.len(), 2, "every position is NAMED");
+                    assert!(paths.iter().all(|s| s.contains(&c)));
+                }
+                other => panic!("a twin is AmbiguousStore, never a pick: {other:?}"),
+            }
+            std::fs::remove_dir_all(&top).unwrap();
+            assert_eq!(
+                mgr.locate_db(&c).await.unwrap(),
+                nested,
+                "the hand removal cures the twin — the operator's path"
+            );
         }
 
         #[tokio::test]

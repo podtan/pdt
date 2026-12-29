@@ -131,6 +131,32 @@ pub enum ApiError {
     /// is not a wait-and-retry answer.
     #[error("Directory entry claimed: {uuid} by {owner}")]
     DirectoryEntryClaimed { uuid: String, owner: String },
+
+    /// ONE UUID, ONE STORE (ccbced13, pdt v0.3.99) — the provisioning
+    /// boundary's refusal: the id already lives at another position and
+    /// this request would birth a second store (a parent-less provision of
+    /// a nested id, or a `?parent=` of a top-level one). 409 — the request
+    /// conflicts with the tree's state — naming the existing position;
+    /// `retryable:false` by construction (the position does not move).
+    #[error("Instance exists elsewhere: {instance_id} at {existing}")]
+    InstanceExistsElsewhere {
+        instance_id: String,
+        existing: String,
+    },
+
+    /// A TWINS (ccbced13, pdt v0.3.99): the id resolves at two or more
+    /// positions and NO plane may pick between the stores — the read plane
+    /// fails instead of serving the wrong store; the destructive verb
+    /// refuses instead of picking by directory preference. 500 with the
+    /// contract body naming every position: a server whose tree is
+    /// inconsistent is an unexpected condition, not a transient one —
+    /// `retryable:false`; the disposition is the operator's, by hand. The
+    /// tenant layer's ERROR line is the census (this IS a defect).
+    #[error("Instance store ambiguous: {instance_id} at {paths:?}")]
+    InstanceStoreAmbiguous {
+        instance_id: String,
+        paths: Vec<String>,
+    },
 }
 
 /// Error response format
@@ -336,6 +362,44 @@ impl IntoResponse for ApiError {
                         "retryable": false,
                         "uuid": uuid,
                         "owner": owner,
+                        "request_id": request_id,
+                    })),
+                )
+                    .into_response();
+            }
+            ApiError::InstanceExistsElsewhere {
+                instance_id,
+                existing,
+            } => {
+                // ONE UUID, ONE STORE (ccbced13): the contract-body form —
+                // 409 names the EXISTING position so the caller (and the
+                // operator) learns where the id lives; the INFO line is
+                // the boundary's own census (tenant.rs). The gate WORKING:
+                // a second store was refused, not born.
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "instance_exists_elsewhere",
+                        "retryable": false,
+                        "instance_id": instance_id,
+                        "existing": existing,
+                        "request_id": request_id,
+                    })),
+                )
+                    .into_response();
+            }
+            ApiError::InstanceStoreAmbiguous { instance_id, paths } => {
+                // A TWINS (ccbced13): the contract-body form naming EVERY
+                // position; 500 — the tree is inconsistent and no plane may
+                // pick. The tenant layer already wrote the ERROR census
+                // line; nothing further is logged here.
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "instance_store_ambiguous",
+                        "retryable": false,
+                        "instance_id": instance_id,
+                        "paths": paths,
                         "request_id": request_id,
                     })),
                 )
