@@ -178,10 +178,13 @@ async fn leg_a_the_nil_uuid_is_refused_and_creates_nothing() {
     );
 }
 
-/// LEG B — one spelling per UUID. The braced, simple, URN and uppercase
-/// spellings all PARSE; every one of them is refused and creates nothing.
+/// LEG B — THE SPELLING IS A TRANSPORT DETAIL, THE CANONICAL FORM IS THE
+/// IDENTITY: every spelling of one UUID provisions the SAME workspace — the
+/// response carries the CANONICAL id, the store lives at the canonical
+/// path, the `{…}` directory is never creatable, and a further spelling
+/// finds it already provisioned. One UUID, one workspace, by construction.
 #[tokio::test]
-async fn leg_b_non_canonical_spellings_are_refused_and_create_nothing() {
+async fn leg_b_every_spelling_is_one_workspace() {
     let temp = ScratchDir::new("spellings");
     let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![]);
     let app = build_router(pool, dev_auth(), None);
@@ -189,31 +192,64 @@ async fn leg_b_non_canonical_spellings_are_refused_and_create_nothing() {
     let canonical = "550e8400-e29b-41d4-a716-446655440000";
     let braced = format!("%7B{canonical}%7D"); // {…} as a client encodes it
     let simple = canonical.replace('-', "");
-    let urn = format!("urn%3Auuid%3A{canonical}"); // urn:uuid:…
+    let urn = format!("urn:uuid:{canonical}");
     let upper = canonical.to_uppercase();
 
+    let (status, body) = provision(&app, &braced).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a valid spelling provisions: {body}"
+    );
+    assert!(
+        body.contains(&format!("\"instance_id\":\"{canonical}\"")),
+        "the response carries the CANONICAL id, never the caller's spelling: {body}"
+    );
+    assert!(
+        body.contains("created and migrated"),
+        "the FIRST provisioning describes the work it did: {body}"
+    );
+    assert!(
+        temp.join(canonical).join("pdt.db").exists(),
+        "the store is at the CANONICAL path"
+    );
+    assert_eq!(temp.entries(), 1, "ONE workspace for one UUID");
+
+    // Every further spelling addresses the SAME workspace.
     for (label, segment) in [
-        ("braced", braced.as_str()),
         ("simple-32-hex", simple.as_str()),
         ("urn", urn.as_str()),
         ("uppercase", upper.as_str()),
+        ("canonical", canonical),
     ] {
         let (status, body) = provision(&app, segment).await;
         assert_eq!(
             status,
-            StatusCode::BAD_REQUEST,
-            "{label}: a second spelling of one UUID must not birth a workspace — {body}"
+            StatusCode::OK,
+            "{label}: the same workspace, idempotent-200 — {body}"
         );
         assert!(
-            body.contains("invalid instance id"),
-            "{label}: the refusal is the id's, in the document's 400 — {body}"
+            body.contains("already provisioned"),
+            "{label}: a second spelling finds it provisioned, never births another — {body}"
+        );
+        assert!(
+            body.contains(&format!("\"instance_id\":\"{canonical}\"")),
+            "{label}: the canonical id — {body}"
         );
     }
 
     assert_eq!(
         temp.entries(),
-        0,
-        "the `{{…}}` directory is never creatable; no store for any spelling"
+        1,
+        "still ONE workspace — no spelling ever births a second store"
+    );
+    assert!(
+        !temp.join(format!("{{{canonical}}}")).exists(),
+        "the `{{…}}` directory is never creatable"
+    );
+    assert!(
+        !temp.join(&simple).exists(),
+        "the 32-hex directory is never creatable either"
     );
 }
 
@@ -266,10 +302,11 @@ async fn leg_c_the_canonical_form_provisions_once_and_the_no_op_tells_the_truth(
     );
 }
 
-/// THE SECOND CALL SITE — the `?parent=` id rides the same validator, so a
-/// nil parent is refused before any path is built from it.
+/// THE SECOND CALL SITE — the `?parent=` id rides the same canonicalizer:
+/// a nil parent is refused, and a braced parent resolves to the canonical
+/// parent (the child lands under the canonical parent's directory).
 #[tokio::test]
-async fn the_parent_site_refuses_the_nil_too() {
+async fn the_parent_site_refuses_the_nil_and_resolves_the_spelling() {
     let temp = ScratchDir::new("parent");
     let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![]);
     let app = build_router(pool, dev_auth(), None);
@@ -278,6 +315,7 @@ async fn the_parent_site_refuses_the_nil_too() {
     let uri =
         format!("/api/instances/{child}/provision?parent=00000000-0000-0000-0000-000000000000");
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -306,4 +344,43 @@ async fn the_parent_site_refuses_the_nil_too() {
         "the nil is named at the parent site too: {body}"
     );
     assert_eq!(temp.entries(), 0, "nothing is created on disk");
+
+    // THE SPELLING AT THE PARENT SITE: a braced parent resolves to the
+    // canonical parent, so the child lands under the canonical directory —
+    // one spelling per UUID at BOTH call sites.
+    let parent = uuid::Uuid::new_v4().to_string();
+    let (status, body) = provision(&app, &parent).await;
+    assert_eq!(status, StatusCode::OK, "the parent provisions: {body}");
+
+    let braced_parent = format!("%7B{parent}%7D");
+    let uri = format!("/api/instances/{child}/provision?parent={braced_parent}");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .expect("request"),
+        )
+        .await
+        .expect("router answers");
+    let status = response.status();
+    let body = String::from_utf8_lossy(
+        &axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body"),
+    )
+    .to_string();
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a braced parent resolves to the canonical parent: {body}"
+    );
+    assert!(
+        temp.join(&parent).join(child).join("pdt.db").exists(),
+        "the child lands under the CANONICAL parent's directory"
+    );
+    assert_eq!(temp.entries(), 1, "no second parent directory for one UUID");
 }

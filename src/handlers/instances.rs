@@ -59,7 +59,7 @@ pub async fn provision_instance(
     Path(instance_id): Path<String>,
     Query(query): Query<ProvisionQuery>,
 ) -> Result<Json<ProvisionResponse>, (axum::http::StatusCode, String)> {
-    let outcome = manager
+    let provisioned = manager
         .provision_instance(&instance_id, query.parent.as_deref())
         .await
         .map_err(|e| {
@@ -75,10 +75,12 @@ pub async fn provision_instance(
         })?;
 
     let nested = query.parent.is_some();
-    // THE BODY IS THE RECORD OF WHAT HAPPENED (nghr 6c1cd715, leg C): an
-    // idempotent re-provision is still a 200, but it must not claim to
-    // have created and migrated a store that already existed.
-    let message = match outcome {
+    // THE BODY IS THE RECORD OF WHAT HAPPENED (nghr 6c1cd715, legs B + C):
+    // the id is the CANONICAL one whatever spelling the caller used (one
+    // UUID, one workspace — the caller learns the key every consumer keys
+    // on), and an idempotent re-provision is still a 200 that says so,
+    // never a claim of work it did not do.
+    let message = match provisioned.outcome {
         crate::tenant::ProvisionOutcome::AlreadyProvisioned => {
             "Instance already provisioned".to_string()
         }
@@ -90,7 +92,7 @@ pub async fn provision_instance(
         }
     };
     Ok(Json(ProvisionResponse {
-        instance_id,
+        instance_id: provisioned.instance_id,
         status: "provisioned".to_string(),
         message,
     }))
