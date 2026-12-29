@@ -177,7 +177,10 @@ async fn main() -> anyhow::Result<()> {
         PathBuf::from(&instances_dir),
         config.seed_instance_admins.clone(),
     )
-    .with_statement_budget(config.staleness_statement_budget());
+    .with_statement_budget(config.staleness_statement_budget())
+    // R4 (ADD610): the declared directory writers — the upsert gate's input
+    // (empty = the gate refuses every writer; fail-closed by construction).
+    .with_directory_writers(config.directory_writers().clone());
     match config.staleness_statement_budget() {
         Some(budget) => tracing::info!(
             "Route statement budget armed: {} ms (PDT_STALENESS_STATEMENT_BUDGET_MS)",

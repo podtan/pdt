@@ -33,6 +33,16 @@ pub struct DirectoryEntry {
     /// Role string (opaque; e.g. "developer", "platform-services").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// R4 (ADD610), pdt v0.3.97: THE OWNER — the declared service principal
+    /// that claimed this entry (claim-once). Absent on entries born before
+    /// R4 (unclaimed: the first declared writer claims). The owner updates
+    /// its own entry; a different declared writer is refused 409 — a name
+    /// is never silently overwritten. Omitted on the wire when absent
+    /// (`nullable = false`: the document never advertises a null the wire
+    /// does not send — LAW 6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub owner: Option<String>,
 }
 
 /// Asset-type tag value for THQ identity records (the health/sync census —
@@ -259,10 +269,14 @@ mod directory_tests {
             kind: Some("agent".to_string()),
             email: None,
             role: None,
+            owner: None,
         };
         let json = serde_json::to_value(&entry).unwrap();
         assert!(json.get("name").is_none());
         assert_eq!(json["kind"], "agent");
+        // R4 (ADD610): an UNCLAIMED entry (pre-R4) omits `owner` on the wire —
+        // never a null (LAW 6: the document's nullable = false is honest).
+        assert!(json.get("owner").is_none());
     }
 
     #[test]
@@ -273,9 +287,12 @@ mod directory_tests {
             kind: Some("agent".to_string()),
             email: Some("saman@tanbal.ir".to_string()),
             role: Some("platform-services".to_string()),
+            owner: Some("thq-service".to_string()),
         };
         let json = serde_json::to_value(&entry).unwrap();
         assert_eq!(json["name"], "Saman");
         assert_eq!(json["uuid"], "u-1");
+        // R4 (ADD610): a CLAIMED entry carries its owner — the census reads it.
+        assert_eq!(json["owner"], "thq-service");
     }
 }

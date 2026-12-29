@@ -1126,7 +1126,7 @@
                 "tags": [
                     "directory"
                 ],
-                "summary": "Upsert a directory entry (import path for nghr employees, thq directory\nrows, tocpi user records). Idempotent by uuid.",
+                "summary": "Upsert a directory entry (import path for nghr employees, thq directory\nrows, tocpi user records). Idempotent by uuid FOR THE OWNER. R4 (ADD610),\npdt v0.3.97: the kind-scoped service gate + claim-once \u2014 the route's\nauthorization narrows from \"any authenticated caller\" to the declared\nwriters for the entry's kind, and a cross-owner overwrite becomes a 409.",
                 "operationId": "upsert_directory_entry",
                 "parameters": [
                     {
@@ -1151,7 +1151,7 @@
                 },
                 "responses": {
                     "200": {
-                        "description": "Directory entry upserted",
+                        "description": "Directory entry upserted (created and claimed by the writer, or updated by its owner)",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -1161,7 +1161,13 @@
                         }
                     },
                     "400": {
-                        "description": "Empty uuid"
+                        "description": "Empty uuid, or a kindless write on a new principal \u2014 the kind-scoped gate cannot classify it (R4)"
+                    },
+                    "403": {
+                        "description": "Caller is not a declared writer for the entry's kind (R4: PDT_DIRECTORY_WRITERS, kind=sub,sub;\u2026). Fail-closed: a kind with no declaration refuses every caller. An existing entry is classified by its RECORDED kind."
+                    },
+                    "409": {
+                        "description": "Claim-once (R4): the entry is claimed by a different owner \u2014 the owner updates its own entry; body {error: directory_entry_claimed, retryable: false, uuid, owner, request_id}. A name is never silently overwritten."
                     }
                 }
             }
@@ -2742,6 +2748,10 @@
                             "null"
                         ],
                         "description": "Display name. `None` when no honest name is known \u2014 NEVER a fake name."
+                    },
+                    "owner": {
+                        "type": "string",
+                        "description": "R4 (ADD610), pdt v0.3.97: THE OWNER \u2014 the declared service principal\nthat claimed this entry (claim-once). Absent on entries born before\nR4 (unclaimed: the first declared writer claims). The owner updates\nits own entry; a different declared writer is refused 409 \u2014 a name\nis never silently overwritten. Omitted on the wire when absent\n(`nullable = false`: the document never advertises a null the wire\ndoes not send \u2014 LAW 6)."
                     },
                     "role": {
                         "type": [

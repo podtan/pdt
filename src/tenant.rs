@@ -402,6 +402,12 @@ pub struct TenantPoolManager {
     /// (the pre-cut behaviour; every construction site that does not opt
     /// in, tests included).
     statement_budget: Option<std::time::Duration>,
+    /// R4 (ADD610), pdt v0.3.97: THE KIND-SCOPED DIRECTORY WRITERS — the
+    /// config key's map (`PDT_DIRECTORY_WRITERS`), threaded to the handler
+    /// layer the way the budget is (one map for the whole route). Empty = no
+    /// declared writer and the upsert gate refuses EVERY writer (fail-closed;
+    /// every construction site that does not opt in, tests included).
+    directory_writers: HashMap<String, Vec<String>>,
 }
 
 impl TenantPoolManager {
@@ -418,7 +424,21 @@ impl TenantPoolManager {
             seed_instance_admins,
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             statement_budget: None,
+            directory_writers: HashMap::new(),
         }
+    }
+
+    /// THE DIRECTORY-WRITER DECLARATION (R4, ADD610): the config key's map
+    /// the upsert gate reads — set once at boot from the Config; absent =
+    /// the gate refuses every writer.
+    pub fn with_directory_writers(mut self, writers: HashMap<String, Vec<String>>) -> Self {
+        self.directory_writers = writers;
+        self
+    }
+
+    /// R4 (ADD610): the declared directory writers by kind (the gate's input).
+    pub fn directory_writers(&self) -> &HashMap<String, Vec<String>> {
+        &self.directory_writers
     }
 
     /// THE BUDGETED MANAGER (ADD596): the route statement budget every

@@ -122,6 +122,15 @@ pub enum ApiError {
     /// stays as the operator's instrument.
     #[error("Ancestor store unopenable: {ancestor}")]
     AncestorStoreUnopenable { ancestor: String },
+
+    /// R4 (ADD610), pdt v0.3.97: CLAIM-ONCE — a directory entry is its
+    /// owner's to update. A declared writer for the kind whose principal is
+    /// NOT the entry's recorded owner is refused 409: the census reports the
+    /// conflict and a name is never silently overwritten (last-writer-wins
+    /// retired). `retryable:false` by construction — another owner's write
+    /// is not a wait-and-retry answer.
+    #[error("Directory entry claimed: {uuid} by {owner}")]
+    DirectoryEntryClaimed { uuid: String, owner: String },
 }
 
 /// Error response format
@@ -304,6 +313,29 @@ impl IntoResponse for ApiError {
                         "error": "ancestor_store_unopenable",
                         "retryable": true,
                         "ancestor": ancestor,
+                        "request_id": request_id,
+                    })),
+                )
+                    .into_response();
+            }
+            ApiError::DirectoryEntryClaimed { uuid, owner } => {
+                // CLAIM-ONCE (R4, ADD610): the contract-body form — the
+                // census keys on `error` and reads `owner`; 409 is the
+                // conflict class, `retryable:false` the honest answer. The
+                // WARN (not ERROR) is the operator's census line: a refused
+                // cross-owner write is the gate WORKING, never a defect.
+                tracing::warn!(
+                    uuid,
+                    owner,
+                    "directory entry claimed by another owner — the write is refused (409)"
+                );
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "directory_entry_claimed",
+                        "retryable": false,
+                        "uuid": uuid,
+                        "owner": owner,
                         "request_id": request_id,
                     })),
                 )

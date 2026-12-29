@@ -2,6 +2,7 @@
 
 use crate::auth::config::AuthConfig;
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::env;
 
 /// Server configuration
@@ -127,6 +128,17 @@ pub struct Config {
     /// Parsed from PDT_SEED_INSTANCE_ADMINS (comma-separated). Empty by
     /// default — no env, no seed, zero behavior change.
     pub seed_instance_admins: Vec<String>,
+    /// R4 (ADD610), pdt v0.3.97: THE KIND-SCOPED DIRECTORY WRITERS — the
+    /// service principals allowed to write directory entries of each kind
+    /// (`agent=<thq's sub>,…;human=<tocpi's sub>,…;service=…`). Parsed from
+    /// PDT_DIRECTORY_WRITERS — the identity lane's conf (the same drop-in
+    /// that carries PDT_SEED_INSTANCE_ADMINS). Empty by default: no env, no
+    /// declared writer, and the directory upsert gate REFUSES EVERY WRITER
+    /// (fail-closed — a gate with no declared principals refuses everyone,
+    /// never no one; paydar's addition at ADD610). A malformed segment is
+    /// skipped LOUD at boot: a typo'd declaration refuses ITS writer (the
+    /// safe direction) and the operator reads why; never a boot refusal.
+    pub directory_writers: HashMap<String, Vec<String>>,
     /// THE ROUTE STATEMENT BUDGET (ADD596, the CPO's ruling 2026-12-27 —
     /// the orphan class's cure, shape (a) ONLY): the staleness route's
     /// COUNT/MAX statement installs a sqlite progress handler that
@@ -162,12 +174,47 @@ pub fn parse_staleness_statement_budget_ms(raw: Option<&str>) -> Result<u64> {
 /// under payam's 8,000-ms member deadline.
 pub const DEFAULT_STALENESS_STATEMENT_BUDGET_MS: u64 = 6_000;
 
+/// R4 (ADD610): the directory writers' parser — ONE home for the grammar
+/// (`kind=sub,sub;kind=sub`), so the config load and its pin read the same
+/// code. Returns the kind → principals map AND the segments it could not
+/// read (the loader warns on them — loud, never a boot refusal). Empty
+/// subs under a kind are dropped; an empty kind is a malformed segment.
+pub fn parse_directory_writers(raw: &str) -> (HashMap<String, Vec<String>>, Vec<String>) {
+    let mut writers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut skipped = Vec::new();
+    for segment in raw.split(';') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        match segment.split_once('=') {
+            Some((kind, subs)) if !kind.trim().is_empty() => {
+                let list = writers.entry(kind.trim().to_string()).or_default();
+                for sub in subs.split(',') {
+                    let sub = sub.trim();
+                    if !sub.is_empty() && !list.iter().any(|s| s == sub) {
+                        list.push(sub.to_string());
+                    }
+                }
+            }
+            _ => skipped.push(segment.to_string()),
+        }
+    }
+    (writers, skipped)
+}
+
 impl Config {
     /// The staleness route's statement budget as a duration — `None` =
     /// unbounded (the pre-cut behaviour; `PDT_STALENESS_STATEMENT_BUDGET_MS=0`).
     pub fn staleness_statement_budget(&self) -> Option<std::time::Duration> {
         (self.staleness_statement_budget_ms > 0)
             .then(|| std::time::Duration::from_millis(self.staleness_statement_budget_ms))
+    }
+
+    /// R4 (ADD610): the declared directory writers by kind — the upsert
+    /// gate's input. Empty = the gate refuses every writer (fail-closed).
+    pub fn directory_writers(&self) -> &HashMap<String, Vec<String>> {
+        &self.directory_writers
     }
 }
 
@@ -236,6 +283,20 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect(),
+            directory_writers: {
+                let (writers, skipped) =
+                    parse_directory_writers(&env::var("PDT_DIRECTORY_WRITERS").unwrap_or_default());
+                for segment in &skipped {
+                    // LOUD, never a boot refusal: the malformed segment
+                    // refuses its own writer (the safe direction) and the
+                    // operator reads why at the boot.
+                    tracing::warn!(
+                        segment,
+                        "PDT_DIRECTORY_WRITERS: a malformed segment was skipped (expected kind=sub,sub)"
+                    );
+                }
+                writers
+            },
             staleness_statement_budget_ms: parse_staleness_statement_budget_ms(
                 env::var("PDT_STALENESS_STATEMENT_BUDGET_MS")
                     .ok()
@@ -314,6 +375,7 @@ mod statement_budget_tests {
             auth: AuthConfig::default(),
             cedar: CedarConfig::default(),
             seed_instance_admins: Vec::new(),
+            directory_writers: HashMap::new(),
             staleness_statement_budget_ms: 0,
         };
         assert!(config.staleness_statement_budget().is_none());
@@ -321,6 +383,106 @@ mod statement_budget_tests {
         assert_eq!(
             config.staleness_statement_budget(),
             Some(std::time::Duration::from_millis(6_000))
+        );
+    }
+}
+
+#[cfg(test)]
+mod directory_writers_tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+            .collect()
+    }
+
+    /// R4 (ADD610): NO ENV = NO DECLARED WRITER — the empty map, and nothing
+    /// to warn about (the gate then refuses every writer; fail-closed).
+    #[test]
+    fn an_empty_declaration_is_an_empty_map() {
+        let (writers, skipped) = parse_directory_writers("");
+        assert!(writers.is_empty());
+        assert!(
+            skipped.is_empty(),
+            "nothing malformed in an empty declaration"
+        );
+        let (writers, skipped) = parse_directory_writers("  ;  ;");
+        assert!(writers.is_empty());
+        assert!(skipped.is_empty());
+    }
+
+    /// THE GRAMMAR: `kind=sub,sub;kind=sub` — whitespace trimmed, a kind
+    /// declared in two segments accumulates, duplicates never double.
+    #[test]
+    fn the_grammar_is_kind_subs_semicolon_kind_subs() {
+        let (writers, skipped) = parse_directory_writers(
+            "human=tocpi-svc; agent = thq-svc , thq-svc-2 ;human=tocpi-svc",
+        );
+        assert!(skipped.is_empty());
+        assert_eq!(
+            writers,
+            map(&[
+                ("human", &["tocpi-svc"]),
+                ("agent", &["thq-svc", "thq-svc-2"]),
+            ])
+        );
+    }
+
+    /// A MALFORMED SEGMENT is skipped and NAMED (the loader warns on it):
+    /// a kind without `=`, a bare principal, an empty kind. Its writer is
+    /// refused (the safe direction) and the operator reads why.
+    #[test]
+    fn a_malformed_segment_is_skipped_and_named() {
+        let (writers, skipped) =
+            parse_directory_writers("human=tocpi-svc;agent;=nobody;service=;human");
+        // `service=` (in this input) is a WELL-FORMED empty declaration — the
+        // kind exists with no writer → every caller refused for it.
+        assert_eq!(writers, map(&[("human", &["tocpi-svc"]), ("service", &[])]));
+        assert_eq!(
+            skipped,
+            vec![
+                "agent".to_string(),
+                "=nobody".to_string(),
+                "human".to_string()
+            ]
+        );
+        // `service=` with no subs is a WELL-FORMED empty declaration: the
+        // kind exists with no writer → every caller refused for it.
+        let (writers, _) = parse_directory_writers("service=");
+        assert_eq!(writers.get("service"), Some(&vec![]));
+    }
+
+    /// The accessor hands the SAME map the loader built (the gate reads the
+    /// config's value, never a second parse).
+    #[test]
+    fn the_accessor_is_the_loaded_map() {
+        let config = Config {
+            server: ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+            },
+            database: DatabaseConfig {
+                url: String::new(),
+                username: String::new(),
+                password: String::new(),
+                database: String::new(),
+                tls: false,
+                tls_allow_invalid: false,
+            },
+            database_backend: DatabaseBackend::Mongodb,
+            #[cfg(feature = "sqlite-backend")]
+            sqlite_path: String::new(),
+            auth: AuthConfig::default(),
+            cedar: CedarConfig::default(),
+            seed_instance_admins: Vec::new(),
+            directory_writers: parse_directory_writers("human=tocpi-svc").0,
+            staleness_statement_budget_ms: 0,
+        };
+        assert_eq!(
+            config.directory_writers().get("human"),
+            Some(&vec!["tocpi-svc".to_string()])
         );
     }
 }

@@ -50,13 +50,18 @@ impl DirectoryService {
     }
 
     /// Upsert a directory entry (import path for nghr employees, thq directory
-    /// rows, tocpi user records). Idempotent by uuid: an existing entry for the
-    /// uuid is updated in place; otherwise one is created.
+    /// rows, tocpi user records). Idempotent by uuid for the OWNER: an
+    /// existing entry is updated in place BY ITS OWNER; otherwise one is
+    /// created, claimed by the writer. R4 (ADD610), pdt v0.3.97 — CLAIM-ONCE:
+    /// a DIFFERENT declared writer on a claimed entry is refused 409 (the
+    /// census reports the conflict; a name is never silently overwritten —
+    /// the last-writer-wins this branch used to do is retired). The
+    /// kind-scoped gate lives in the handler, beside its siblings' gates.
     pub async fn upsert(
         services: &Services,
         uuid: &str,
         request: UpsertDirectoryRequest,
-        user_id: &str,
+        writer: &str,
     ) -> Result<DirectoryEntry> {
         if uuid.is_empty() {
             return Err(ApiError::BadRequest("uuid must be non-empty".to_string()));
@@ -85,7 +90,57 @@ impl DirectoryService {
         }
 
         match find_entry(services, uuid).await? {
-            Some(_existing) => {
+            Some(existing) => {
+                // R4 (ADD610): CLAIM-ONCE — the entry is its owner's to update.
+                // A pre-R4 entry (no owner recorded) is UNCLAIMED: the first
+                // declared writer to reach this branch claims it (the handler's
+                // gate has already proved the writer is declared for the kind).
+                // A DIFFERENT owner is refused 409 — the name is never
+                // silently overwritten.
+                if let Some(owner) = existing.owner.as_deref() {
+                    if owner != writer {
+                        return Err(ApiError::DirectoryEntryClaimed {
+                            uuid: uuid.to_string(),
+                            owner: owner.to_string(),
+                        });
+                    }
+                }
+                // THE KIND IS THE GATE's KEY (R4): an owner updates its
+                // entry's name — never its classification. A kind that moved
+                // on an update would re-key the gate for every later write;
+                // refused loud (400), never ignored silently.
+                if let (Some(recorded), Some(sent)) = (
+                    existing.kind.as_deref(),
+                    request.kind.as_deref().map(str::trim),
+                ) {
+                    if !sent.is_empty() && sent != recorded {
+                        return Err(ApiError::BadRequest(format!(
+                            "directory entry {uuid} is recorded as kind '{recorded}' — the kind is the write gate's key and does not move on an update (R4)"
+                        )));
+                    }
+                }
+                // …AND IT NEVER DROPS: the metadata write is a replace, so an
+                // update that OMITS the kind must carry the RECORDED kind
+                // forward — a de-classified entry would re-key the gate
+                // through omission (caught by the wire pin, not by reading).
+                if request
+                    .kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .is_none()
+                {
+                    if let Some(recorded) = existing.kind.as_deref() {
+                        metadata.insert(
+                            "kind".to_string(),
+                            serde_json::Value::String(recorded.to_string()),
+                        );
+                    }
+                }
+                metadata.insert(
+                    "owner".to_string(),
+                    serde_json::Value::String(writer.to_string()),
+                );
                 // Update in place — resolve the backing asset id from the entry.
                 let backing = find_backing_asset(services, uuid).await?.ok_or_else(|| {
                     ApiError::Internal("directory entry vanished mid-upsert".to_string())
@@ -99,11 +154,15 @@ impl DirectoryService {
                             content: None,
                             metadata: Some(metadata),
                         },
-                        user_id,
+                        writer,
                     )
                     .await?;
             }
             None => {
+                metadata.insert(
+                    "owner".to_string(),
+                    serde_json::Value::String(writer.to_string()),
+                );
                 let request = CreateAssetRequest {
                     title,
                     content: None,
@@ -120,7 +179,7 @@ impl DirectoryService {
                     metadata,
                     auth_context: None,
                 };
-                services.assets().create(request, user_id).await?;
+                services.assets().create(request, writer).await?;
             }
         }
 
@@ -1219,5 +1278,7 @@ fn asset_to_entry(asset: &crate::models::Asset) -> Option<DirectoryEntry> {
         kind: meta_str("kind"),
         email: meta_str("email"),
         role: meta_str("role"),
+        // R4 (ADD610): the claiming writer — absent on pre-R4 entries (unclaimed).
+        owner: meta_str("owner"),
     })
 }

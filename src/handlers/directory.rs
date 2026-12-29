@@ -4,6 +4,8 @@
 //! (payamui/torpi/tocpi display tasks). Decoupled from Kanidm (WS-A).
 //! Unknown id → LOUD unresolved marker (404, uuid echoed) — never fake names.
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{Path, Query},
     Json,
@@ -82,6 +84,56 @@ async fn resolve_gate(tx: &TenantState, user: &AuthenticatedUser) -> Result<()> 
     ))
 }
 
+/// R4 (ADD610), pdt v0.3.97: THE KIND-SCOPED DIRECTORY-WRITE GATE — pure for
+/// testability. A write is admitted ONLY when the caller's principal is a
+/// DECLARED writer for the entry's kind (`PDT_DIRECTORY_WRITERS`:
+/// `agent=<thq's sub>;human=<tocpi's sub>;service=…`). Fail-closed end to
+/// end: a kindless write cannot be classified and is refused 400; a kind
+/// with NO declaration refuses every caller (a gate with no declared
+/// principals refuses everyone, never no one — paydar's addition at ADD610);
+/// a declared kind with a different caller is the honest 403.
+fn upsert_allowed(
+    kind: Option<&str>,
+    writer: &str,
+    writers: &HashMap<String, Vec<String>>,
+) -> Result<()> {
+    let kind = kind
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "directory upsert requires kind — the kind-scoped write gate cannot classify a kindless write (R4)"
+                    .to_string(),
+            )
+        })?;
+    match writers.get(kind) {
+        Some(declared) if declared.iter().any(|w| w == writer) => Ok(()),
+        _ => Err(ApiError::Forbidden(format!(
+            "directory upsert for kind '{kind}' requires a declared writer (PDT_DIRECTORY_WRITERS); caller {writer} is not declared (R4)"
+        ))),
+    }
+}
+
+/// The R4 gate for the upsert route — the handler's FIRST act, where its
+/// siblings' gates live (resolve_gate · health_sync_gate). THE ENTRY's KIND
+/// GOVERNS: an existing entry is classified by its RECORDED kind (a request
+/// cannot re-classify a principal to pass a different gate); only a new
+/// entry takes the request's kind. Fail-closed end to end.
+async fn upsert_gate(
+    tx: &TenantState,
+    user: &AuthenticatedUser,
+    uuid: &str,
+    request: &UpsertDirectoryRequest,
+) -> Result<()> {
+    let recorded_kind = match DirectoryService::resolve(tx.services(), uuid).await {
+        Ok(existing) => existing.kind,
+        Err(ApiError::NotFound(_)) => None,
+        Err(e) => return Err(e),
+    };
+    let kind = recorded_kind.as_deref().or(request.kind.as_deref());
+    upsert_allowed(kind, &user.user_id, tx.pool.directory_writers())
+}
+
 /// Extract role strings from the caller's claims — the maintenance handler's
 /// extraction (Kanidm returns `role` as a JSON array; some IdPs a string).
 fn role_strings(user: &AuthenticatedUser) -> Vec<String> {
@@ -97,6 +149,79 @@ fn role_strings(user: &AuthenticatedUser) -> Vec<String> {
             _ => Vec::new(),
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod upsert_gate_tests {
+    use super::upsert_allowed;
+    use crate::error::ApiError;
+    use std::collections::HashMap;
+
+    fn writers(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+            .collect()
+    }
+
+    /// R4 (ADD610) — THE KIND-SCOPED GATE's MATRIX, fail-closed end to end:
+    /// a declared writer for the kind → allowed; every other shape refused.
+    #[test]
+    fn gate_matrix() {
+        let declared = writers(&[
+            ("human", &["tocpi-svc"]),
+            ("agent", &["thq-svc", "thq-svc-2"]),
+            ("service", &[]),
+        ]);
+        // The declared writer for its kind → allowed (whitespace-trimmed kind).
+        assert!(upsert_allowed(Some("human"), "tocpi-svc", &declared).is_ok());
+        assert!(upsert_allowed(Some(" agent "), "thq-svc-2", &declared).is_ok());
+        // A caller declared for ANOTHER kind only → refused (the gate is kind-scoped).
+        assert!(matches!(
+            upsert_allowed(Some("agent"), "tocpi-svc", &declared),
+            Err(ApiError::Forbidden(_))
+        ));
+        // An undeclared caller → refused.
+        assert!(matches!(
+            upsert_allowed(Some("human"), "stranger", &declared),
+            Err(ApiError::Forbidden(_))
+        ));
+        // A kind declared with NO writer → every caller refused.
+        assert!(matches!(
+            upsert_allowed(Some("service"), "tocpi-svc", &declared),
+            Err(ApiError::Forbidden(_))
+        ));
+        // A kindless write cannot be classified → 400 (never a silent default kind).
+        assert!(matches!(
+            upsert_allowed(None, "tocpi-svc", &declared),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            upsert_allowed(Some("   "), "tocpi-svc", &declared),
+            Err(ApiError::BadRequest(_))
+        ));
+        // NO DECLARATION AT ALL → every writer refused (the fail-closed default).
+        let empty = HashMap::new();
+        assert!(matches!(
+            upsert_allowed(Some("human"), "tocpi-svc", &empty),
+            Err(ApiError::Forbidden(_))
+        ));
+    }
+
+    /// The refusal NAMES the gate and the caller — the operator's census line
+    /// and the client's remedy both read it.
+    #[test]
+    fn the_refusal_names_the_gate() {
+        let declared = writers(&[("human", &["tocpi-svc"])]);
+        let err = upsert_allowed(Some("human"), "stranger", &declared).expect_err("refused");
+        let text = err.to_string();
+        assert!(
+            text.contains("PDT_DIRECTORY_WRITERS"),
+            "names the key: {text}"
+        );
+        assert!(text.contains("stranger"), "names the caller: {text}");
+        assert!(text.contains("R4"), "names the ruling: {text}");
+    }
 }
 
 #[cfg(test)]
@@ -178,7 +303,10 @@ pub async fn get_directory_entry(
 }
 
 /// Upsert a directory entry (import path for nghr employees, thq directory
-/// rows, tocpi user records). Idempotent by uuid.
+/// rows, tocpi user records). Idempotent by uuid FOR THE OWNER. R4 (ADD610),
+/// pdt v0.3.97: the kind-scoped service gate + claim-once — the route's
+/// authorization narrows from "any authenticated caller" to the declared
+/// writers for the entry's kind, and a cross-owner overwrite becomes a 409.
 #[utoipa::path(
     put,
     path = "/api/directory/{uuid}",
@@ -187,8 +315,10 @@ pub async fn get_directory_entry(
     ),
     request_body = UpsertDirectoryRequest,
     responses(
-        (status = 200, description = "Directory entry upserted", body = DirectoryEntry),
-        (status = 400, description = "Empty uuid"),
+        (status = 200, description = "Directory entry upserted (created and claimed by the writer, or updated by its owner)", body = DirectoryEntry),
+        (status = 400, description = "Empty uuid, or a kindless write on a new principal — the kind-scoped gate cannot classify it (R4)"),
+        (status = 403, description = "Caller is not a declared writer for the entry's kind (R4: PDT_DIRECTORY_WRITERS, kind=sub,sub;…). Fail-closed: a kind with no declaration refuses every caller. An existing entry is classified by its RECORDED kind."),
+        (status = 409, description = "Claim-once (R4): the entry is claimed by a different owner — the owner updates its own entry; body {error: directory_entry_claimed, retryable: false, uuid, owner, request_id}. A name is never silently overwritten."),
     ),
     tag = "directory",
 )]
@@ -198,6 +328,9 @@ pub async fn upsert_directory_entry(
     Path(uuid): Path<String>,
     Json(request): Json<UpsertDirectoryRequest>,
 ) -> Result<Json<DirectoryEntry>> {
+    // R4 (ADD610): the kind-scoped service gate FIRST — where the siblings'
+    // gates live; then the service, which carries the claim-once.
+    upsert_gate(&tx, &user, &uuid, &request).await?;
     let entry = DirectoryService::upsert(tx.services(), &uuid, request, &user.user_id).await?;
     Ok(Json(entry))
 }
