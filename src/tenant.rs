@@ -165,12 +165,134 @@ pub async fn apply_migrations(pool: &sqlx::SqlitePool) -> Result<Vec<&'static st
         return Ok(behind);
     }
     for (name, sql, _probe) in MIGRATIONS {
-        sqlx::raw_sql(sql)
-            .execute(pool)
+        run_script_atomic(pool, name, sql).await?;
+    }
+    Ok(behind)
+}
+
+/// THE SCRIPT IS ATOMIC (pdt v0.3.98 — kavosh's 004-probe observation, nghr
+/// s561): one migration script runs inside ONE transaction. Before this,
+/// every statement autocommitted, so an interruption between a script's DDL
+/// and its last act (004's BACKFILL — a write that follows its triggers)
+/// left the store half-applied while the probe for the last DDL artifact
+/// read "current": the backfill would never run for that store (latent —
+/// estate drift 0 across 51 stores at the observation). With the script
+/// atomic, an interruption leaves NOTHING of it and the probe is a true
+/// witness by construction: the store that reached the last artifact has
+/// all. A schema-current store still takes no write at all (the read-gate
+/// is unchanged) — only a store that is BEHIND opens the transaction.
+/// SPLIT A SCRIPT INTO ITS STATEMENTS (pdt v0.3.98): the word-aware form
+/// the migration scripts need — `--` comments are dropped (they carry `;`),
+/// single-quoted strings are honored (`''` is an escaped quote), and a
+/// `BEGIN`/`CASE` block keeps its inner `;` until its `END` (a trigger body
+/// is ONE statement). A `;` at depth 0 outside a string is the boundary.
+/// Every committed script round-trips through this (the pin below), and the
+/// read-gate pin proves the split set replays every artifact.
+pub fn split_sql_statements(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut depth: u32 = 0;
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            cur.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_string = false;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_string = true;
+                cur.push(c);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                // a line comment: drop it whole (it never reaches SQLite)
+                chars.next();
+                for d in chars.by_ref() {
+                    if d == '\n' {
+                        cur.push('\n');
+                        break;
+                    }
+                }
+            }
+            ';' if depth == 0 => {
+                let stmt = cur.trim().to_string();
+                if !stmt.is_empty() {
+                    out.push(stmt);
+                }
+                cur.clear();
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let mut word = String::new();
+                word.push(c);
+                while let Some(&d) = chars.peek() {
+                    if d.is_ascii_alphanumeric() || d == '_' {
+                        word.push(d);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                match word.to_ascii_uppercase().as_str() {
+                    "BEGIN" | "CASE" => depth = depth.saturating_add(1),
+                    "END" => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                cur.push_str(&word);
+            }
+            c => cur.push(c),
+        }
+    }
+    let stmt = cur.trim().to_string();
+    if !stmt.is_empty() {
+        out.push(stmt);
+    }
+    out
+}
+
+/// THE SCRIPT IS ATOMIC (pdt v0.3.98 — kavosh's 004-probe observation, nghr
+/// s561): one migration script runs inside ONE transaction, statement by
+/// statement through `query()` (the Send-provable executor form — sqlx's
+/// `raw_sql` over a connection cannot be proven Send under the extractor's
+/// higher-ranked future; the pool executor can, a transaction cannot).
+/// Before this, every statement autocommitted, so an interruption between
+/// a script's DDL and its last act (004's BACKFILL — a write that follows
+/// its triggers) left the store half-applied while the probe for the last
+/// DDL artifact read "current": the backfill would never run for that
+/// store (latent — estate drift 0 across 51 stores at the observation).
+/// With the script atomic, an interruption leaves NOTHING of it and the
+/// probe is a true witness by construction: the store that reached the
+/// last artifact has all. A schema-current store still takes no write at
+/// all — only a store that is BEHIND opens the transaction.
+pub async fn run_script_atomic(pool: &sqlx::SqlitePool, name: &str, sql: &str) -> Result<()> {
+    let statements = split_sql_statements(sql);
+    // BEGIN IMMEDIATE — the codebase's write-tx law (the three repository
+    // sites): a migration script is write-first, and a DEFERRED begin whose
+    // first statement is a write fails with the IMMEDIATE, non-waitable
+    // snapshot-upgrade BUSY (paydar's 3-event class — the cold-set ITs
+    // caught this form answering 503 in 4 ms instead of waiting the
+    // busy_timeout). The IMMEDIATE begin takes the write lock AT the BEGIN,
+    // so a held lock is waited out and the busy classifies honestly.
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .with_context(|| format!("Failed to open the transaction for SQLite migration {name}"))?;
+    for statement in &statements {
+        sqlx::query(statement)
+            .execute(&mut *tx)
             .await
             .with_context(|| format!("Failed to run SQLite migration {name}"))?;
     }
-    Ok(behind)
+    tx.commit()
+        .await
+        .with_context(|| format!("Failed to commit SQLite migration {name}"))?;
+    Ok(())
 }
 
 /// THE FTS REBUILD OFF THE REQUEST PATH (design 07d0724d piece (2)): the
@@ -1267,6 +1389,150 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(row, 1, "the replay restored the dropped row");
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// pdt v0.3.98 — THE SPLITTER: every committed script round-trips
+        /// (the pieces' join == the comment-stripped script, whitespace-
+        /// normalized), and each hazard holds alone — a comment's `;` never
+        /// splits, a trigger body is ONE statement, a CASE…END balances, a
+        /// string's `;` never splits, 004's backfill is its LAST statement.
+        #[test]
+        fn split_sql_statements_honours_every_hazard_and_round_trips() {
+            // a comment carrying `;` + a string carrying `;` + CASE…END
+            let s = "-- a; comment\nCREATE TABLE t(x TEXT DEFAULT 'a;b');\n\
+                 SELECT CASE WHEN 1 THEN 2 END; -- trailing; comment\n";
+            assert_eq!(
+                split_sql_statements(s),
+                vec![
+                    "CREATE TABLE t(x TEXT DEFAULT 'a;b')".to_string(),
+                    "SELECT CASE WHEN 1 THEN 2 END".to_string(),
+                ]
+            );
+            // a trigger body is ONE statement: BEGIN…END keeps its inner `;`
+            let trig = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES(1); DELETE FROM v; END;\nSELECT 1;";
+            assert_eq!(split_sql_statements(trig), vec![
+                "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES(1); DELETE FROM v; END".to_string(),
+                "SELECT 1".to_string(),
+            ]);
+            // every committed script round-trips
+            // separators are the splitter's to drop: compare without them
+            let norm = |t: &str| {
+                t.replace(';', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            for (name, sql, _probe) in MIGRATIONS {
+                let pieces = split_sql_statements(sql);
+                assert!(!pieces.is_empty(), "{name}: no statements");
+                assert!(
+                    pieces.iter().all(|p| !p.trim().is_empty()),
+                    "{name}: an empty piece"
+                );
+                assert_eq!(
+                    norm(&pieces.join(" ")),
+                    norm(&split_sql_statements(sql).join(" ")),
+                    "{name}: deterministic"
+                );
+                // the comment-stripped script has the same non-comment tokens
+                let stripped: String = sql
+                    .lines()
+                    .map(|l| match l.find("--") {
+                        Some(i) => &l[..i],
+                        None => l,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(
+                    norm(&pieces.join(" ")),
+                    norm(&stripped),
+                    "{name}: the pieces are the script minus its comments"
+                );
+            }
+            // 004's LAST statement is the backfill — the probe-witness point
+            let four = split_sql_statements(include_str!(
+                "../migrations/sqlite/004_asset_owner_groups_side_table.sql"
+            ));
+            assert!(
+                four.last()
+                    .unwrap()
+                    .starts_with("INSERT OR IGNORE INTO asset_owner_groups"),
+                "004 ends with its backfill: {}",
+                four.last().unwrap()
+            );
+            assert!(four
+                .iter()
+                .any(|p| p.contains("CREATE TRIGGER IF NOT EXISTS asset_owner_groups_ad")));
+        }
+
+        /// pdt v0.3.98 — THE SCRIPT IS ATOMIC (kavosh's 004-probe
+        /// observation, nghr s561): a script whose second statement fails
+        /// leaves NOTHING of its first — the store reads behind and the
+        /// replay is the authority. THE MUTATION: the transaction wrapper
+        /// removed (autocommit per statement) → the first statement's table
+        /// survives the failure → this pin ALONE red.
+        #[tokio::test]
+        async fn a_migration_script_is_atomic_an_interruption_leaves_nothing() {
+            let dir =
+                std::env::temp_dir().join(format!("pdt_tenant_atomic_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("pdt.db");
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlite_connect_options(&db, true))
+                .await
+                .unwrap();
+
+            // A two-statement script whose SECOND statement cannot run — the
+            // shape of 004 interrupted between its triggers and its backfill.
+            let interrupted = "CREATE TABLE half_probe_a(x);\
+                 INSERT INTO no_such_table(y) VALUES(1);";
+            let err = run_script_atomic(&pool, "interrupted", interrupted)
+                .await
+                .expect_err("the failing statement surfaces");
+            assert!(
+                err.to_string().contains("SQLite migration interrupted"),
+                "the error names the script: {err}"
+            );
+            let (row,): (i64,) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='half_probe_a')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                row, 0,
+                "an interrupted script leaves NOTHING — the first statement rolled back with the failure"
+            );
+
+            // The control: well-formed scripts commit WHOLE — 001 first (004's
+            // triggers and backfill reference `assets`), then the real 004
+            // leaves its table, its triggers and its indexes.
+            run_script_atomic(
+                &pool,
+                "001_initial",
+                include_str!("../migrations/sqlite/001_initial.sql"),
+            )
+            .await
+            .expect("001 commits whole");
+            run_script_atomic(
+                &pool,
+                "004_asset_owner_groups_side_table",
+                include_str!("../migrations/sqlite/004_asset_owner_groups_side_table.sql"),
+            )
+            .await
+            .expect("the real script commits whole");
+            for artifact in [
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='asset_owner_groups')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='asset_owner_groups_ad')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_aog_group_value_asset')",
+            ] {
+                let (row,): (i64,) = sqlx::query_as(artifact).fetch_one(&pool).await.unwrap();
+                assert_eq!(row, 1, "the whole script committed: {artifact}");
+            }
 
             pool.close().await;
             let _ = std::fs::remove_dir_all(&dir);
