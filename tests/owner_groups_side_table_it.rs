@@ -22,6 +22,10 @@
 //!      never a semantics change): NULL-visibility / public / org /
 //!      created-by / band-overlap survive; private non-overlapping drops;
 //!      team_pass_all keeps team rows.
+//!   5. THE ARM-ORDER PIN (v0.3.104) — the cheap column arms precede the
+//!      band arm in the generated clause (the order no survivor-set pin can
+//!      see: the chain is OR-commutative), and the binding order is
+//!      clause-locked (the team arm binds nothing).
 //!
 //! Run: cargo test --features sqlite-backend --test owner_groups_side_table_it -- --nocapture
 #![cfg(feature = "sqlite-backend")]
@@ -334,4 +338,87 @@ async fn prefilter_survivor_sets_unchanged() {
     let mut ids: Vec<String> = got.iter().map(|a| a.id.clone()).collect();
     ids.sort();
     assert_eq!(ids, vec!["s1", "s3", "s4", "s5", "s6"]);
+}
+
+// ─── GATE 5: the ARM ORDER (v0.3.104) ───────────────────────────────────────
+//
+// The clause is OR-commutative, so NO survivor-set pin can see a revert of
+// the arm order — only a pin on the generated TEXT can. The cheap COLUMN
+// arms (`visibility IS NULL` / public / org / `created_by` / team) MUST
+// precede the expensive band arm (`json_valid` + the `aog` semi-join):
+// SQLite short-circuits an OR chain left to right and the band arm is never
+// rewritten away (it carries an EXISTS), so a team row that reaches it pays
+// the probe for nothing. The binding ORDER is clause-locked: sub, keys-JSON,
+// then the member-workspaces JSON twice (the seat-id arm, the tag arm) —
+// the team arm binds NOTHING, which is what lets it move.
+
+fn prefilter_sql(team_pass_all: bool, member_workspaces: &[&str]) -> String {
+    let pf = VisibilityPrefilter {
+        sub: "caller-1".into(),
+        keys: vec!["team-a".into()],
+        team_pass_all,
+        member_workspaces: member_workspaces.iter().map(|s| s.to_string()).collect(),
+    };
+    let mut sql = String::from("SELECT count(*) FROM assets a WHERE 1=1");
+    SqliteAssetRepository::push_visibility_prefilter(&mut sql, &pf);
+    sql
+}
+
+fn pos(sql: &str, needle: &str) -> usize {
+    sql.find(needle)
+        .unwrap_or_else(|| panic!("arm `{needle}` missing from the clause: {sql}"))
+}
+
+#[test]
+fn cheap_column_arms_precede_the_band_arm_and_the_binding_order_holds() {
+    const NULL_ARM: &str = "a.visibility IS NULL";
+    const PUBLIC_ORG_ARM: &str = "a.visibility IN ('public','org')";
+    const CREATOR_ARM: &str = "a.created_by = ?";
+    const TEAM_ARM: &str = "a.visibility = 'team'";
+    const BAND_ARM: &str = "json_valid(a.owner_groups)";
+    const KEYS_ARM: &str = "aog.group_value IN (SELECT value FROM json_each(?))";
+    const SEAT_ID_ARM: &str = "a.id IN (SELECT value FROM json_each(?))";
+    const TAG_ARM: &str = "t.value IN (SELECT value FROM json_each(?))";
+
+    // MEMBER form: the team arm is PRESENT and every cheap arm precedes the
+    // band arm.
+    let member = prefilter_sql(true, &[]);
+    assert!(
+        member.contains(TEAM_ARM),
+        "team_pass_all → the team arm: {member}"
+    );
+    for arm in [NULL_ARM, PUBLIC_ORG_ARM, CREATOR_ARM, TEAM_ARM] {
+        assert!(
+            pos(&member, arm) < pos(&member, BAND_ARM),
+            "`{arm}` must precede the band arm: {member}"
+        );
+    }
+    // The cheap arms keep their relative clause order (NULL → public/org →
+    // creator → team): the reorder moved ONE arm, it did not reshuffle.
+    assert!(pos(&member, NULL_ARM) < pos(&member, PUBLIC_ORG_ARM));
+    assert!(pos(&member, PUBLIC_ORG_ARM) < pos(&member, CREATOR_ARM));
+    assert!(pos(&member, CREATOR_ARM) < pos(&member, TEAM_ARM));
+    // Bindings: sub + keys-JSON only — the team arm binds nothing.
+    assert_eq!(member.matches('?').count(), 2, "binding count: {member}");
+
+    // NON-MEMBER form: no team arm; the three cheap arms still precede the
+    // band arm; two bindings.
+    let other = prefilter_sql(false, &[]);
+    assert!(
+        !other.contains(TEAM_ARM),
+        "no team_pass_all → no team arm: {other}"
+    );
+    for arm in [NULL_ARM, PUBLIC_ORG_ARM, CREATOR_ARM] {
+        assert!(pos(&other, arm) < pos(&other, BAND_ARM), "{other}");
+    }
+    assert_eq!(other.matches('?').count(), 2, "binding count: {other}");
+
+    // SEAT form: the member-workspaces arms stay AFTER the band arm and the
+    // binding order is clause-locked — sub, keys-JSON, then the JSON twice
+    // (the seat-id arm, then the tag arm). Four bindings.
+    let seat = prefilter_sql(true, &["ws-1"]);
+    assert!(pos(&seat, BAND_ARM) < pos(&seat, SEAT_ID_ARM), "{seat}");
+    assert!(pos(&seat, SEAT_ID_ARM) < pos(&seat, TAG_ARM), "{seat}");
+    assert!(pos(&seat, KEYS_ARM) < pos(&seat, SEAT_ID_ARM), "{seat}");
+    assert_eq!(seat.matches('?').count(), 4, "binding count: {seat}");
 }

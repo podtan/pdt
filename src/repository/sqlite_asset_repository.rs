@@ -404,7 +404,12 @@ impl SqliteAssetRepository {
     ///   2. `visibility IN ('public','org')` — the public/org permits;
     ///   3. `created_by = :sub` — the ownership permit has NO visibility
     ///      condition (the creator sees the row under every visibility);
-    ///     4. `owner_groups` overlaps the caller's team-match keys — the
+    ///   4. (LEG 3, da08eead) `visibility = 'team'` when the caller is a
+    ///      WORKSPACE MEMBER of the instance chain (`team_pass_all`) — the
+    ///      team-visibility BASE arm (visibility=team = the workspace
+    ///      member set resolved at read time) makes every team row
+    ///      potentially visible without any band overlap.
+    ///   5. `owner_groups` overlaps the caller's team-match keys — the
     ///      team permit (groups ∪ sub ∪ spn keys, entity.rs) — probed via
     ///      the `asset_owner_groups` side table (migration 004, the
     ///      tags-pattern semi-join; the per-row `json_each(a.owner_groups)`
@@ -414,11 +419,6 @@ impl SqliteAssetRepository {
     ///      class, efc67d06's) can only DROP a row from the prefiltered
     ///      pass, never widen it — the conservative contract holds under
     ///      drift in either direction.
-    ///   5. (LEG 3, da08eead) `visibility = 'team'` when the caller is a
-    ///      WORKSPACE MEMBER of the instance chain (`team_pass_all`) — the
-    ///      team-visibility BASE arm (visibility=team = the workspace
-    ///      member set resolved at read time) makes every team row
-    ///      potentially visible without any band overlap.
     ///   6. (ADD556, the workspace-share law) the row carries a
     ///      `workspace` tag whose value is one of the caller's SEAT
     ///      workspaces (`member_workspaces`) — the member arm admits View
@@ -444,19 +444,32 @@ impl SqliteAssetRepository {
         query_str: &mut String,
         _prefilter: &crate::repository::traits::VisibilityPrefilter,
     ) {
+        // THE ARM ORDER (v0.3.104): the cheap COLUMN arms (NULL / public /
+        // org / created_by / team) precede the expensive band arm. SQLite
+        // evaluates an OR chain left to right and short-circuits on the
+        // first TRUE term; the band arm carries an EXISTS subquery, so the
+        // OR-optimization never rewrites the chain and every row that
+        // REACHES it pays `json_valid` + the `aog` probe. On the live ROOT
+        // store 85% of the rows are team rows — a `team_pass_all` caller
+        // (a workspace member) answers them at the team arm instead: the
+        // clause 131 ms → 45 ms on the 52,390-row snapshot, the SAME count
+        // (OR-commutative). The non-member form has no team arm and is
+        // unchanged by this order. The BINDING order is untouched — the
+        // team arm binds nothing (sub, keys-JSON, [member-workspaces ×2]).
         query_str.push_str(
-            " AND (a.visibility IS NULL OR a.visibility IN ('public','org') OR a.created_by = ? \
-             OR (a.owner_groups IS NOT NULL AND json_valid(a.owner_groups) \
+            " AND (a.visibility IS NULL OR a.visibility IN ('public','org') OR a.created_by = ?",
+        );
+        // LEG 3 base arm: team rows survive the SQL pass for workspace
+        // members (binds nothing — the bindings below are unchanged).
+        if _prefilter.team_pass_all {
+            query_str.push_str(" OR a.visibility = 'team'");
+        }
+        query_str.push_str(
+            " OR (a.owner_groups IS NOT NULL AND json_valid(a.owner_groups) \
              AND EXISTS (SELECT 1 FROM asset_owner_groups aog \
              WHERE aog.asset_id = a.id \
              AND aog.group_value IN (SELECT value FROM json_each(?))))",
         );
-        // LEG 3 base arm: team rows survive the SQL pass for workspace
-        // members (the bindings above are unchanged — this arm binds
-        // nothing).
-        if _prefilter.team_pass_all {
-            query_str.push_str(" OR a.visibility = 'team'");
-        }
         // ADD556 member arm: workspace-tagged rows survive for seat
         // holders (binding: the member-workspaces JSON — LAST, after the
         // keys-JSON binding; the arm is appended only when the set is
