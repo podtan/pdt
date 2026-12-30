@@ -183,12 +183,20 @@ async fn main() -> anyhow::Result<()> {
     .with_directory_writers(config.directory_writers().clone())
     // RULING BN (ADD615): the declared instance provisioners — the
     // provision gate's input (empty = every caller refused; fail-closed).
-    .with_instance_provisioners(config.instance_provisioners().to_vec());
+    .with_instance_provisioners(config.instance_provisioners().to_vec())
+    // RULING BN (B) → (α) (ADD616/ADD617): the declared instance deleters —
+    // the delete gate's input (empty = every caller refused; fail-closed).
+    // Its OWN list: a declared provisioner is not thereby a deleter.
+    .with_instance_deleters(config.instance_deleters().to_vec());
     // The reader's own census (the policy-line reader law): the count, never
     // the subs — the declared list is config, never a log line.
     tracing::info!(
         count = config.instance_provisioners().len(),
         "Instance provisioners declared (PDT_INSTANCE_PROVISIONERS; 0 = the provision gate refuses every caller)"
+    );
+    tracing::info!(
+        count = config.instance_deleters().len(),
+        "Instance deleters declared (PDT_INSTANCE_DELETERS; 0 = the delete gate refuses every caller)"
     );
     match config.staleness_statement_budget() {
         Some(budget) => tracing::info!(

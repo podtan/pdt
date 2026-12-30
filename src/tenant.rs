@@ -578,6 +578,13 @@ pub struct TenantPoolManager {
     /// provisioner and the gate refuses EVERY caller (fail-closed; every
     /// construction site that does not opt in, tests included).
     instance_provisioners: Vec<String>,
+    /// RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102:
+    /// THE DECLARED INSTANCE DELETERS — the config key's FLAT list
+    /// (`PDT_INSTANCE_DELETERS`), threaded to the delete handler the way
+    /// the provisioners are. Its OWN list, never the provisioner's (a
+    /// declared provisioner is not thereby a deleter). Empty = no declared
+    /// deleter and the gate refuses EVERY caller (fail-closed).
+    instance_deleters: Vec<String>,
 }
 
 impl TenantPoolManager {
@@ -596,6 +603,7 @@ impl TenantPoolManager {
             statement_budget: None,
             directory_writers: HashMap::new(),
             instance_provisioners: Vec::new(),
+            instance_deleters: Vec::new(),
         }
     }
 
@@ -623,6 +631,19 @@ impl TenantPoolManager {
     /// RULING BN (ADD615): the declared instance provisioners (the gate's input).
     pub fn instance_provisioners(&self) -> &[String] {
         &self.instance_provisioners
+    }
+
+    /// THE DELETER DECLARATION (RULING BN (B) → (α), ADD616/ADD617): the
+    /// config key's list the delete gate reads — set once at boot from the
+    /// Config; absent = the gate refuses every caller.
+    pub fn with_instance_deleters(mut self, deleters: Vec<String>) -> Self {
+        self.instance_deleters = deleters;
+        self
+    }
+
+    /// RULING BN (B) → (α): the declared instance deleters (the delete gate's input).
+    pub fn instance_deleters(&self) -> &[String] {
+        &self.instance_deleters
     }
 
     /// THE BUDGETED MANAGER (ADD596): the route statement budget every

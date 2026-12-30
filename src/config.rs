@@ -151,6 +151,18 @@ pub struct Config {
     /// grammar (`kind=sub`) is the one confusion worth naming: skipped
     /// LOUD at boot pointing at the right variable; never a boot refusal.
     pub instance_provisioners: Vec<String>,
+    /// RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102:
+    /// THE DECLARED INSTANCE DELETERS — the principals admitted to
+    /// `DELETE /api/instances/{id}` (the provision gate's TWIN: a FLAT
+    /// list of principals, a DIFFERENT variable from
+    /// PDT_INSTANCE_PROVISIONERS — a declared provisioner is not thereby a
+    /// deleter; two authorities in one variable is a widening dressed as a
+    /// saving). Parsed from PDT_INSTANCE_DELETERS (comma-separated subs).
+    /// Empty by default: no env, no declared deleter, and the gate REFUSES
+    /// EVERY CALLER (fail-closed). A segment carrying the R4 kind grammar
+    /// (`kind=sub`) is skipped LOUD at boot naming ITS variable; never a
+    /// boot refusal.
+    pub instance_deleters: Vec<String>,
     /// THE ROUTE STATEMENT BUDGET (ADD596, the CPO's ruling 2026-12-27 —
     /// the orphan class's cure, shape (a) ONLY): the staleness route's
     /// COUNT/MAX statement installs a sqlite progress handler that
@@ -222,6 +234,22 @@ pub fn parse_directory_writers(raw: &str) -> (HashMap<String, Vec<String>>, Vec<
 /// written into the wrong variable) is returned as skipped — the loader
 /// names the confusion at boot, loud.
 pub fn parse_instance_provisioners(raw: &str) -> (Vec<String>, Vec<String>) {
+    parse_flat_principal_list(raw)
+}
+
+/// RULING BN (B) → (α) (ADD616/ADD617), pdt v0.3.102: the instance
+/// deleters' parser — the provisioner parser's twin over the SAME flat-list
+/// grammar (one home for the shape; the VARIABLE is the authority, and each
+/// loader names its own at boot).
+pub fn parse_instance_deleters(raw: &str) -> (Vec<String>, Vec<String>) {
+    parse_flat_principal_list(raw)
+}
+
+/// The FLAT principal list's grammar, shared by every declared-principal
+/// variable (provisioners · deleters): trimmed, empty segments dropped,
+/// deduplicated in declaration order; a segment carrying `=` is returned
+/// as skipped — never admitted as a principal named `kind=sub`.
+fn parse_flat_principal_list(raw: &str) -> (Vec<String>, Vec<String>) {
     let mut provisioners: Vec<String> = Vec::new();
     let mut skipped = Vec::new();
     for segment in raw.split(',') {
@@ -259,6 +287,12 @@ impl Config {
     /// (fail-closed).
     pub fn instance_provisioners(&self) -> &[String] {
         &self.instance_provisioners
+    }
+
+    /// RULING BN (B) → (α): the declared instance deleters — the delete
+    /// gate's input. Empty = the gate refuses every caller (fail-closed).
+    pub fn instance_deleters(&self) -> &[String] {
+        &self.instance_deleters
     }
 }
 
@@ -356,6 +390,19 @@ impl Config {
                 }
                 provisioners
             },
+            instance_deleters: {
+                // RULING BN (B) → (α): the FLAT deleter list — the same
+                // grammar, its OWN variable; the loader names ITS variable.
+                let (deleters, skipped) =
+                    parse_instance_deleters(&env::var("PDT_INSTANCE_DELETERS").unwrap_or_default());
+                for segment in &skipped {
+                    tracing::warn!(
+                        segment,
+                        "PDT_INSTANCE_DELETERS: a segment carrying '=' was skipped — this is the FLAT deleter list (sub,sub); the kind grammar belongs in PDT_DIRECTORY_WRITERS"
+                    );
+                }
+                deleters
+            },
             staleness_statement_budget_ms: parse_staleness_statement_budget_ms(
                 env::var("PDT_STALENESS_STATEMENT_BUDGET_MS")
                     .ok()
@@ -436,6 +483,7 @@ mod statement_budget_tests {
             seed_instance_admins: Vec::new(),
             directory_writers: HashMap::new(),
             instance_provisioners: Vec::new(),
+            instance_deleters: Vec::new(),
             staleness_statement_budget_ms: 0,
         };
         assert!(config.staleness_statement_budget().is_none());
@@ -539,6 +587,7 @@ mod directory_writers_tests {
             seed_instance_admins: Vec::new(),
             directory_writers: parse_directory_writers("human=tocpi-svc").0,
             instance_provisioners: parse_instance_provisioners("tocpi-svc").0,
+            instance_deleters: parse_instance_deleters("thq-svc").0,
             staleness_statement_budget_ms: 0,
         };
         assert_eq!(
@@ -613,8 +662,27 @@ mod instance_provisioners_tests {
             seed_instance_admins: Vec::new(),
             directory_writers: HashMap::new(),
             instance_provisioners: parse_instance_provisioners("svc-a, svc-b").0,
+            instance_deleters: parse_instance_deleters("svc-c").0,
             staleness_statement_budget_ms: 0,
         };
         assert_eq!(config.instance_provisioners(), &["svc-a", "svc-b"]);
+        // RULING BN (B) → (α): the deleter list is its OWN authority — the
+        // accessor hands the list ITS variable built, never the provisioner's.
+        assert_eq!(config.instance_deleters(), &["svc-c"]);
+        assert!(!config.instance_deleters().contains(&"svc-a".to_string()));
+    }
+
+    /// RULING BN (B) → (α): the deleter parser is the provisioner parser's
+    /// twin over the same grammar — trimmed, deduped, the kind grammar
+    /// skipped and reported WHOLE (never split at ';').
+    #[test]
+    fn the_deleter_list_is_the_same_grammar_its_own_authority() {
+        assert_eq!(parse_instance_deleters(""), (vec![], vec![]));
+        let (list, skipped) = parse_instance_deleters(" thq-svc , tocpi-svc,,thq-svc ");
+        assert_eq!(list, vec!["thq-svc", "tocpi-svc"]);
+        assert!(skipped.is_empty(), "no malformed segment: {skipped:?}");
+        let (list, skipped) = parse_instance_deleters("service=thq-svc, tocpi-svc");
+        assert_eq!(list, vec!["tocpi-svc"]);
+        assert_eq!(skipped, vec!["service=thq-svc"]);
     }
 }

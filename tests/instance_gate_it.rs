@@ -21,6 +21,24 @@
 //!   4. the R4 kind grammar written into the provisioner variable → the
 //!      segment skipped LOUD at boot and its writer refused.
 //!
+//! RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102 — THE
+//! DECLARED-DELETER GATE on `DELETE /api/instances/{id}`, the provision
+//! gate's twin, same instrument (the two lists are DIFFERENT authorities —
+//! a declared provisioner is not thereby a deleter):
+//!   5. a PLAIN user's delete of a LIVE store → 403 `instance_deleter_not_declared`
+//!      naming the CALLER, nothing deleted — and the declared PROVISIONER
+//!      (not a deleter) is refused the same way (RED on the pre-cure binary:
+//!      v0.3.101 answers 200 and removes the store);
+//!   6. the DECLARED deleter → 200 · the pre-existing 404 arm UNMOVED behind
+//!      the gate (the twin's 500 is the twin IT's pin, carried with its
+//!      fixture bill);
+//!   7. an EMPTY deleter declaration → the honest deleter's 403 (fail-closed);
+//!   8. the R4 kind grammar written into the deleter variable → skipped LOUD
+//!      at boot and its writer refused;
+//!   + THE BOUNDARY FLIPPED (the fixture law): a plain user's DELETE of an
+//!      UNKNOWN id now answers 403 — the gate precedes the tree walk; the
+//!      pre-(B) pin read 404 and named this flip.
+//!
 //! Run: cargo test --features sqlite-backend --test instance_gate_it -- --nocapture
 #![cfg(feature = "sqlite-backend")]
 
@@ -40,6 +58,13 @@ const KID: &str = "test-key";
 /// The declared provisioner's principal — a test value standing for tocpi's
 /// service-account sub (the owner's one kanidm read, ADD-110-amend1).
 const DECLARED: &str = "tocpi-svc-it";
+
+/// RULING BN (B) → (α), pdt v0.3.102: the declared DELETER's principal — a
+/// test value standing for thq's service-account sub. DELIBERATELY a
+/// different principal from the provisioner: the two lists are different
+/// authorities (BN (i)'s twin — a declared provisioner is not thereby a
+/// deleter), and the legs prove the separation on the wire.
+const DELETER: &str = "thq-svc-it";
 
 // ───────────────────────────── mock IdP ─────────────────────────────
 
@@ -159,9 +184,9 @@ fn pdt_binary_path() -> PathBuf {
 }
 
 /// Spawn the REAL binary in PROD mode (AUTH_ENABLED, a real issuer) with the
-/// given PDT_INSTANCE_PROVISIONERS declaration. The declaration is the ONLY
-/// variable between the phases' processes.
-async fn spawn_pdt(idp: &MockIdp, tag: &str, provisioners: &str) -> PdtProcess {
+/// given PDT_INSTANCE_PROVISIONERS + PDT_INSTANCE_DELETERS declarations. The
+/// declarations are the ONLY variables between the phases' processes.
+async fn spawn_pdt(idp: &MockIdp, tag: &str, provisioners: &str, deleters: &str) -> PdtProcess {
     let bin = pdt_binary_path();
     assert!(
         bin.exists(),
@@ -192,6 +217,7 @@ async fn spawn_pdt(idp: &MockIdp, tag: &str, provisioners: &str) -> PdtProcess {
         .env("AUTH_USERINFO_URL", format!("{}/userinfo", idp.base))
         .env("CEDAR_ENABLED", "true")
         .env("PDT_INSTANCE_PROVISIONERS", provisioners)
+        .env("PDT_INSTANCE_DELETERS", deleters)
         .env("RUST_LOG", "info");
     let child = cmd
         .stdout(Stdio::from(stdout_file))
@@ -274,6 +300,26 @@ async fn provision(
     (status, bytes.len(), json)
 }
 
+/// RULING BN (B) → (α): the destructive verb's wire call — `DELETE
+/// /api/instances/{id}` under the given bearer.
+async fn delete(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    id: &str,
+) -> (reqwest::StatusCode, usize, serde_json::Value) {
+    let resp = client
+        .delete(format!("{base}/api/instances/{id}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("delete request");
+    let status = resp.status();
+    let bytes = resp.bytes().await.expect("body");
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, bytes.len(), json)
+}
+
 /// Every store on the scratch tree (a dir carrying a pdt.db), any depth.
 fn count_stores(instances: &std::path::Path) -> usize {
     let mut n = 0;
@@ -335,7 +381,7 @@ fn new_id() -> String {
 #[tokio::test]
 async fn leg1_a_plain_user_provision_is_refused_403_naming_the_caller_and_nothing_is_created() {
     let idp = spawn_mock_idp().await;
-    let pdt = spawn_pdt(&idp, "leg1", DECLARED).await;
+    let pdt = spawn_pdt(&idp, "leg1", DECLARED, "").await;
     let client = reqwest::Client::new();
     let plain = sign_token(&idp.base, &format!("plain-{}", uuid::Uuid::new_v4()));
 
@@ -392,7 +438,7 @@ async fn leg1_a_plain_user_provision_is_refused_403_naming_the_caller_and_nothin
 #[tokio::test]
 async fn leg2_the_declared_provisioner_provisions_and_the_v099_arms_stand_behind_the_gate() {
     let idp = spawn_mock_idp().await;
-    let pdt = spawn_pdt(&idp, "leg2", &format!(" some-other , {DECLARED} , ")).await;
+    let pdt = spawn_pdt(&idp, "leg2", &format!(" some-other , {DECLARED} , "), "").await;
     let client = reqwest::Client::new();
     // A plain `role: member` principal that IS declared: the gate is about
     // the DECLARATION, never the role (a provisioner is a principal).
@@ -446,7 +492,7 @@ async fn leg2_the_declared_provisioner_provisions_and_the_v099_arms_stand_behind
 #[tokio::test]
 async fn leg3_an_empty_declaration_refuses_the_honest_provisioner() {
     let idp = spawn_mock_idp().await;
-    let pdt = spawn_pdt(&idp, "leg3", "").await;
+    let pdt = spawn_pdt(&idp, "leg3", "", "").await;
     let client = reqwest::Client::new();
     let declared = sign_token(&idp.base, DECLARED);
 
@@ -470,7 +516,7 @@ async fn leg3_an_empty_declaration_refuses_the_honest_provisioner() {
 async fn leg4_the_r4_kind_grammar_in_the_provisioner_variable_is_skipped_loud_and_refuses_its_writer(
 ) {
     let idp = spawn_mock_idp().await;
-    let pdt = spawn_pdt(&idp, "leg4", &format!("service={DECLARED}")).await;
+    let pdt = spawn_pdt(&idp, "leg4", &format!("service={DECLARED}"), "").await;
     let client = reqwest::Client::new();
     let declared = sign_token(&idp.base, DECLARED);
 
@@ -484,15 +530,17 @@ async fn leg4_the_r4_kind_grammar_in_the_provisioner_variable_is_skipped_loud_an
     );
 }
 
-/// THE BOUNDARY (named, not a gate on delete): this tag moves PROVISION only
-/// — the delete arm (BN (B)) is NOT built here (its consumer premise read
-/// false at tocpi; its own record). A plain user's DELETE of an UNKNOWN id
-/// still answers the pre-existing 404 (the route is untouched by this tag).
-/// This pin FLIPS when (B) lands, with the ruling named (the fixture law).
+/// THE BOUNDARY, FLIPPED (RULING BN (B) → (α), ADD616/ADD617, pdt v0.3.102
+/// — the fixture law): the pre-(B) pin here read 404 for a plain user's
+/// DELETE of an UNKNOWN id and named this flip. The gate now PRECEDES the
+/// tree walk: an undeclared caller's delete answers 403 naming the caller
+/// whatever the id's state — nothing of the tree is read for it (the live
+/// specimen's exact shape: `DELETE /api/instances/00000000-… → 200` under
+/// any authenticated token, 2026-12-30 10:44:35Z).
 #[tokio::test]
-async fn boundary_the_delete_arm_is_untouched_by_this_tag() {
+async fn boundary_the_delete_arm_is_gated_by_this_tag_the_gate_precedes_the_tree_walk() {
     let idp = spawn_mock_idp().await;
-    let pdt = spawn_pdt(&idp, "bnd", DECLARED).await;
+    let pdt = spawn_pdt(&idp, "bnd", DECLARED, DELETER).await;
     let client = reqwest::Client::new();
     let plain = sign_token(&idp.base, &format!("plain-{}", uuid::Uuid::new_v4()));
     let resp = client
@@ -502,15 +550,187 @@ async fn boundary_the_delete_arm_is_untouched_by_this_tag() {
         .await
         .expect("delete request");
     let status = resp.status();
-    let body_len = resp.bytes().await.expect("body").len();
+    let bytes = resp.bytes().await.expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     eprintln!(
-        "OBSERVED boundary plain-user DELETE unknown id → {} {}B",
+        "OBSERVED boundary plain-user DELETE unknown id → {} {}B {}",
         status.as_u16(),
-        body_len
+        bytes.len(),
+        &body.to_string()
     );
     assert_eq!(
         status.as_u16(),
-        404,
-        "the delete route's pre-existing answer (unknown id)"
+        403,
+        "RULING BN (B) → (α): the gate precedes the tree walk — the pre-(B) 404 is the pin's own fixture note"
+    );
+    assert_eq!(body["error"], "instance_deleter_not_declared");
+}
+
+/// LEG 5 — RULING BN (B) → (α): the live specimen reproduced in a scratch
+/// and REFUSED. A plain `role: member` user's DELETE of a LIVE store is 403
+/// `instance_deleter_not_declared` naming the CALLER, `retryable:false`,
+/// with a request_id — and the store is UNTOUCHED. ★ The two lists are
+/// DIFFERENT authorities: the DECLARED PROVISIONER (admitted on provision,
+/// absent from the deleter list) is refused the same way. RED on the
+/// pre-cure binary (v0.3.101 answers 200 and removes the store).
+#[tokio::test]
+async fn leg5_a_plain_user_delete_is_refused_403_naming_the_caller_and_nothing_is_deleted() {
+    let idp = spawn_mock_idp().await;
+    let pdt = spawn_pdt(&idp, "leg5", DECLARED, DELETER).await;
+    let client = reqwest::Client::new();
+    let provisioner = sign_token(&idp.base, DECLARED);
+    let plain = sign_token(&idp.base, &format!("plain-{}", uuid::Uuid::new_v4()));
+
+    // A live store to delete — provisioned by the declared provisioner.
+    let ws = new_id();
+    let (status, _, body) = provision(&client, &pdt.base, &provisioner, &ws, None).await;
+    assert_eq!(status.as_u16(), 200, "the fixture store provisions: {body}");
+    assert_eq!(count_stores(&pdt.instances), 1);
+
+    // The plain user — the live specimen's shape, refused.
+    let (status, bytes, body) = delete(&client, &pdt.base, &plain, &ws).await;
+    eprintln!(
+        "OBSERVED leg5 plain-user delete → {} {}B {}",
+        status.as_u16(),
+        bytes,
+        &body.to_string()
+    );
+    assert_eq!(
+        status.as_u16(),
+        403,
+        "RULING BN (B) → (α): an undeclared caller's delete is refused — the body: {}",
+        body
+    );
+    assert_eq!(body["error"], "instance_deleter_not_declared");
+    assert_eq!(body["retryable"], false);
+    assert!(
+        body["caller"].as_str().unwrap_or("").starts_with("plain-"),
+        "the refusal NAMES the caller: {}",
+        body
+    );
+    assert!(
+        body["request_id"].as_str().is_some_and(|s| !s.is_empty()),
+        "the envelope carries a request_id: {}",
+        body
+    );
+    assert!(
+        std::fs::read_dir(&pdt.instances).unwrap().next().is_some(),
+        "nothing is deleted for a refused delete (the gate precedes the tree walk)"
+    );
+
+    // ★ The two lists are different authorities: the declared PROVISIONER
+    // is not thereby a deleter (BN (i)'s twin).
+    let (status, _, body) = delete(&client, &pdt.base, &provisioner, &ws).await;
+    assert_eq!(
+        status.as_u16(),
+        403,
+        "a declared provisioner is NOT a declared deleter: {}",
+        body
+    );
+    assert_eq!(body["error"], "instance_deleter_not_declared");
+    assert_eq!(body["caller"], DECLARED, "the honest provisioner is named");
+    assert_eq!(
+        count_stores(&pdt.instances),
+        1,
+        "the store stands after both refusals"
+    );
+
+    // The operator's census: the WARN line, not an ERROR (the gate working).
+    let log = stderr_log(&pdt);
+    assert!(
+        log.contains("not a declared instance deleter"),
+        "the WARN census line is written: see the stderr log"
+    );
+}
+
+/// LEG 6 — the DECLARED deleter deletes (200, the store gone), and the
+/// pre-existing 404 arm stands UNMOVED behind the gate. The twin's 500
+/// refusal is the twin IT's pin (instance_twin_it.rs, its fixture declares
+/// the deleter — the fixture law's bill), not duplicated here.
+#[tokio::test]
+async fn leg6_the_declared_deleter_deletes_and_the_404_arm_stands_behind_the_gate() {
+    let idp = spawn_mock_idp().await;
+    let pdt = spawn_pdt(
+        &idp,
+        "leg6",
+        DECLARED,
+        &format!(" other-svc , {DELETER} , "),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let provisioner = sign_token(&idp.base, DECLARED);
+    // A plain `role: member` principal that IS declared: the gate is about
+    // the DECLARATION, never the role (a deleter is a principal).
+    let deleter = sign_token(&idp.base, DELETER);
+
+    let ws = new_id();
+    let (status, _, body) = provision(&client, &pdt.base, &provisioner, &ws, None).await;
+    assert_eq!(status.as_u16(), 200, "{}", body);
+    let child = new_id();
+    let (status, _, body) = provision(&client, &pdt.base, &provisioner, &child, Some(&ws)).await;
+    assert_eq!(status.as_u16(), 200, "{}", body);
+    assert_eq!(count_stores(&pdt.instances), 2);
+
+    // The recursive delete of the workspace — the child goes with it.
+    let (status, _, body) = delete(&client, &pdt.base, &deleter, &ws).await;
+    assert_eq!(status.as_u16(), 200, "{}", body);
+    assert_eq!(body["deleted"], true);
+    assert_eq!(body["instance_id"], ws);
+    assert_eq!(count_stores(&pdt.instances), 0, "the whole subtree is gone");
+
+    // The 404 arm, unmoved behind the gate: an unknown id is 404 for the
+    // declared deleter (the tree WAS walked for a declared caller).
+    let (status, _, body) = delete(&client, &pdt.base, &deleter, &new_id()).await;
+    assert_eq!(status.as_u16(), 404, "{}", body);
+}
+
+/// LEG 7 — fail-closed: an EMPTY deleter declaration refuses the honest
+/// deleter too (a gate with no declared principals refuses everyone).
+#[tokio::test]
+async fn leg7_an_empty_deleter_declaration_refuses_the_honest_deleter() {
+    let idp = spawn_mock_idp().await;
+    let pdt = spawn_pdt(&idp, "leg7", DECLARED, "").await;
+    let client = reqwest::Client::new();
+    let provisioner = sign_token(&idp.base, DECLARED);
+    let deleter = sign_token(&idp.base, DELETER);
+
+    let ws = new_id();
+    let (status, _, body) = provision(&client, &pdt.base, &provisioner, &ws, None).await;
+    assert_eq!(status.as_u16(), 200, "{}", body);
+
+    let (status, _, body) = delete(&client, &pdt.base, &deleter, &ws).await;
+    assert_eq!(status.as_u16(), 403, "{}", body);
+    assert_eq!(body["error"], "instance_deleter_not_declared");
+    assert_eq!(body["caller"], DELETER, "the honest caller is named");
+    assert_eq!(count_stores(&pdt.instances), 1, "the store stands");
+    // The reader's census at boot: 0 declared — the line the operator reads.
+    let log = stderr_log(&pdt);
+    assert!(
+        log.contains("Instance deleters declared") && log.contains("count=0"),
+        "the boot census names the empty declaration: see the stderr log"
+    );
+}
+
+/// LEG 8 — the one confusion worth a name, on the deleter variable: the R4
+/// kind grammar written into PDT_INSTANCE_DELETERS is skipped LOUD at boot
+/// (naming ITS variable), and its writer refused.
+#[tokio::test]
+async fn leg8_the_r4_kind_grammar_in_the_deleter_variable_is_skipped_loud_and_refuses_its_writer() {
+    let idp = spawn_mock_idp().await;
+    let pdt = spawn_pdt(&idp, "leg8", DECLARED, &format!("service={DELETER}")).await;
+    let client = reqwest::Client::new();
+    let provisioner = sign_token(&idp.base, DECLARED);
+    let deleter = sign_token(&idp.base, DELETER);
+
+    let ws = new_id();
+    let (status, _, body) = provision(&client, &pdt.base, &provisioner, &ws, None).await;
+    assert_eq!(status.as_u16(), 200, "{}", body);
+    let (status, _, body) = delete(&client, &pdt.base, &deleter, &ws).await;
+    assert_eq!(status.as_u16(), 403, "{}", body);
+    assert_eq!(count_stores(&pdt.instances), 1, "the store stands");
+    let log = stderr_log(&pdt);
+    assert!(
+        log.contains("PDT_INSTANCE_DELETERS: a segment carrying '=' was skipped"),
+        "the loader names the confusion at boot, on ITS variable: see the stderr log"
     );
 }

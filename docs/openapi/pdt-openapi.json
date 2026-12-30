@@ -1549,6 +1549,9 @@
                     "400": {
                         "description": "Invalid instance ID"
                     },
+                    "403": {
+                        "description": "RULING BN (B) \u2192 (\u03b1) (ADD616/ADD617): a DECLARED-DELETER admission \u2014 the caller's principal is not named in PDT_INSTANCE_DELETERS (an empty declaration refuses every caller, fail-closed; a declared provisioner is not thereby a deleter); body {error: instance_deleter_not_declared, retryable: false, caller, request_id}. The gate precedes the tree walk: nothing of the store is read or removed for a refused caller, whatever the id's state."
+                    },
                     "404": {
                         "description": "Instance not found"
                     },

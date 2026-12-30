@@ -168,6 +168,17 @@ pub enum ApiError {
     /// caller (fail-closed).
     #[error("Instance provisioner not declared: {caller}")]
     InstanceProvisionerNotDeclared { caller: String },
+
+    /// RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102:
+    /// THE DECLARED-INSTANCE-DELETER ADMISSION — a delete from a principal
+    /// NOT named in PDT_INSTANCE_DELETERS is refused 403, naming the CALLER
+    /// (the provision refusal's twin: the declared list is config, never
+    /// wire). `retryable:false` by construction. An EMPTY declaration
+    /// refuses every caller (fail-closed). The live specimen this closes:
+    /// `DELETE /api/instances/00000000-… → 200` under any authenticated
+    /// token (2026-12-30 10:44:35Z).
+    #[error("Instance deleter not declared: {caller}")]
+    InstanceDeleterNotDeclared { caller: String },
 }
 
 /// Error response format
@@ -415,6 +426,29 @@ impl IntoResponse for ApiError {
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
                         "error": "instance_provisioner_not_declared",
+                        "retryable": false,
+                        "caller": caller,
+                        "request_id": request_id,
+                    })),
+                )
+                    .into_response();
+            }
+            ApiError::InstanceDeleterNotDeclared { caller } => {
+                // RULING BN (B) → (α): the provision refusal's twin — the
+                // contract-body form, the refusal NAMES THE CALLER, the
+                // declared list stays config. 403 FORBIDDEN, `retryable:false`.
+                // The WARN (not ERROR) is the operator's census line: the
+                // gate WORKING — a refused undeclared delete is the ruling,
+                // never a defect (the ungated route was the defect this
+                // closes).
+                tracing::warn!(
+                    caller,
+                    "instance delete refused — the caller is not a declared instance deleter (403, RULING BN (B))"
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "instance_deleter_not_declared",
                         "retryable": false,
                         "caller": caller,
                         "request_id": request_id,

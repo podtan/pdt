@@ -50,6 +50,25 @@ pub(crate) fn require_declared_provisioner(
     })
 }
 
+/// RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102: THE
+/// DECLARED-DELETER GATE — the provision gate's TWIN, pure for testability.
+/// A delete is admitted ONLY when the caller's principal is DECLARED
+/// (`PDT_INSTANCE_DELETERS`, a FLAT list — its OWN variable: a declared
+/// provisioner is not thereby a deleter). Fail-closed by construction: an
+/// EMPTY declaration contains no caller and refuses everyone. The refusal
+/// names the CALLER, never the declared list.
+pub(crate) fn require_declared_deleter(
+    user: &crate::auth::AuthenticatedUser,
+    deleters: &[String],
+) -> crate::error::Result<()> {
+    if deleters.iter().any(|d| d == &user.user_id) {
+        return Ok(());
+    }
+    Err(crate::error::ApiError::InstanceDeleterNotDeclared {
+        caller: user.user_id.clone(),
+    })
+}
+
 /// Provision a new instance database.
 ///
 /// Without `?parent=`: creates a top-level workspace at
@@ -164,6 +183,7 @@ pub async fn provision_instance(
     responses(
         (status = 200, description = "Instance deleted"),
         (status = 400, description = "Invalid instance ID"),
+        (status = 403, description = "RULING BN (B) → (α) (ADD616/ADD617): a DECLARED-DELETER admission — the caller's principal is not named in PDT_INSTANCE_DELETERS (an empty declaration refuses every caller, fail-closed; a declared provisioner is not thereby a deleter); body {error: instance_deleter_not_declared, retryable: false, caller, request_id}. The gate precedes the tree walk: nothing of the store is read or removed for a refused caller, whatever the id's state."),
         (status = 404, description = "Instance not found"),
         (status = 500, description = "ONE UUID, ONE POSITION (ccbced13): the id sits at two or more positions (a twin) — the destructive verb REFUSES, naming every position; body {error: instance_store_ambiguous, retryable: false, instance_id, paths, request_id}. Nothing is deleted; the disposition is the operator's, by hand."),
     ),
@@ -171,8 +191,17 @@ pub async fn provision_instance(
 )]
 pub async fn delete_instance(
     State(manager): State<TenantPoolManager>,
+    user: crate::auth::AuthenticatedUser,
     Path(instance_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    // RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102: THE
+    // DECLARED-DELETER ADMISSION — the handler's FIRST act, before any tree
+    // walk: an undeclared caller is refused with nothing of the store read
+    // or removed for it. The live specimen this closes: `DELETE
+    // /api/instances/00000000-… → 200` under any authenticated token.
+    // Behind the gate the arms stand UNMOVED (the 404 · the 500 ambiguous).
+    require_declared_deleter(&user, manager.instance_deleters())
+        .map_err(axum::response::IntoResponse::into_response)?;
     manager.delete_instance(&instance_id).await.map_err(|e| {
         // The destructive verb never picks (ccbced13, pdt v0.3.99): a twin
         // is refused with the contract body naming every position — the
@@ -583,5 +612,59 @@ mod provision_gate_tests {
         // the resolved-id law's write-side twin — a principal is a whole id.
         assert!(require_declared_provisioner(&user("tocpi"), &subs(&["tocpi-svc"])).is_err());
         assert!(require_declared_provisioner(&user("tocpi-svc-2"), &subs(&["tocpi-svc"])).is_err());
+    }
+
+    // RULING BN (B) → (α) (ADD616/ADD617), pdt v0.3.102 — the deleter gate's
+    // pure pins, the provision pins' twin; the wire pins live in
+    // tests/instance_gate_it.rs legs 5–8 on the real binary.
+    #[test]
+    fn a_declared_deleter_is_admitted() {
+        assert!(require_declared_deleter(&user("thq-svc"), &subs(&["thq-svc"])).is_ok());
+        assert!(
+            require_declared_deleter(&user("tocpi-svc"), &subs(&["thq-svc", "tocpi-svc"])).is_ok(),
+            "the list is a set — order is not authority"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_deleter_is_refused_naming_the_caller() {
+        let err = require_declared_deleter(&user("plain-user"), &subs(&["thq-svc"]))
+            .expect_err("an undeclared caller is refused");
+        match err {
+            crate::error::ApiError::InstanceDeleterNotDeclared { caller } => {
+                assert_eq!(caller, "plain-user", "the refusal NAMES the caller");
+            }
+            other => panic!("the typed (B) refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_deleter_declaration_refuses_every_caller() {
+        // Fail-closed by construction: no declared principal, no admission —
+        // the honest deleter included.
+        assert!(
+            require_declared_deleter(&user("thq-svc"), &subs(&[])).is_err(),
+            "an empty declaration admits nobody"
+        );
+        assert!(require_declared_deleter(&user("dev-user-id"), &subs(&[])).is_err());
+    }
+
+    #[test]
+    fn the_two_lists_are_different_authorities() {
+        // BN (i)'s twin: a DECLARED PROVISIONER is not thereby a deleter —
+        // the two variables never discharge each other (the unit form of
+        // the wire leg's second refusal).
+        let provisioners = subs(&["tocpi-svc"]);
+        let deleters = subs(&["thq-svc"]);
+        assert!(require_declared_provisioner(&user("tocpi-svc"), &provisioners).is_ok());
+        assert!(require_declared_deleter(&user("tocpi-svc"), &deleters).is_err());
+        assert!(require_declared_deleter(&user("thq-svc"), &deleters).is_ok());
+        assert!(require_declared_provisioner(&user("thq-svc"), &provisioners).is_err());
+    }
+
+    #[test]
+    fn the_deleter_match_is_exact_never_a_prefix_or_a_substring() {
+        assert!(require_declared_deleter(&user("thq"), &subs(&["thq-svc"])).is_err());
+        assert!(require_declared_deleter(&user("thq-svc-2"), &subs(&["thq-svc"])).is_err());
     }
 }

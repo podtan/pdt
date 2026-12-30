@@ -144,8 +144,13 @@ fn fresh_manager(dir: &ScratchDir, global: Services) -> TenantPoolManager {
     // RULING BN (ADD615), the FIXTURE LAW's BILL: dev_auth mints sub
     // `dev-user-id` — every fresh manager DECLARES it (a fresh process reads
     // the declaration the same way; no dev-mode skip of the gate).
+    // RULING BN (B) → (α) (ADD616/ADD617), pdt v0.3.102 — the bill's second
+    // line: the mirror leg's DELETE is gated too, by ITS OWN list; the
+    // declared deleter here is the same dev caller, declared separately
+    // (the two lists never discharge each other).
     TenantPoolManager::new(global, dir.to_path_buf(), vec![])
         .with_instance_provisioners(vec!["dev-user-id".to_string()])
+        .with_instance_deleters(vec!["dev-user-id".to_string()])
 }
 
 async fn call(
