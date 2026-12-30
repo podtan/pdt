@@ -255,6 +255,17 @@ async fn migrated_pool() -> sqlx::sqlite::SqlitePool {
     pdt::repository::ensure_last_activity_at_column(&pool)
         .await
         .expect("activity-column migration (005)");
+    // Migration 006 — the tag-driving covering index (category, value,
+    // asset_id). The band-groups aggregate's materialized band subquery
+    // rides it (`INDEXED BY idx_tags_category_value_asset_id`), the same
+    // index the staleness aggregate's tag semi-join rides (v0.3.84). The
+    // fixture must carry it or the aggregate's plan errors "no such index".
+    sqlx::raw_sql(include_str!(
+        "../migrations/sqlite/006_tags_category_value_asset_id.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("tag-index migration (006)");
     pool
 }
 
@@ -873,19 +884,21 @@ async fn admin_bypass_counts_the_whole_match_set_and_the_forms_never_write() {
 }
 
 /// ★ THE PLAN PIN (the search_plan_pins_it law — the SHIPPED SQL, never a
-/// test-local copy): the aggregate touches the tags table ONLY through
-/// per-band index probes — three per row (status · asset_type ·
-/// workspace), each `SEARCH x USING COVERING INDEX
-/// idx_tags_asset_id_category_value (asset_id=? AND category=?)` — plus
-/// the tag-filter EXISTS probe on the same covering index; never a tags
-/// SCAN, never a NON-covering band probe (`SEARCH x USING INDEX
-/// idx_tags_asset_id` — the table-reading form that made the v0.3.81
-/// aggregate 2.1–2.6× the materialized SELECT on the IO-bound production
-/// box), and the assets walk is index-backed (never a bare `SCAN assets`).
-/// The assets access is deliberately NOT pinned to one index: an aggregate
-/// that must touch every matching row may lawfully choose a different
-/// index than the ORDER BY walk — the INVARIANT is index-backed + bounded
-/// tag probes + ZERO table reads from the band probes.
+/// test-local copy): the aggregate touches the tags table through ONE
+/// MATERIALIZED PASS, not per-row probes. The band-category values
+/// (status · asset_type · workspace) are computed ONCE by a `MATERIALIZE
+/// band` subquery — bounded by the band-category tag count, NOT the store —
+/// each tags access a `SEARCH … USING COVERING INDEX` (the category range
+/// `idx_tags_category_value_asset_id`; the first-stored pick
+/// `idx_tags_asset_id_category_value`), and the aggregate LEFT JOINs the
+/// materialized rows on asset_id via `SEARCH band USING AUTOMATIC COVERING
+/// INDEX`. Never a tags SCAN, never a bare assets SCAN (the O(store) worst
+/// case), and — the regression this pin exists to catch — NEVER a per-row
+/// correlated band probe: the v0.3.81/v0.3.82 shape probed tags three times
+/// per matched row (133k descents on petit's 52k-row store to read 34 tag
+/// rows); a revert to that shape drops `MATERIALIZE band` and fails this
+/// pin. The assets walk is index-backed; the band join is index-backed over
+/// the materialized rows.
 #[tokio::test]
 async fn aggregate_plan_rides_the_tag_indexes() {
     let pool = migrated_pool().await;
@@ -906,9 +919,9 @@ async fn aggregate_plan_rides_the_tag_indexes() {
     let rows = q.fetch_all(&pool).await.expect("explain runs");
     let plan = plan_text(&rows);
     eprintln!("PLAN(no seats): {plan}");
-    assert_plan_invariants(&plan, "no-seats", 3);
+    assert_plan_invariants(&plan, "no-seats");
 
-    // With a seat: the CASE joins the key; the tag shape is unchanged
+    // With a seat: the CASE joins the key; the band shape is unchanged
     // (+ the prefilter's workspace-tag arm's covering probe).
     let holder = resolved(vec![], false, false, vec![WS_ID]);
     let hclaims = make_claims("seat-sub", &[]);
@@ -925,7 +938,7 @@ async fn aggregate_plan_rides_the_tag_indexes() {
     let rows = q.fetch_all(&pool).await.expect("explain runs");
     let plan = plan_text(&rows);
     eprintln!("PLAN(seat): {plan}");
-    assert_plan_invariants(&plan, "seat", 3);
+    assert_plan_invariants(&plan, "seat");
     pool.close().await;
 }
 
@@ -939,7 +952,7 @@ fn plan_text(rows: &[sqlx::sqlite::SqliteRow]) -> String {
         .join(" | ")
 }
 
-fn assert_plan_invariants(plan: &str, shape: &str, band_probes: usize) {
+fn assert_plan_invariants(plan: &str, shape: &str) {
     assert!(
         !plan.contains("SCAN t") && !plan.contains("SCAN tags") && !plan.contains("SCAN x"),
         "{shape}: ZERO tags-table scan allowed — every tag touch is an index probe, plan: {plan}"
@@ -952,24 +965,28 @@ fn assert_plan_invariants(plan: &str, shape: &str, band_probes: usize) {
         !plan.contains("SCAN assets") && !plan.contains("SCAN a |") && !plan.contains("SCAN a\n"),
         "{shape}: a bare assets SCAN is the O(store) worst case the pin names, plan: {plan}"
     );
-    // v0.3.82: the band probes are COVERING — zero table reads. The count is
-    // per program pass: EXPLAIN QUERY PLAN lists the SELECT-list subqueries
-    // twice for a GROUP BY query (the sorter-insert pass + the output pass),
-    // so a healthy plan reads ≥3 here (6 on SQLite 3.4x). The lower bound is
-    // the pin: one covering probe per band category in every pass listed.
-    let covering = plan
-        .matches("SEARCH x USING COVERING INDEX idx_tags_asset_id_category_value (asset_id=? AND category=?)")
-        .count();
+    // v0.3.101: the band-category values are MATERIALIZED ONCE (bounded by
+    // the band-category tag count, not the store) and the join rides an
+    // automatic covering index over the materialized rows. A revert to the
+    // per-row correlated probe shape (the v0.3.81/v0.3.82 form — three
+    // probes per matched row, 133k descents on petit's 52k-row store to
+    // read 34 tag rows) DROPS `MATERIALIZE band`: this is the regression
+    // guard, the O(store) tag-access defect the pin exists to catch.
     assert!(
-        covering >= band_probes,
-        "{shape}: the band-category probes must ride the COVERING index idx_tags_asset_id_category_value (found {covering}, want ≥{band_probes}), plan: {plan}"
+        plan.contains("MATERIALIZE band"),
+        "{shape}: the band-category values must be materialized ONCE (MATERIALIZE band) — a per-row correlated band probe is the O(store) regression, plan: {plan}"
     );
-    // The non-covering probe — `SEARCH x USING INDEX idx_tags_asset_id` (a
-    // table-row read per probe) — is the v0.3.81 production defect; its
-    // return is a finding, never a planner preference.
-    let non_covering = plan
-        .matches("SEARCH x USING INDEX idx_tags_asset_id (")
-        .count();
+    assert!(
+        plan.contains("SEARCH band USING AUTOMATIC COVERING INDEX"),
+        "{shape}: the band join must ride an automatic covering index over the materialized rows, plan: {plan}"
+    );
+    // The v0.3.81 production defect — a NON-covering band probe
+    // (`SEARCH … USING INDEX idx_tags_asset_id (`, a table-row read per
+    // probe) — stays named a defect, never a planner preference. (The
+    // covering form `USING COVERING INDEX idx_tags_asset_id_category_value`
+    // does NOT contain this substring: "COVERING " sits between USING and
+    // INDEX, and the index name is longer.)
+    let non_covering = plan.matches("USING INDEX idx_tags_asset_id (").count();
     assert!(
         non_covering == 0,
         "{shape}: a NON-covering band probe (idx_tags_asset_id) reads the tags table per row — the IO-starved-box defect (found {non_covering}), plan: {plan}"

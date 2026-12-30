@@ -128,26 +128,28 @@ pub fn finish_search_order(sql: &mut String, with_limit: bool) {
 /// → the fts text → the tag pairs → the prefilter's sub · keys ·
 /// member-workspaces.
 ///
-/// ★ THE THREE BAND PROBES ARE `INDEXED BY idx_tags_asset_id_category_value`
-/// — the COVERING index (asset_id, category, value) the tag filter's EXISTS
-/// probe already rides. The v0.3.81 shape left the probe's index to the
-/// planner, which chose `idx_tags_asset_id (asset_id)` to satisfy
-/// `ORDER BY x.rowid LIMIT 1` without a sort — at the price of a TABLE-ROW
-/// read per probe (the index does not carry `category`), three per matched
-/// row: on a page-cache-starved box (petit: 70 MB free · 749 MB swap · IO
-/// pressure 70–80%) those random reads made the aggregate ≈ 2.1–2.6× the
-/// materialized SELECT it replaced (the v0.3.81 live leg, 2026-12-26), the
-/// slow-statement connection-seconds rose 14.6 → 66–103 per minute against
-/// a 3-connection instance pool, and the acquire waits became request-level
-/// 500s. The covering index answers `(asset_id=? AND category=?)` from the
-/// index alone — one descent per probe, ZERO table reads; the rowid order
-/// within equal keys is no longer free (a per-probe temp B-tree over the
-/// asset's few tags of that category — trivial), and the FIRST-STORED law
-/// is unchanged (still the lowest rowid). The sign of the cure follows the
-/// bottleneck: on a cache-resident store the aggregate's win is the
-/// materialization it avoids; on an IO-bound one its cost is every page it
-/// touches — so the plan is pinned to the zero-table-read form, and the
-/// non-covering probe is named a defect, never a planner preference.
+/// ★ THE BAND VALUES COME FROM ONE MATERIALIZED PASS, NOT PER-ROW PROBES
+/// (pdt v0.3.101 — the slow-class cure, 787505b7's O(store) tell, paydar's
+/// block-503 anatomy). The v0.3.81/v0.3.82 shape probed the tags table
+/// THREE TIMES PER MATCHED ROW (status · asset_type · workspace, each a
+/// correlated scalar subquery — v0.3.82 pinned them to the COVERING index
+/// `idx_tags_asset_id_category_value` to kill the per-probe table read, but
+/// the probe COUNT stayed O(rows)): 133k index descents on petit's 52k-row
+/// hot store for a no-filter aggregate, ≈0.8 s of the request's 1.5 s warm —
+/// to read 34 tag rows (the band categories are nearly EMPTY by data:
+/// status 3 · workspace 31 · asset_type 0 of 247k tags). The cure INVERTS
+/// the join: ONE materialized subquery (`MATERIALIZE band`) computes the
+/// first-stored band value per asset ONCE — bounded by the band-category
+/// tag count, NOT the store — and the aggregate LEFT JOINs it on asset_id
+/// (an automatic covering index over the few materialized rows). Measured
+/// on the live snapshot 2026-12-30: 1.5 s → 0.64 s warm, and the group set
+/// is BYTE-IDENTICAL to the probe form (the equivalence pin). The
+/// FIRST-STORED law is unchanged — the lowest rowid per (asset_id,
+/// category), via `t.rowid = (SELECT MIN(t2.rowid) …)`; the pivot
+/// `MAX(CASE WHEN category = … THEN value END)` picks that single row. The
+/// plan is pinned to the materialized form (search_band_count_it): the
+/// per-row correlated band probe is the regression the pin names, and the
+/// v0.3.81 non-covering-probe table-read defect stays named a defect.
 #[doc(hidden)]
 pub fn build_search_band_groups_sql(
     fts: bool,
@@ -163,23 +165,32 @@ pub fn build_search_band_groups_sql(
             vec!["?"; seat_count].join(",")
         )
     };
-    // The covering index (asset_id, category, value) — migration 001. Named
-    // per probe so the plan cannot drift back to the table-reading form.
-    let probe = |category: &str| {
-        format!(
-            "(SELECT x.value FROM tags x INDEXED BY idx_tags_asset_id_category_value \
-             WHERE x.asset_id = a.id AND x.category = '{}' ORDER BY x.rowid LIMIT 1)",
-            category
-        )
-    };
+    // The band-category tag values, materialized ONCE (v0.3.101): the
+    // first-stored (lowest rowid) value per (asset_id, category) for the
+    // three band categories, pivoted to one row per asset. Bounded by the
+    // band-category tag count, NOT the store size — the LEFT JOIN attaches
+    // it to the matching rows by asset_id (an automatic covering index over
+    // the few materialized rows). The subquery carries NO bindings (the
+    // categories are literals), so the binding order is UNCHANGED from the
+    // probe form: the seat ids (SELECT list) → the fts text → the tag pairs
+    // → the prefilter's sub · keys · member-workspaces.
     let mut sql = format!(
         "SELECT a.created_by, a.visibility, a.confidentiality, a.owner_groups, \
-         {}, {}, {}, \
+         band.status_val, band.asset_type_val, band.workspace_val, \
          {seat_col}, COUNT(*) \
-         FROM assets a{}",
-        probe("status"),
-        probe("asset_type"),
-        probe("workspace"),
+         FROM assets a \
+         LEFT JOIN ( \
+             SELECT t.asset_id, \
+                 MAX(CASE WHEN t.category = 'status' THEN t.value END) AS status_val, \
+                 MAX(CASE WHEN t.category = 'asset_type' THEN t.value END) AS asset_type_val, \
+                 MAX(CASE WHEN t.category = 'workspace' THEN t.value END) AS workspace_val \
+             FROM tags t INDEXED BY idx_tags_category_value_asset_id \
+             WHERE t.category IN ('status', 'asset_type', 'workspace') \
+               AND t.rowid = (SELECT MIN(t2.rowid) FROM tags t2 \
+                              INDEXED BY idx_tags_asset_id_category_value \
+                              WHERE t2.asset_id = t.asset_id AND t2.category = t.category) \
+             GROUP BY t.asset_id \
+         ) band ON band.asset_id = a.id{}",
         build_search_where(fts, tag_filter_count, SearchCursorKind::None)
     );
     if let Some(pf) = prefilter {
