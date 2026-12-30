@@ -157,6 +157,17 @@ pub enum ApiError {
         instance_id: String,
         paths: Vec<String>,
     },
+
+    /// RULING BN (nghr 2c2a2c28, ADD615), pdt v0.3.100: THE DECLARED-
+    /// PROVISIONER ADMISSION — a provision from a principal NOT named in
+    /// PDT_INSTANCE_PROVISIONERS is refused 403, naming the CALLER (the
+    /// declared list is config, never wire: a declared-principal refusal
+    /// that does not name the caller cannot be repaired by the operator who
+    /// receives it). `retryable:false` by construction — the declaration
+    /// does not move under a retry. An EMPTY declaration refuses every
+    /// caller (fail-closed).
+    #[error("Instance provisioner not declared: {caller}")]
+    InstanceProvisionerNotDeclared { caller: String },
 }
 
 /// Error response format
@@ -383,6 +394,29 @@ impl IntoResponse for ApiError {
                         "retryable": false,
                         "instance_id": instance_id,
                         "existing": existing,
+                        "request_id": request_id,
+                    })),
+                )
+                    .into_response();
+            }
+            ApiError::InstanceProvisionerNotDeclared { caller } => {
+                // RULING BN (ADD615): the contract-body form — the refusal
+                // NAMES THE CALLER (the R4 403's spirit: a declared-principal
+                // refusal the operator can act on), the declared list stays
+                // config. 403 FORBIDDEN, `retryable:false`. The WARN (not
+                // ERROR) is the operator's census line: the gate WORKING —
+                // a refused undeclared provision is the ruling, never a
+                // defect (the twin's birth was the defect this closes).
+                tracing::warn!(
+                    caller,
+                    "instance provision refused — the caller is not a declared provisioner (403, RULING BN)"
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "instance_provisioner_not_declared",
+                        "retryable": false,
+                        "caller": caller,
                         "request_id": request_id,
                     })),
                 )

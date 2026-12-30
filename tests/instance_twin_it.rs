@@ -141,7 +141,11 @@ fn dev_auth() -> AuthLayer {
 /// worth of cache (the restart leg's instrument: the pool cache is the only
 /// in-process state the hazard lives in).
 fn fresh_manager(dir: &ScratchDir, global: Services) -> TenantPoolManager {
+    // RULING BN (ADD615), the FIXTURE LAW's BILL: dev_auth mints sub
+    // `dev-user-id` — every fresh manager DECLARES it (a fresh process reads
+    // the declaration the same way; no dev-mode skip of the gate).
     TenantPoolManager::new(global, dir.to_path_buf(), vec![])
+        .with_instance_provisioners(vec!["dev-user-id".to_string()])
 }
 
 async fn call(

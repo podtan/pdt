@@ -32,6 +32,24 @@ pub struct ProvisionQuery {
     pub parent: Option<String>,
 }
 
+/// RULING BN (ADD615), pdt v0.3.100: THE DECLARED-PROVISIONER GATE — pure
+/// for testability (the R4 `upsert_allowed` form). A provision is admitted
+/// ONLY when the caller's principal is DECLARED (`PDT_INSTANCE_PROVISIONERS`,
+/// a FLAT list — a provisioner is a principal, not a directory kind).
+/// Fail-closed by construction: an EMPTY declaration contains no caller and
+/// refuses everyone. The refusal names the CALLER, never the declared list.
+pub(crate) fn require_declared_provisioner(
+    user: &crate::auth::AuthenticatedUser,
+    provisioners: &[String],
+) -> crate::error::Result<()> {
+    if provisioners.iter().any(|p| p == &user.user_id) {
+        return Ok(());
+    }
+    Err(crate::error::ApiError::InstanceProvisionerNotDeclared {
+        caller: user.user_id.clone(),
+    })
+}
+
 /// Provision a new instance database.
 ///
 /// Without `?parent=`: creates a top-level workspace at
@@ -51,6 +69,7 @@ pub struct ProvisionQuery {
     responses(
         (status = 200, description = "Instance provisioned successfully", body = ProvisionResponse),
         (status = 400, description = "Invalid instance ID or missing parent"),
+        (status = 403, description = "RULING BN (ADD615): a DECLARED-PROVISIONER admission — the caller's principal is not named in PDT_INSTANCE_PROVISIONERS (an empty declaration refuses every caller, fail-closed); body {error: instance_provisioner_not_declared, retryable: false, caller, request_id}. Nothing is read of the tree."),
         (status = 409, description = "ONE UUID, ONE STORE (ccbced13): the id is already provisioned at ANOTHER position (a parent-less provision of a nested id, or a `?parent=` of a top-level one) — refused, naming the existing path; body {error: instance_exists_elsewhere, retryable: false, instance_id, existing, request_id}. Nothing is created."),
         (status = 500, description = "Provisioning failed — or the id already resolves at two or more positions (a twin): refused, naming every position; body {error: instance_store_ambiguous, retryable: false, instance_id, paths, request_id}. Never a third store."),
     ),
@@ -58,9 +77,17 @@ pub struct ProvisionQuery {
 )]
 pub async fn provision_instance(
     State(manager): State<TenantPoolManager>,
+    user: crate::auth::AuthenticatedUser,
     Path(instance_id): Path<String>,
     Query(query): Query<ProvisionQuery>,
 ) -> Result<Json<ProvisionResponse>, axum::response::Response> {
+    // RULING BN (nghr 2c2a2c28, ADD615), pdt v0.3.100: THE DECLARED-
+    // PROVISIONER ADMISSION — the handler's FIRST act, before any tree
+    // walk: an undeclared caller is refused with nothing of the store read
+    // for it. Behind the gate the v0.3.99 arms stand UNMOVED (the
+    // idempotent 200 · the 409 · the 500 ambiguous).
+    require_declared_provisioner(&user, manager.instance_provisioners())
+        .map_err(axum::response::IntoResponse::into_response)?;
     let provisioned = manager
         .provision_instance(&instance_id, query.parent.as_deref())
         .await
@@ -494,4 +521,67 @@ pub async fn delete_instance_default_band(
         "removed": removed,
         "instance_id": instance_id,
     })))
+}
+
+#[cfg(test)]
+mod provision_gate_tests {
+    //! RULING BN (ADD615), pdt v0.3.100 — the declared-provisioner gate,
+    //! pure pins (the wire pins live in tests/instance_gate_it.rs on the
+    //! real binary against the mock IdP).
+    use super::*;
+
+    fn user(sub: &str) -> crate::auth::AuthenticatedUser {
+        crate::auth::AuthenticatedUser {
+            user_id: sub.to_string(),
+            username: None,
+            email: None,
+            claims_extra: None,
+        }
+    }
+
+    fn subs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_declared_principal_is_admitted() {
+        assert!(require_declared_provisioner(&user("tocpi-svc"), &subs(&["tocpi-svc"])).is_ok());
+        assert!(
+            require_declared_provisioner(&user("tocpi-svc"), &subs(&["thq-svc", "tocpi-svc"]))
+                .is_ok(),
+            "the list is a set — order is not authority"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_principal_is_refused_naming_the_caller() {
+        let err = require_declared_provisioner(&user("plain-user"), &subs(&["tocpi-svc"]))
+            .expect_err("an undeclared caller is refused");
+        match err {
+            crate::error::ApiError::InstanceProvisionerNotDeclared { caller } => {
+                assert_eq!(caller, "plain-user", "the refusal NAMES the caller");
+            }
+            other => panic!("the typed BN refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_declaration_refuses_every_caller() {
+        // Fail-closed by construction: no declared principal, no admission —
+        // the honest provisioner included (the empty-declaration leg's unit
+        // form; the wire leg is the IT's phase 4).
+        assert!(
+            require_declared_provisioner(&user("tocpi-svc"), &subs(&[])).is_err(),
+            "an empty declaration admits nobody"
+        );
+        assert!(require_declared_provisioner(&user("dev-user-id"), &subs(&[])).is_err());
+    }
+
+    #[test]
+    fn the_match_is_exact_never_a_prefix_or_a_substring() {
+        // A declared "tocpi-svc" admits neither "tocpi" nor "tocpi-svc-2":
+        // the resolved-id law's write-side twin — a principal is a whole id.
+        assert!(require_declared_provisioner(&user("tocpi"), &subs(&["tocpi-svc"])).is_err());
+        assert!(require_declared_provisioner(&user("tocpi-svc-2"), &subs(&["tocpi-svc"])).is_err());
+    }
 }

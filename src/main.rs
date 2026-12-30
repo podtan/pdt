@@ -180,7 +180,16 @@ async fn main() -> anyhow::Result<()> {
     .with_statement_budget(config.staleness_statement_budget())
     // R4 (ADD610): the declared directory writers — the upsert gate's input
     // (empty = the gate refuses every writer; fail-closed by construction).
-    .with_directory_writers(config.directory_writers().clone());
+    .with_directory_writers(config.directory_writers().clone())
+    // RULING BN (ADD615): the declared instance provisioners — the
+    // provision gate's input (empty = every caller refused; fail-closed).
+    .with_instance_provisioners(config.instance_provisioners().to_vec());
+    // The reader's own census (the policy-line reader law): the count, never
+    // the subs — the declared list is config, never a log line.
+    tracing::info!(
+        count = config.instance_provisioners().len(),
+        "Instance provisioners declared (PDT_INSTANCE_PROVISIONERS; 0 = the provision gate refuses every caller)"
+    );
     match config.staleness_statement_budget() {
         Some(budget) => tracing::info!(
             "Route statement budget armed: {} ms (PDT_STALENESS_STATEMENT_BUDGET_MS)",

@@ -1731,6 +1731,9 @@
                     "400": {
                         "description": "Invalid instance ID or missing parent"
                     },
+                    "403": {
+                        "description": "RULING BN (ADD615): a DECLARED-PROVISIONER admission \u2014 the caller's principal is not named in PDT_INSTANCE_PROVISIONERS (an empty declaration refuses every caller, fail-closed); body {error: instance_provisioner_not_declared, retryable: false, caller, request_id}. Nothing is read of the tree."
+                    },
                     "409": {
                         "description": "ONE UUID, ONE STORE (ccbced13): the id is already provisioned at ANOTHER position (a parent-less provision of a nested id, or a `?parent=` of a top-level one) \u2014 refused, naming the existing path; body {error: instance_exists_elsewhere, retryable: false, instance_id, existing, request_id}. Nothing is created."
                     },

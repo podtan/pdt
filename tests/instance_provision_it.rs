@@ -157,7 +157,11 @@ async fn provision(app: &axum::Router, raw_path_segment: &str) -> (StatusCode, S
 #[tokio::test]
 async fn leg_a_the_nil_uuid_is_refused_and_creates_nothing() {
     let temp = ScratchDir::new("nil");
-    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![]);
+    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![])
+        // RULING BN (ADD615), the FIXTURE LAW's BILL: dev_auth mints sub
+        // `dev-user-id` — the gate admits it ONLY because this fixture
+        // DECLARES it (no dev-mode skip of the gate; the closed-enum mock law).
+        .with_instance_provisioners(vec!["dev-user-id".to_string()]);
     let app = build_router(pool, dev_auth(), None);
 
     let (status, body) = provision(&app, "00000000-0000-0000-0000-000000000000").await;
@@ -186,7 +190,11 @@ async fn leg_a_the_nil_uuid_is_refused_and_creates_nothing() {
 #[tokio::test]
 async fn leg_b_every_spelling_is_one_workspace() {
     let temp = ScratchDir::new("spellings");
-    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![]);
+    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![])
+        // RULING BN (ADD615), the FIXTURE LAW's BILL: dev_auth mints sub
+        // `dev-user-id` — the gate admits it ONLY because this fixture
+        // DECLARES it (no dev-mode skip of the gate; the closed-enum mock law).
+        .with_instance_provisioners(vec!["dev-user-id".to_string()]);
     let app = build_router(pool, dev_auth(), None);
 
     let canonical = "550e8400-e29b-41d4-a716-446655440000";
@@ -260,7 +268,11 @@ async fn leg_b_every_spelling_is_one_workspace() {
 #[tokio::test]
 async fn leg_c_the_canonical_form_provisions_once_and_the_no_op_tells_the_truth() {
     let temp = ScratchDir::new("canonical");
-    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![]);
+    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![])
+        // RULING BN (ADD615), the FIXTURE LAW's BILL: dev_auth mints sub
+        // `dev-user-id` — the gate admits it ONLY because this fixture
+        // DECLARES it (no dev-mode skip of the gate; the closed-enum mock law).
+        .with_instance_provisioners(vec!["dev-user-id".to_string()]);
     let app = build_router(pool, dev_auth(), None);
 
     let id = "550e8400-e29b-41d4-a716-446655440000";
@@ -308,7 +320,11 @@ async fn leg_c_the_canonical_form_provisions_once_and_the_no_op_tells_the_truth(
 #[tokio::test]
 async fn the_parent_site_refuses_the_nil_and_resolves_the_spelling() {
     let temp = ScratchDir::new("parent");
-    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![]);
+    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![])
+        // RULING BN (ADD615), the FIXTURE LAW's BILL: dev_auth mints sub
+        // `dev-user-id` — the gate admits it ONLY because this fixture
+        // DECLARES it (no dev-mode skip of the gate; the closed-enum mock law).
+        .with_instance_provisioners(vec!["dev-user-id".to_string()]);
     let app = build_router(pool, dev_auth(), None);
 
     let child = "550e8400-e29b-41d4-a716-446655440000";

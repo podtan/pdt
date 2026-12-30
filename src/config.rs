@@ -139,6 +139,18 @@ pub struct Config {
     /// skipped LOUD at boot: a typo'd declaration refuses ITS writer (the
     /// safe direction) and the operator reads why; never a boot refusal.
     pub directory_writers: HashMap<String, Vec<String>>,
+    /// RULING BN (nghr 2c2a2c28, ADD615), pdt v0.3.100: THE DECLARED
+    /// INSTANCE PROVISIONERS — the principals admitted to
+    /// `POST /api/instances/{id}/provision` (a provisioner is a PRINCIPAL,
+    /// not a directory kind: a FLAT list, a DIFFERENT variable from
+    /// PDT_DIRECTORY_WRITERS — two authorities in one variable is a widening
+    /// dressed as a saving). Parsed from PDT_INSTANCE_PROVISIONERS
+    /// (comma-separated subs). Empty by default: no env, no declared
+    /// provisioner, and the gate REFUSES EVERY CALLER (fail-closed — the
+    /// same law as the directory gate). A segment carrying the R4 kind
+    /// grammar (`kind=sub`) is the one confusion worth naming: skipped
+    /// LOUD at boot pointing at the right variable; never a boot refusal.
+    pub instance_provisioners: Vec<String>,
     /// THE ROUTE STATEMENT BUDGET (ADD596, the CPO's ruling 2026-12-27 —
     /// the orphan class's cure, shape (a) ONLY): the staleness route's
     /// COUNT/MAX statement installs a sqlite progress handler that
@@ -203,6 +215,31 @@ pub fn parse_directory_writers(raw: &str) -> (HashMap<String, Vec<String>>, Vec<
     (writers, skipped)
 }
 
+/// RULING BN (ADD615), pdt v0.3.100: the instance provisioners' parser —
+/// ONE home for the FLAT list (`sub,sub,…`), so the config load and its pin
+/// read the same code. Trimmed, empty segments dropped, deduplicated in
+/// declaration order. A segment that carries `=` (the R4 kind grammar
+/// written into the wrong variable) is returned as skipped — the loader
+/// names the confusion at boot, loud.
+pub fn parse_instance_provisioners(raw: &str) -> (Vec<String>, Vec<String>) {
+    let mut provisioners: Vec<String> = Vec::new();
+    let mut skipped = Vec::new();
+    for segment in raw.split(',') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        if segment.contains('=') {
+            skipped.push(segment.to_string());
+            continue;
+        }
+        if !provisioners.iter().any(|p| p == segment) {
+            provisioners.push(segment.to_string());
+        }
+    }
+    (provisioners, skipped)
+}
+
 impl Config {
     /// The staleness route's statement budget as a duration — `None` =
     /// unbounded (the pre-cut behaviour; `PDT_STALENESS_STATEMENT_BUDGET_MS=0`).
@@ -215,6 +252,13 @@ impl Config {
     /// gate's input. Empty = the gate refuses every writer (fail-closed).
     pub fn directory_writers(&self) -> &HashMap<String, Vec<String>> {
         &self.directory_writers
+    }
+
+    /// RULING BN (ADD615): the declared instance provisioners — the
+    /// provision gate's input. Empty = the gate refuses every caller
+    /// (fail-closed).
+    pub fn instance_provisioners(&self) -> &[String] {
+        &self.instance_provisioners
     }
 }
 
@@ -297,6 +341,21 @@ impl Config {
                 }
                 writers
             },
+            instance_provisioners: {
+                // RULING BN (ADD615): the FLAT provisioner list. The one
+                // confusion worth a name: the R4 kind grammar written here
+                // would be a second authority in the wrong variable.
+                let (provisioners, skipped) = parse_instance_provisioners(
+                    &env::var("PDT_INSTANCE_PROVISIONERS").unwrap_or_default(),
+                );
+                for segment in &skipped {
+                    tracing::warn!(
+                        segment,
+                        "PDT_INSTANCE_PROVISIONERS: a segment carrying '=' was skipped — this is the FLAT provisioner list (sub,sub); the kind grammar belongs in PDT_DIRECTORY_WRITERS"
+                    );
+                }
+                provisioners
+            },
             staleness_statement_budget_ms: parse_staleness_statement_budget_ms(
                 env::var("PDT_STALENESS_STATEMENT_BUDGET_MS")
                     .ok()
@@ -376,6 +435,7 @@ mod statement_budget_tests {
             cedar: CedarConfig::default(),
             seed_instance_admins: Vec::new(),
             directory_writers: HashMap::new(),
+            instance_provisioners: Vec::new(),
             staleness_statement_budget_ms: 0,
         };
         assert!(config.staleness_statement_budget().is_none());
@@ -478,11 +538,83 @@ mod directory_writers_tests {
             cedar: CedarConfig::default(),
             seed_instance_admins: Vec::new(),
             directory_writers: parse_directory_writers("human=tocpi-svc").0,
+            instance_provisioners: parse_instance_provisioners("tocpi-svc").0,
             staleness_statement_budget_ms: 0,
         };
         assert_eq!(
             config.directory_writers().get("human"),
             Some(&vec!["tocpi-svc".to_string()])
         );
+    }
+}
+
+#[cfg(test)]
+mod instance_provisioners_tests {
+    use super::*;
+
+    /// RULING BN (i): the FLAT list — trimmed, empties dropped, deduped in
+    /// order; the gate's input is a set of PRINCIPALS.
+    #[test]
+    fn the_flat_list_trims_drops_empties_and_dedups_in_order() {
+        assert_eq!(parse_instance_provisioners(""), (vec![], vec![]));
+        assert_eq!(parse_instance_provisioners("  , ,"), (vec![], vec![]));
+        let (list, skipped) = parse_instance_provisioners(" svc-a , svc-b,,svc-a ");
+        assert_eq!(list, vec!["svc-a", "svc-b"]);
+        assert!(skipped.is_empty(), "no malformed segment: {skipped:?}");
+    }
+
+    /// The one confusion worth a name: the R4 kind grammar written into the
+    /// provisioner variable is a second authority in the wrong variable —
+    /// skipped and REPORTED (the loader warns), never silently admitted as
+    /// a principal named "kind=sub".
+    #[test]
+    fn the_r4_kind_grammar_is_skipped_and_reported() {
+        // A ';' is NOT a separator here: the whole `svc-a;human=tocpi-svc`
+        // is ONE segment — and it carries '=', so it is skipped whole and
+        // reported whole (never split into a bogus "svc-a" admission).
+        let (list, skipped) = parse_instance_provisioners("svc-a;human=tocpi-svc,svc-b");
+        assert_eq!(
+            list,
+            vec!["svc-b"],
+            "the well-formed segment alone is admitted"
+        );
+        assert_eq!(
+            skipped,
+            vec!["svc-a;human=tocpi-svc"],
+            "the malformed segment is reported WHOLE — never split at ';'"
+        );
+        let (list, skipped) = parse_instance_provisioners("human=tocpi-svc, svc-a");
+        assert_eq!(list, vec!["svc-a"], "the malformed segment is not admitted");
+        assert_eq!(skipped, vec!["human=tocpi-svc"], "and it is reported");
+    }
+
+    /// The accessor hands the SAME list the loader built (the gate reads
+    /// the config's value, never a second parse) — the R4 accessor's form.
+    #[test]
+    fn the_accessor_is_the_loaded_list() {
+        let config = Config {
+            server: ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+            },
+            database: DatabaseConfig {
+                url: String::new(),
+                username: String::new(),
+                password: String::new(),
+                database: String::new(),
+                tls: false,
+                tls_allow_invalid: false,
+            },
+            database_backend: DatabaseBackend::Mongodb,
+            #[cfg(feature = "sqlite-backend")]
+            sqlite_path: String::new(),
+            auth: AuthConfig::default(),
+            cedar: CedarConfig::default(),
+            seed_instance_admins: Vec::new(),
+            directory_writers: HashMap::new(),
+            instance_provisioners: parse_instance_provisioners("svc-a, svc-b").0,
+            staleness_statement_budget_ms: 0,
+        };
+        assert_eq!(config.instance_provisioners(), &["svc-a", "svc-b"]);
     }
 }

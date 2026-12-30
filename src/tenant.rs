@@ -572,6 +572,12 @@ pub struct TenantPoolManager {
     /// declared writer and the upsert gate refuses EVERY writer (fail-closed;
     /// every construction site that does not opt in, tests included).
     directory_writers: HashMap<String, Vec<String>>,
+    /// RULING BN (ADD615), pdt v0.3.100: THE DECLARED INSTANCE PROVISIONERS
+    /// — the config key's FLAT list (`PDT_INSTANCE_PROVISIONERS`), threaded
+    /// to the provision handler the way the writers are. Empty = no declared
+    /// provisioner and the gate refuses EVERY caller (fail-closed; every
+    /// construction site that does not opt in, tests included).
+    instance_provisioners: Vec<String>,
 }
 
 impl TenantPoolManager {
@@ -589,6 +595,7 @@ impl TenantPoolManager {
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             statement_budget: None,
             directory_writers: HashMap::new(),
+            instance_provisioners: Vec::new(),
         }
     }
 
@@ -603,6 +610,19 @@ impl TenantPoolManager {
     /// R4 (ADD610): the declared directory writers by kind (the gate's input).
     pub fn directory_writers(&self) -> &HashMap<String, Vec<String>> {
         &self.directory_writers
+    }
+
+    /// THE PROVISIONER DECLARATION (RULING BN, ADD615): the config key's
+    /// list the provision gate reads — set once at boot from the Config;
+    /// absent = the gate refuses every caller.
+    pub fn with_instance_provisioners(mut self, provisioners: Vec<String>) -> Self {
+        self.instance_provisioners = provisioners;
+        self
+    }
+
+    /// RULING BN (ADD615): the declared instance provisioners (the gate's input).
+    pub fn instance_provisioners(&self) -> &[String] {
+        &self.instance_provisioners
     }
 
     /// THE BUDGETED MANAGER (ADD596): the route statement budget every
