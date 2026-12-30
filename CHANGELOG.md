@@ -5,7 +5,20 @@ All notable changes to PDT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.103] — 2026-12-30
+
+### Fixed — THE PLATFORM-ADMIN PATH BESIDE THE DECLARED-DELETER LIST (RULING BN (B) → (α)·1, ADD616 + ADD617 — the ruling's letter restored; supersedes v0.3.102 BEFORE ANY DISPATCH)
+
+- **THE DEVIATION, OWNED (read at the row after the first cut was tagged):** the ruling admits "a platform admin OR a principal named in `PDT_INSTANCE_DELETERS` — the platform-admin path stands beside it" (ADD616 (α)·1; ADD617). The v0.3.102 cut built the LIST arm alone and refused a platform admin not in it — RED on the v0.3.102 binary: `OBSERVED leg9 platform-admin (undeclared) delete → 403 {"error":"instance_deleter_not_declared","caller":"admin-…"}`. The honest repro's own leg ("the platform admin → 200") would have failed at the record. v0.3.102 was TAGGED, never DISPATCHED (no record, no gate); v0.3.103 ⊇ v0.3.102 — the train ships .103.
+- **THE CURE:** `require_declared_deleter` admits `is_platform_admin(user) || declared` — the role read extracted to ONE home (`handlers::instances::is_platform_admin`, pure) that the default-band custody gate (`require_platform_admin`) and the deleter gate BOTH read (never two copies of the claim read; the siblings' behaviour byte-identical). Fail-closed now reads: an EMPTY declaration refuses every NON-admin. The refusal body, the WARN census line, the gate-before-walk, and the two-lists law are UNMOVED from v0.3.102.
+- **THE PINS:** leg 9 `the_platform_admin_path_stands_beside_the_list` (the real binary + the mock IdP's enriched-admin mode — the `UserinfoMode::Admin` control the instrument already carried, never constructed until now): an admin NOT in the list deletes (200, the store gone), and a FRESH plain sub is still 403 after the admin's pass (the admin path ADDED an arm, never removed the gate). Unit: the admin path in both claim forms (string · array), under an EMPTY declaration, a non-admin role refused, and the sibling custody gate reading the SAME predicate. **THE MUTATIONS (`Compiling pdt` ×1 each; restored sha-exact 77a50e1e62f49a95; the restore control GREEN 10/10 + 14/14):** M5 the admin arm removed → leg 9 ALONE red (+ its unit pin) · M6 the admin arm widened to every caller → every refusal leg red (5/7/8/9/boundary + 5 unit pins).
+- **THE DOCUMENT:** the delete's `403` description re-worded (regenerated; the drift pin GREEN; 174,218 B → 174,271 B; every schema identical; no other path moves).
+- **THE GATES (standalone at the release commit, exit codes verbatim, no pipes):** `cargo build` EXIT=0 · `cargo fmt --check` EXIT=0 · **full suite (--features sqlite-backend) 499 passed / 0 failed / 1 ignored, SUITE_EXIT=0** (the 0.3.101 baseline 487 + 12 new pins: 7 unit + 5 wire). **THE ENV LINE, THE ORDERING, THE CONSUMERS — UNCHANGED from v0.3.102:** `PDT_INSTANCE_DELETERS=4b2f7bf4-67c0-4982-bc6c-865a510b947a,04dcddc3-e097-4378-8093-e8e0817f293a` (pre-dispatch); tocpi v0.9.46 (+ its v0.9.47 attribution lines) + thq main f5db014 BEFORE the dispatch.
+- **ROLLBACK PIN:** v0.3.101 (3551d703) — the ungated delete (a rollback re-opens it: never before the ordering holds).
+
 ## [0.3.102] — 2026-12-30
+
+> ★ SUPERSEDED BEFORE ANY DISPATCH by v0.3.103 — this cut admitted the LIST arm alone and refused a platform admin not in it (the ruling's "OR a platform admin" missed on the first read). Tagged, never dispatched; .103 ⊇ .102.
 
 ### Fixed — THE DECLARED-INSTANCE-DELETER ADMISSION on `DELETE /api/instances/{id}` (nghr 2c2a2c28 — RULING BN arm (B) → (α); the CPO's ADD616 + ADD617; A CONTRACT-MOVER: the record at the tag (rahnama's gate 1) → the CPO's gate 2 pre-dispatch → the dispatch, BEHIND tocpi v0.9.46 (the consumer moves first) + thq's pin (main, f5db014))
 

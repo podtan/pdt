@@ -159,7 +159,8 @@ pub struct Config {
     /// deleter; two authorities in one variable is a widening dressed as a
     /// saving). Parsed from PDT_INSTANCE_DELETERS (comma-separated subs).
     /// Empty by default: no env, no declared deleter, and the gate REFUSES
-    /// EVERY CALLER (fail-closed). A segment carrying the R4 kind grammar
+    /// EVERY NON-ADMIN CALLER (fail-closed; the platform-admin path stands
+    /// beside the list — ADD616 (α)·1). A segment carrying the R4 kind grammar
     /// (`kind=sub`) is skipped LOUD at boot naming ITS variable; never a
     /// boot refusal.
     pub instance_deleters: Vec<String>,

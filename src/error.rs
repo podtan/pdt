@@ -171,12 +171,13 @@ pub enum ApiError {
 
     /// RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102:
     /// THE DECLARED-INSTANCE-DELETER ADMISSION — a delete from a principal
-    /// NOT named in PDT_INSTANCE_DELETERS is refused 403, naming the CALLER
-    /// (the provision refusal's twin: the declared list is config, never
-    /// wire). `retryable:false` by construction. An EMPTY declaration
-    /// refuses every caller (fail-closed). The live specimen this closes:
-    /// `DELETE /api/instances/00000000-… → 200` under any authenticated
-    /// token (2026-12-30 10:44:35Z).
+    /// that is neither a PLATFORM ADMIN nor named in PDT_INSTANCE_DELETERS is
+    /// refused 403, naming the CALLER (the provision refusal's twin: the
+    /// declared list is config, never wire). `retryable:false` by construction.
+    /// An EMPTY declaration refuses every non-admin (fail-closed; the admin
+    /// path beside the list is the ruling's own letter — v0.3.103). The live
+    /// specimen this closes: `DELETE /api/instances/00000000-… → 200` under
+    /// any authenticated token (2026-12-30 10:44:35Z).
     #[error("Instance deleter not declared: {caller}")]
     InstanceDeleterNotDeclared { caller: String },
 }

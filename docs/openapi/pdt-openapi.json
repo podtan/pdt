@@ -1550,7 +1550,7 @@
                         "description": "Invalid instance ID"
                     },
                     "403": {
-                        "description": "RULING BN (B) \u2192 (\u03b1) (ADD616/ADD617): a DECLARED-DELETER admission \u2014 the caller's principal is not named in PDT_INSTANCE_DELETERS (an empty declaration refuses every caller, fail-closed; a declared provisioner is not thereby a deleter); body {error: instance_deleter_not_declared, retryable: false, caller, request_id}. The gate precedes the tree walk: nothing of the store is read or removed for a refused caller, whatever the id's state."
+                        "description": "RULING BN (B) \u2192 (\u03b1) (ADD616/ADD617): a DECLARED-DELETER admission \u2014 the route admits a PLATFORM ADMIN or a principal named in PDT_INSTANCE_DELETERS; every other caller is refused (an empty declaration refuses every non-admin, fail-closed; a declared provisioner is not thereby a deleter); body {error: instance_deleter_not_declared, retryable: false, caller, request_id}. The gate precedes the tree walk: nothing of the store is read or removed for a refused caller, whatever the id's state."
                     },
                     "404": {
                         "description": "Instance not found"

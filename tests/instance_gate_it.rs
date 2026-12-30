@@ -32,9 +32,14 @@
 //!   6. the DECLARED deleter → 200 · the pre-existing 404 arm UNMOVED behind
 //!      the gate (the twin's 500 is the twin IT's pin, carried with its
 //!      fixture bill);
-//!   7. an EMPTY deleter declaration → the honest deleter's 403 (fail-closed);
+//!   7. an EMPTY deleter declaration → the honest (non-admin) deleter's 403
+//!      (fail-closed);
 //!   8. the R4 kind grammar written into the deleter variable → skipped LOUD
 //!      at boot and its writer refused;
+//!   9. RULING BN (B) → (α)·1 (ADD616/ADD617): THE PLATFORM-ADMIN PATH
+//!      BESIDE THE LIST — an admin NOT in the list deletes (200); the gate
+//!      still refuses a non-admin (RED on the v0.3.102 list-only build:
+//!      the admin was refused 403 — the ruling's letter restored at v0.3.103);
 //!   + THE BOUNDARY FLIPPED (the fixture law): a plain user's DELETE of an
 //!      UNKNOWN id now answers 403 — the gate precedes the tree walk; the
 //!      pre-(B) pin read 404 and named this flip.
@@ -79,6 +84,14 @@ enum UserinfoMode {
 struct MockIdp {
     base: String,
     mode: Arc<RwLock<UserinfoMode>>,
+}
+
+impl MockIdp {
+    /// The enriched-admin control (the auth_degraded_it form): switches the
+    /// userinfo answer for every FRESH sub (pep caches userinfo by `sub`).
+    fn set_mode(&self, m: UserinfoMode) {
+        *self.mode.write().expect("mode lock") = m;
+    }
 }
 
 fn jwks_doc() -> String {
@@ -733,4 +746,59 @@ async fn leg8_the_r4_kind_grammar_in_the_deleter_variable_is_skipped_loud_and_re
         log.contains("PDT_INSTANCE_DELETERS: a segment carrying '=' was skipped"),
         "the loader names the confusion at boot, on ITS variable: see the stderr log"
     );
+}
+
+/// LEG 9 — RULING BN (B) → (α)·1 (ADD616 + ADD617): THE PLATFORM-ADMIN PATH
+/// BESIDE THE LIST. The route "admits a platform admin OR a principal named
+/// in PDT_INSTANCE_DELETERS — the platform-admin path stands beside it": an
+/// enriched `role: admin` principal NOT in the list deletes (200, the store
+/// gone), and the gate keeps refusing a non-admin. RED on the v0.3.102
+/// list-only build (the admin's delete answered 403 — the ruling's letter
+/// missed on the first cut; restored at v0.3.103).
+#[tokio::test]
+async fn leg9_the_platform_admin_path_stands_beside_the_list() {
+    let idp = spawn_mock_idp().await;
+    let pdt = spawn_pdt(&idp, "leg9", DECLARED, DELETER).await;
+    let client = reqwest::Client::new();
+    let provisioner = sign_token(&idp.base, DECLARED);
+
+    let ws = new_id();
+    let (status, _, body) = provision(&client, &pdt.base, &provisioner, &ws, None).await;
+    assert_eq!(status.as_u16(), 200, "{}", body);
+
+    // An enriched ADMIN, NOT in the deleter list — admitted beside it.
+    idp.set_mode(UserinfoMode::Admin);
+    let admin = sign_token(&idp.base, &format!("admin-{}", uuid::Uuid::new_v4()));
+    let (status, bytes, body) = delete(&client, &pdt.base, &admin, &ws).await;
+    eprintln!(
+        "OBSERVED leg9 platform-admin (undeclared) delete → {} {}B {}",
+        status.as_u16(),
+        bytes,
+        &body.to_string()
+    );
+    assert_eq!(
+        status.as_u16(),
+        200,
+        "RULING BN (B) → (α)·1: the platform-admin path stands beside the list: {}",
+        body
+    );
+    assert_eq!(body["deleted"], true);
+    assert_eq!(count_stores(&pdt.instances), 0, "the store is gone");
+
+    // The gate itself stands: back to member mode, a FRESH plain sub is
+    // still refused (the admin path ADDED an arm, never removed the gate).
+    idp.set_mode(UserinfoMode::Member);
+    let ws2 = new_id();
+    let (status, _, body) = provision(&client, &pdt.base, &provisioner, &ws2, None).await;
+    assert_eq!(status.as_u16(), 200, "{}", body);
+    let plain = sign_token(&idp.base, &format!("plain-{}", uuid::Uuid::new_v4()));
+    let (status, _, body) = delete(&client, &pdt.base, &plain, &ws2).await;
+    assert_eq!(
+        status.as_u16(),
+        403,
+        "a non-admin undeclared caller is still refused: {}",
+        body
+    );
+    assert_eq!(body["error"], "instance_deleter_not_declared");
+    assert_eq!(count_stores(&pdt.instances), 1, "the second store stands");
 }

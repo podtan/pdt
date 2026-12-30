@@ -52,16 +52,18 @@ pub(crate) fn require_declared_provisioner(
 
 /// RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102: THE
 /// DECLARED-DELETER GATE — the provision gate's TWIN, pure for testability.
-/// A delete is admitted ONLY when the caller's principal is DECLARED
-/// (`PDT_INSTANCE_DELETERS`, a FLAT list — its OWN variable: a declared
-/// provisioner is not thereby a deleter). Fail-closed by construction: an
-/// EMPTY declaration contains no caller and refuses everyone. The refusal
-/// names the CALLER, never the declared list.
+/// A delete is admitted when the caller is a PLATFORM ADMIN (the path that
+/// stood beside the list from the ruling's first letter — ADD616 (α)·1,
+/// restored at v0.3.103 after the v0.3.102 list-only cut refused it) OR the
+/// caller's principal is DECLARED (`PDT_INSTANCE_DELETERS`, a FLAT list —
+/// its OWN variable: a declared provisioner is not thereby a deleter).
+/// Fail-closed by construction: an EMPTY declaration contains no caller and
+/// refuses every non-admin. The refusal names the CALLER, never the list.
 pub(crate) fn require_declared_deleter(
     user: &crate::auth::AuthenticatedUser,
     deleters: &[String],
 ) -> crate::error::Result<()> {
-    if deleters.iter().any(|d| d == &user.user_id) {
+    if is_platform_admin(user) || deleters.iter().any(|d| d == &user.user_id) {
         return Ok(());
     }
     Err(crate::error::ApiError::InstanceDeleterNotDeclared {
@@ -183,7 +185,7 @@ pub async fn provision_instance(
     responses(
         (status = 200, description = "Instance deleted"),
         (status = 400, description = "Invalid instance ID"),
-        (status = 403, description = "RULING BN (B) → (α) (ADD616/ADD617): a DECLARED-DELETER admission — the caller's principal is not named in PDT_INSTANCE_DELETERS (an empty declaration refuses every caller, fail-closed; a declared provisioner is not thereby a deleter); body {error: instance_deleter_not_declared, retryable: false, caller, request_id}. The gate precedes the tree walk: nothing of the store is read or removed for a refused caller, whatever the id's state."),
+        (status = 403, description = "RULING BN (B) → (α) (ADD616/ADD617): a DECLARED-DELETER admission — the route admits a PLATFORM ADMIN or a principal named in PDT_INSTANCE_DELETERS; every other caller is refused (an empty declaration refuses every non-admin, fail-closed; a declared provisioner is not thereby a deleter); body {error: instance_deleter_not_declared, retryable: false, caller, request_id}. The gate precedes the tree walk: nothing of the store is read or removed for a refused caller, whatever the id's state."),
         (status = 404, description = "Instance not found"),
         (status = 500, description = "ONE UUID, ONE POSITION (ccbced13): the id sits at two or more positions (a twin) — the destructive verb REFUSES, naming every position; body {error: instance_store_ambiguous, retryable: false, instance_id, paths, request_id}. Nothing is deleted; the disposition is the operator's, by hand."),
     ),
@@ -196,10 +198,11 @@ pub async fn delete_instance(
 ) -> Result<Json<serde_json::Value>, axum::response::Response> {
     // RULING BN (B) → (α) (nghr 2c2a2c28, ADD616/ADD617), pdt v0.3.102: THE
     // DECLARED-DELETER ADMISSION — the handler's FIRST act, before any tree
-    // walk: an undeclared caller is refused with nothing of the store read
-    // or removed for it. The live specimen this closes: `DELETE
-    // /api/instances/00000000-… → 200` under any authenticated token.
-    // Behind the gate the arms stand UNMOVED (the 404 · the 500 ambiguous).
+    // walk: a caller that is neither a platform admin nor declared is
+    // refused with nothing of the store read or removed for it. The live
+    // specimen this closes: `DELETE /api/instances/00000000-… → 200` under
+    // any authenticated token. Behind the gate the arms stand UNMOVED (the
+    // 404 · the 500 ambiguous).
     require_declared_deleter(&user, manager.instance_deleters())
         .map_err(axum::response::IntoResponse::into_response)?;
     manager.delete_instance(&instance_id).await.map_err(|e| {
@@ -374,11 +377,13 @@ pub struct WorkspaceDefaultBandBody {
     pub owner_groups: Vec<String>,
 }
 
-/// Admin check shared by the default-band surface (same custody rule as
-/// the adopt handler: platform-admin only).
-fn require_platform_admin(user: &crate::auth::AuthenticatedUser) -> crate::error::Result<()> {
+/// THE PLATFORM-ADMIN READ (one home — the default-band custody gate and
+/// the declared-deleter admission read the SAME claim, never two copies):
+/// the token's `role` claim (string or array, verbatim from the userinfo
+/// merge) equals `admin`. Pure — the gates over it stay testable.
+pub(crate) fn is_platform_admin(user: &crate::auth::AuthenticatedUser) -> bool {
     let claims = crate::handlers::assets::extract_claims(user);
-    let is_platform_admin = claims
+    claims
         .extra
         .get("role")
         .map(|r| match r {
@@ -388,8 +393,13 @@ fn require_platform_admin(user: &crate::auth::AuthenticatedUser) -> crate::error
             }
             _ => false,
         })
-        .unwrap_or(false);
-    if !is_platform_admin {
+        .unwrap_or(false)
+}
+
+/// Admin check shared by the default-band surface (same custody rule as
+/// the adopt handler: platform-admin only).
+fn require_platform_admin(user: &crate::auth::AuthenticatedUser) -> crate::error::Result<()> {
+    if !is_platform_admin(user) {
         return Err(crate::error::ApiError::Forbidden(
             "Access denied: the workspace default band is platform-admin only (ca989667 guard 3)"
                 .to_string(),
@@ -639,14 +649,60 @@ mod provision_gate_tests {
     }
 
     #[test]
-    fn an_empty_deleter_declaration_refuses_every_caller() {
+    fn an_empty_deleter_declaration_refuses_every_non_admin_caller() {
         // Fail-closed by construction: no declared principal, no admission —
-        // the honest deleter included.
+        // the honest deleter included. (The platform-admin arm is the one
+        // path that stands beside the list — its own pin below.)
         assert!(
             require_declared_deleter(&user("thq-svc"), &subs(&[])).is_err(),
-            "an empty declaration admits nobody"
+            "an empty declaration admits nobody but an admin"
         );
         assert!(require_declared_deleter(&user("dev-user-id"), &subs(&[])).is_err());
+    }
+
+    /// RULING BN (B) → (α)·1 (ADD616/ADD617; pdt v0.3.103): the PLATFORM-
+    /// ADMIN path stands BESIDE the list — an admin is admitted undeclared
+    /// (both claim forms), and the sibling custody gate reads the SAME
+    /// predicate (one home for the role read). A non-admin stays refused.
+    #[test]
+    fn the_platform_admin_path_stands_beside_the_list() {
+        fn admin_user(role: serde_json::Value) -> crate::auth::AuthenticatedUser {
+            let mut extra = std::collections::HashMap::new();
+            extra.insert("role".to_string(), role);
+            crate::auth::AuthenticatedUser {
+                user_id: "some-admin".to_string(),
+                username: None,
+                email: None,
+                claims_extra: Some(extra),
+            }
+        }
+        assert!(
+            require_declared_deleter(
+                &admin_user(serde_json::Value::String("admin".into())),
+                &subs(&["thq-svc"])
+            )
+            .is_ok(),
+            "an admin is admitted undeclared (the string claim)"
+        );
+        assert!(
+            require_declared_deleter(
+                &admin_user(serde_json::json!(["member", "admin"])),
+                &subs(&[])
+            )
+            .is_ok(),
+            "an admin is admitted under an EMPTY declaration (the array claim)"
+        );
+        assert!(
+            require_declared_deleter(&admin_user(serde_json::json!("user")), &subs(&[])).is_err(),
+            "a non-admin role is not the admin path"
+        );
+        // One home: the sibling custody gate reads the same predicate.
+        assert!(require_platform_admin(&admin_user(serde_json::json!("admin"))).is_ok());
+        assert!(require_platform_admin(&admin_user(serde_json::json!("viewer"))).is_err());
+        assert!(
+            require_platform_admin(&user("dev-user-id")).is_err(),
+            "no claims = least privilege (viewer)"
+        );
     }
 
     #[test]

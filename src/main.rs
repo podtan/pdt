@@ -196,7 +196,7 @@ async fn main() -> anyhow::Result<()> {
     );
     tracing::info!(
         count = config.instance_deleters().len(),
-        "Instance deleters declared (PDT_INSTANCE_DELETERS; 0 = the delete gate refuses every caller)"
+        "Instance deleters declared (PDT_INSTANCE_DELETERS; 0 = the delete gate refuses every non-admin caller)"
     );
     match config.staleness_statement_budget() {
         Some(budget) => tracing::info!(
