@@ -533,3 +533,72 @@ impl IntoResponse for ApiError {
 
 /// Result type alias for API operations
 pub type Result<T> = std::result::Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// pdt v0.3.106 — THE STRING TIER's WIRING (the CPO's ADD622 blind spot
+    /// (1), at his seat: the busy branch in the `ApiError::GenericDatabase`
+    /// arm removed → the full suite stayed 503/0/1). The unit pin on the
+    /// PREDICATE covers the MATCH (`tenant::tests::the_busy_predicate_…`);
+    /// nothing covered the ARM that serves reconcile_search_index (×7 sites)
+    /// · get_by_id · get_by_id_prefix. THE PIN drives the arm itself — no
+    /// held lock, no router: a busy sqlx Display through the arm answers
+    /// the SAME contract body the lazy-open face does (503 + the one code +
+    /// retryable + Retry-After: 1); a constraint message (code 19) through
+    /// the SAME arm stays the 500 envelope (the class NOT widened).
+    #[tokio::test]
+    async fn the_generic_database_arm_wires_the_busy_class_to_the_one_code() {
+        let busy = ApiError::GenericDatabase(
+            "error returned from database: (code: 5) database is locked".to_string(),
+        );
+        let response = busy.into_response();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the string tier's busy answers 503, never 500"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "Retry-After times the client's bounded retry"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["error"], "tenant_store_busy", "{body}");
+        assert_eq!(body["retryable"], serde_json::Value::Bool(true), "{body}");
+        assert!(
+            body["request_id"].as_str().is_some_and(|s| !s.is_empty()),
+            "{body}"
+        );
+        assert!(
+            body.get("instance").is_none(),
+            "the statement-level face omits the field it does not know: {body}"
+        );
+
+        let constraint = ApiError::GenericDatabase(
+            "error returned from database: (code: 19) FOREIGN KEY constraint failed".to_string(),
+        );
+        let response = constraint.into_response();
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the constraint class is NOT widened — it stays the 500"
+        );
+        assert!(
+            response.headers().get(header::RETRY_AFTER).is_none(),
+            "no Retry-After on a non-retryable 500"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["code"], "DATABASE_ERROR", "{body}");
+    }
+}

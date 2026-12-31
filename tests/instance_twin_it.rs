@@ -60,7 +60,7 @@ use tower::ServiceExt;
 #[path = "common/log_capture.rs"]
 mod log_capture;
 
-use log_capture::{capture_logs, captured_text};
+use log_capture::sampled;
 
 /// A unique scratch instances-dir under the OS temp root — removed at the
 /// end of each test (no stray state, ever; the 0182ee44 teardown law).
@@ -348,11 +348,19 @@ async fn leg_2_3_a_fresh_process_refuses_a_twin_on_the_read_plane() {
     // A-log): the refusal's callsite registered by a first read (a refusal
     // serves nothing and writes nothing), THEN the capture + rebuild.
     let _ = call(&fresh, "GET", "/api/assets?limit=1", Some(c)).await;
-    let (_guard, buffer) = capture_logs();
-    tracing::callsite::rebuild_interest_cache();
-    let (s, j, b) = call(&fresh, "GET", "/api/assets?limit=1", Some(c)).await;
-    let log = captured_text(&buffer);
-    drop(_guard);
+    // pdt v0.3.106 — THE RE-SAMPLE FORM (the CPO's ADD622 datum; see
+    // tests/common/log_capture.rs — the per-callsite GLOBAL Interest can be
+    // re-cached `never` after the rebuild by a parallel no-op thread).
+    let (log, _sample, out) = sampled(
+        || {
+            let fresh = fresh.clone();
+            let c = c.to_string();
+            async move { call(&fresh, "GET", "/api/assets?limit=1", Some(&c)).await }
+        },
+        "refusing to pick (ccbced13)",
+    )
+    .await;
+    let (s, j, b) = out.expect("the sample ran");
     // Read the LINE (the level column and the target sit on opposite sides
     // of the span context), never a contiguous string.
     let census = log

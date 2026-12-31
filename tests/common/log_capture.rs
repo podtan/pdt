@@ -51,3 +51,55 @@ pub fn capture_logs() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>
 pub fn captured_text(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&buffer.lock().expect("log buffer lock")).into_owned()
 }
+
+/// pdt v0.3.106 — THE RE-SAMPLE FORM (the CPO's ADD622 flaky-pin datum:
+/// `leg_a_log…` read an EMPTY capture 2 of 9 full-suite runs at his seat —
+/// green binary-alone; THE MECHANISM READ AT SOURCE in the LOCKED
+/// tracing-core 0.1.36): a callsite's Interest is a GLOBAL per-callsite
+/// cache; `rebuild_interest_cache()` re-evaluates every registered callsite
+/// against the CURRENT THREAD's default (`Rebuilder::JustOne` →
+/// `dispatcher::get_default(f)`), and a parallel no-op thread's FIRST hit of
+/// the same callsite inside the rebuild→request window registers it against
+/// ITS no-op default — `Interest::never` — and the macro short-circuits
+/// before the capture dispatcher sees the line the service DID emit. The
+/// warm-up (L152) narrows the window (the callsite is usually registered
+/// before the rebuild); it cannot close it. THE CURE: a BOUNDED RE-SAMPLE —
+/// re-install the capture (which re-rebuilds against the capture thread's
+/// default) and re-issue the request; by the second sample the callsite is
+/// REGISTERED and the last rebuild is the capture's, so the line is seen.
+/// THE LIMITS, NAMED: the re-sample is the INSTRUMENT's, never the
+/// verdict's — a mutation that removes the line or moves its level fails
+/// EVERY sample (the pin's own assertion runs on the returned text), and an
+/// empty capture after the bound is returned as the empty text the pin
+/// reports — never a silent pass.
+pub const SAMPLES: usize = 3;
+
+/// Run `request` under a fresh capture until `needle` is in the captured
+/// text (bounded by SAMPLES); returns (the captured text, the sample that
+/// carried it, the request's own output). Every re-install re-runs
+/// `rebuild_interest_cache` (inside `capture_logs`) against THIS thread's
+/// default.
+pub async fn sampled<T, F, Fut>(mut request: F, needle: &str) -> (String, usize, Option<T>)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let mut out = None;
+    for sample in 1..=SAMPLES {
+        let (_guard, buffer) = capture_logs();
+        tracing::callsite::rebuild_interest_cache();
+        out = Some(request().await);
+        let log = captured_text(&buffer);
+        drop(_guard);
+        if log.lines().any(|l| l.contains(needle)) {
+            if sample > 1 {
+                eprintln!(
+                    "OBSERVED capture re-sampled on sample {sample}/{SAMPLES} — the interest-cache race (ADD622); an instrument re-sample, never a verdict change"
+                );
+            }
+            return (log, sample, out);
+        }
+        eprintln!("OBSERVED empty capture on sample {sample}/{SAMPLES} — the instrument's race (ADD622); re-installing the capture");
+    }
+    (String::new(), SAMPLES, out)
+}

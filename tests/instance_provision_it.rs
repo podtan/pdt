@@ -48,7 +48,7 @@ use tower::ServiceExt;
 #[path = "common/log_capture.rs"]
 mod log_capture;
 
-use log_capture::{capture_logs, captured_text};
+use log_capture::sampled;
 
 /// A unique scratch instances-dir under the OS temp root — removed at the
 /// end of each test (no stray state, ever; the 0182ee44 teardown law).
@@ -206,12 +206,22 @@ async fn leg_a_log_the_client_400_logs_at_warn_never_at_error() {
     // nothing), THEN install the capture + rebuild.
     let (warm_status, _) = provision(&app, "00000000-0000-0000-0000-000000000000").await;
     assert_eq!(warm_status, StatusCode::BAD_REQUEST);
-    let (_guard, buffer) = capture_logs();
-    tracing::callsite::rebuild_interest_cache();
-    let (status, body) = provision(&app, "00000000-0000-0000-0000-000000000000").await;
+    // pdt v0.3.106 — THE RE-SAMPLE FORM (the CPO's ADD622 datum: this leg
+    // read an EMPTY capture 2 of 9 full-suite runs at his seat; the
+    // mechanism — a per-callsite GLOBAL Interest re-cached `never` by a
+    // parallel no-op thread's first hit AFTER the rebuild — is read at
+    // source in `tests/common/log_capture.rs`). The warm-up above stays
+    // (L152 — it narrows the window); the bounded re-sample closes it.
+    let (log, _sample, out) = sampled(
+        || {
+            let app = app.clone();
+            async move { provision(&app, "00000000-0000-0000-0000-000000000000").await }
+        },
+        "Provision refused (400)",
+    )
+    .await;
+    let (status, body) = out.expect("the sample ran");
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let log = captured_text(&buffer);
-    drop(_guard);
 
     // The level column and the target sit on OPPOSITE sides of the span
     // context (`… WARN request{…}: pdt::handlers::instances: …`) — read the

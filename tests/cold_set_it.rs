@@ -53,6 +53,11 @@ use pep::oidc_resource_server::ResourceServerClient;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use tower::ServiceExt;
 
+#[path = "common/log_capture.rs"]
+mod log_capture;
+
+use log_capture::sampled;
+
 const SUB: &str = "11111111-2222-3333-4444-555555555555";
 
 /// A unique scratch instances-dir under the OS temp root — removed at the
@@ -369,7 +374,22 @@ async fn a_behind_store_under_a_held_write_lock_answers_503_retryable_then_200()
     );
     let held = hold_write_lock(&leaf_db).await;
 
-    let (status, retry_after, body, elapsed) = roles_get(&app, &leaf_id).await;
+    // pdt v0.3.106 — THE RE-SAMPLE FORM + THE RULED WARN-CENSUS MEMBER's PIN
+    // (the CPO's ADD622 blind spot (2): `warn!` → `error!` on this face read
+    // 503/0/1 — the level had no pin on either busy face). The capture
+    // precedes the FIRST hit of this callsite (only this leg reaches the
+    // lazy-open busy arm), so the registration lands against the capture;
+    // the bounded re-sample covers the residual (log_capture.rs).
+    let (log, _sample, out) = sampled(
+        || {
+            let app = app.clone();
+            let leaf = leaf_id.clone();
+            async move { roles_get(&app, &leaf).await }
+        },
+        "tenant store busy — the lazy open waited out",
+    )
+    .await;
+    let (status, retry_after, body, elapsed) = out.expect("the sample ran");
     assert_eq!(
         status,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -379,6 +399,20 @@ async fn a_behind_store_under_a_held_write_lock_answers_503_retryable_then_200()
     assert_eq!(body["retryable"], serde_json::Value::Bool(true), "{body}");
     assert_eq!(body["instance"].as_str(), Some(leaf_id.as_str()), "{body}");
     assert!(body["request_id"].as_str().is_some_and(|s| !s.is_empty()));
+    let census = log
+        .lines()
+        .find(|l| l.contains("tenant store busy — the lazy open waited out"))
+        .unwrap_or_else(|| panic!("the lazy-open busy census line is captured: {log}"));
+    assert!(
+        census.contains(" WARN ") && census.contains("pdt::error"),
+        "the ruled WARN-census member: the lazy-open busy is a WARN of the error module: {census}"
+    );
+    assert!(
+        !log.lines()
+            .any(|l| l.contains("ERROR") && l.contains("pdt::error")),
+        "a designed retryable answer is never logged at ERROR: {log}"
+    );
+    eprintln!("OBSERVED lazy-open busy-at-WARN: {census}");
     assert_eq!(
         retry_after.as_deref(),
         Some("1"),
@@ -431,7 +465,19 @@ async fn a_write_under_a_held_write_lock_answers_503_tenant_store_busy_then_succ
     let leaf_db = temp.join(&ws_id).join(&leaf_id).join("pdt.db");
     let held = hold_write_lock(&leaf_db).await;
 
-    let (status, retry_after, body, elapsed) = assets_post(&app, &leaf_id, "busy write pin").await;
+    // pdt v0.3.106 — THE RULED WARN-CENSUS MEMBER's PIN on the write-time
+    // face (the CPO's ADD622 blind spot (2); the capture precedes the first
+    // hit of the Sqlx arm's callsite — only this leg reaches it).
+    let (log, _sample, out) = sampled(
+        || {
+            let app = app.clone();
+            let leaf = leaf_id.clone();
+            async move { assets_post(&app, &leaf, "busy write pin").await }
+        },
+        "the write-time face",
+    )
+    .await;
+    let (status, retry_after, body, elapsed) = out.expect("the sample ran");
     assert_eq!(
         status,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -452,7 +498,20 @@ async fn a_write_under_a_held_write_lock_answers_503_tenant_store_busy_then_succ
         elapsed >= Duration::from_millis(4_500),
         "the failure is the busy_timeout waited out at the statement ({elapsed:?})"
     );
-    eprintln!("OBSERVED write-time face: 503 tenant_store_busy retryable + Retry-After 1 after {elapsed:?}");
+    let census = log
+        .lines()
+        .find(|l| l.contains("the write-time face"))
+        .unwrap_or_else(|| panic!("the write-time busy census line is captured: {log}"));
+    assert!(
+        census.contains(" WARN ") && census.contains("pdt::error"),
+        "the ruled WARN-census member: the write-time busy is a WARN of the error module: {census}"
+    );
+    assert!(
+        !log.lines()
+            .any(|l| l.contains("ERROR") && l.contains("pdt::error")),
+        "a designed retryable answer is never logged at ERROR: {log}"
+    );
+    eprintln!("OBSERVED write-time face: 503 tenant_store_busy retryable + Retry-After 1 after {elapsed:?}; the WARN census: {census}");
 
     held.rollback().await.expect("release");
 
