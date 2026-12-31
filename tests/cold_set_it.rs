@@ -269,6 +269,47 @@ async fn roles_get(
     (status, retry_after, json, t0.elapsed())
 }
 
+/// POST /api/assets with X-Instance-Id — a WRITE on the request's own store
+/// (pdt v0.3.105, RULING ADD619 arm (A)): the lazy open is read-only and
+/// succeeds under a held lock; the INSERT is the statement that waits the
+/// pool's busy_timeout and fails BUSY. Returns (status, Retry-After, body,
+/// elapsed).
+async fn assets_post(
+    app: &axum::Router,
+    instance: &str,
+    title: &str,
+) -> (StatusCode, Option<String>, serde_json::Value, Duration) {
+    let payload = serde_json::json!({
+        "title": title,
+        "tags": [{"category": "type", "value": "test"}],
+    });
+    let t0 = Instant::now();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/assets")
+                .header("X-Instance-Id", instance)
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, retry_after, json, t0.elapsed())
+}
+
 // ───────────────────────── the pins ─────────────────────────
 
 /// (1) THE STRONG FORM — THE READ-GATE. The request's own store is
@@ -363,6 +404,77 @@ async fn a_behind_store_under_a_held_write_lock_answers_503_retryable_then_200()
         "the retry's open replayed the behind store to current"
     );
     eprintln!("OBSERVED own-store face: 200 in {elapsed:?} after the release; 006 restored");
+}
+
+/// (4) THE WRITE-TIME FACE (RULING ADD619 arm (A) — THE ONE-CODE RULING,
+/// pdt v0.3.105). The request's own store is schema-CURRENT and opens
+/// freely; an external writer holds its write lock across the request and
+/// the request WRITES: the statement waits the pool's busy_timeout (5 s)
+/// and fails BUSY at the statement level — the FTS-rebuild contention's
+/// exact shape (two POST /api/assets at every .100 boot answered a bare
+/// 500 DATABASE_ERROR; the consumer's BB letter reads a 500 as
+/// fail-closed — the wire spoke the wrong word for a retryable condition).
+/// THE CURE: the Sqlx arm maps the busy class to the SAME code the
+/// lazy-open face answers — 503 {tenant_store_busy, retryable:true} +
+/// Retry-After: 1 — never 500; the WARN line is the operator's census.
+/// THE MUTATION (L148, read per tier): the arm's busy check removed → 500
+/// again — this leg ALONE red while the unit pins stay green (the
+/// predicate intact: the WIRING is the wire tier's line alone).
+#[tokio::test]
+async fn a_write_under_a_held_write_lock_answers_503_tenant_store_busy_then_succeeds() {
+    let temp = ScratchDir::new("write");
+    let global = global_services().await;
+    let pool = TenantPoolManager::new(global.clone(), temp.to_path_buf(), vec![]);
+    let (ws_id, leaf_id) = provision_tree(&pool, &global).await;
+    let app = build_router(pool, dev_auth(), None);
+
+    let leaf_db = temp.join(&ws_id).join(&leaf_id).join("pdt.db");
+    let held = hold_write_lock(&leaf_db).await;
+
+    let (status, retry_after, body, elapsed) = assets_post(&app, &leaf_id, "busy write pin").await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the write-time busy class answers 503, never 500: {body}"
+    );
+    assert_eq!(body["error"].as_str(), Some("tenant_store_busy"), "{body}");
+    assert_eq!(body["retryable"], serde_json::Value::Bool(true), "{body}");
+    assert!(
+        body["request_id"].as_str().is_some_and(|s| !s.is_empty()),
+        "{body}"
+    );
+    assert_eq!(
+        retry_after.as_deref(),
+        Some("1"),
+        "Retry-After times the client's bounded retry"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(4_500),
+        "the failure is the busy_timeout waited out at the statement ({elapsed:?})"
+    );
+    eprintln!("OBSERVED write-time face: 503 tenant_store_busy retryable + Retry-After 1 after {elapsed:?}");
+
+    held.rollback().await.expect("release");
+
+    let (status, retry_after, body, elapsed) = assets_post(&app, &leaf_id, "busy write pin").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the client's bounded retry succeeds after the release: {body}"
+    );
+    assert!(retry_after.is_none(), "no Retry-After on a served answer");
+    assert!(
+        body["_id"].as_str().is_some_and(|s| !s.is_empty()),
+        "the asset was created: {body}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(2_500),
+        "the retry did not wait a busy_timeout ({elapsed:?})"
+    );
+    eprintln!(
+        "OBSERVED write-time face: 200 {} after the release in {elapsed:?}",
+        body["_id"].as_str().unwrap_or("?")
+    );
 }
 
 /// (ADD603) THE ANCESTOR-UNOPENABLE FACE. The request's own store is

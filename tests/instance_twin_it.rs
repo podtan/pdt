@@ -57,6 +57,11 @@ use pep::oidc_resource_server::ResourceServerClient;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tower::ServiceExt;
 
+#[path = "common/log_capture.rs"]
+mod log_capture;
+
+use log_capture::{capture_logs, captured_text};
+
 /// A unique scratch instances-dir under the OS temp root — removed at the
 /// end of each test (no stray state, ever; the 0182ee44 teardown law).
 struct ScratchDir(std::path::PathBuf);
@@ -334,7 +339,36 @@ async fn leg_2_3_a_fresh_process_refuses_a_twin_on_the_read_plane() {
 
     // A FRESH process's worth of cache over the same tree — the restart.
     let fresh = build_router(fresh_manager(&temp, global.clone()), dev_auth(), None);
+    // pdt v0.3.105 — the WARN-vs-ERROR call's second member (rahnama s309's
+    // queue): the refusal's own census line in the tenant layer is a WARN
+    // (a DESIGNED refusal per request); the trace layer's line for the 500
+    // is the residual named in the CHANGELOG. The mutation: the level pinned
+    // back to `error!` → this leg ALONE red.
+    // WARM-UP (the #698 scar's race form — see instance_provision_it leg
+    // A-log): the refusal's callsite registered by a first read (a refusal
+    // serves nothing and writes nothing), THEN the capture + rebuild.
+    let _ = call(&fresh, "GET", "/api/assets?limit=1", Some(c)).await;
+    let (_guard, buffer) = capture_logs();
+    tracing::callsite::rebuild_interest_cache();
     let (s, j, b) = call(&fresh, "GET", "/api/assets?limit=1", Some(c)).await;
+    let log = captured_text(&buffer);
+    drop(_guard);
+    // Read the LINE (the level column and the target sit on opposite sides
+    // of the span context), never a contiguous string.
+    let census = log
+        .lines()
+        .find(|l| l.contains("refusing to pick (ccbced13)"))
+        .unwrap_or_else(|| panic!("the refusal's census line is captured: {log}"));
+    assert!(
+        census.contains(" WARN ") && census.contains("pdt::tenant"),
+        "the ambiguity refusal's census line is a WARN of the tenant layer: {census}"
+    );
+    assert!(
+        !log.lines()
+            .any(|l| l.contains("ERROR") && l.contains("pdt::tenant")),
+        "the tenant layer never logs the designed refusal at ERROR: {log}"
+    );
+    eprintln!("OBSERVED refusal-at-WARN: {census}");
     assert_eq!(
         s,
         StatusCode::INTERNAL_SERVER_ERROR,

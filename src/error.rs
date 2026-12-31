@@ -151,7 +151,9 @@ pub enum ApiError {
     /// contract body naming every position: a server whose tree is
     /// inconsistent is an unexpected condition, not a transient one —
     /// `retryable:false`; the disposition is the operator's, by hand. The
-    /// tenant layer's ERROR line is the census (this IS a defect).
+    /// tenant layer's WARN line is the census (the refusal is designed; the
+    /// tree's inconsistency is the defect it names — v0.3.105: WARN, not
+    /// ERROR, so a per-request refusal does not pollute the `-p err` census).
     #[error("Instance store ambiguous: {instance_id} at {paths:?}")]
     InstanceStoreAmbiguous {
         instance_id: String,
@@ -190,6 +192,30 @@ pub struct ErrorResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
     pub request_id: String,
+}
+
+/// THE ONE-CODE RULING's response (pdt v0.3.105, RULING ADD619): every face
+/// of the busy class answers the SAME contract body — 503 + `retryable:true`
+/// by the FIELD and by the STATUS + Retry-After: 1, so a client's one
+/// bounded retry is timed by the server, never guessed. The lazy-open face
+/// names the instance it could not open; the statement-level face has no
+/// instance to name (the handler's error carries none) and omits the field
+/// — never a guess.
+fn tenant_store_busy_response(request_id: &str, instance: Option<&str>) -> Response {
+    let mut body = serde_json::json!({
+        "error": "tenant_store_busy",
+        "retryable": true,
+    });
+    if let Some(instance) = instance {
+        body["instance"] = serde_json::Value::String(instance.to_string());
+    }
+    body["request_id"] = serde_json::Value::String(request_id.to_string());
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        Json(body),
+    )
+        .into_response()
 }
 
 impl IntoResponse for ApiError {
@@ -244,6 +270,22 @@ impl IntoResponse for ApiError {
             }
             ApiError::Validation(msg) => (StatusCode::BAD_REQUEST, "VALIDATION_ERROR", msg.clone()),
             ApiError::GenericDatabase(msg) => {
+                // RULING ADD619 arm (A), pdt v0.3.105 — THE ONE-CODE RULING's
+                // write-time face: a statement-level SQLITE_BUSY (the FTS
+                // rebuild holding the store's write lock past the
+                // busy_timeout) is RETRYABLE by construction and answers the
+                // SAME code the lazy-open face does — never the 500 that read
+                // "I broke" to a consumer whose letter treats 500 as
+                // fail-closed. The WARN (not ERROR) is the operator's census
+                // line; the message is read by the SAME primary-code test as
+                // the typed tier (the repository sites carry a sqlx Display).
+                if crate::tenant::generic_database_is_busy(msg) {
+                    tracing::warn!(
+                        detail = %msg,
+                        "tenant store busy — a statement waited out the busy_timeout (503 retryable; the write-time face)"
+                    );
+                    return tenant_store_busy_response(&request_id, None);
+                }
                 tracing::error!("Database error: {}", msg);
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -252,6 +294,18 @@ impl IntoResponse for ApiError {
                 )
             }
             ApiError::Sqlx(e) => {
+                // RULING ADD619 arm (A), pdt v0.3.105 — the typed tier of the
+                // write-time busy face (the GenericDatabase arm's twin): the
+                // predicate is ONE definition with the lazy-open face's; the
+                // constraint class (19 · 1555 · 2067) is NOT widened — it
+                // stays the 500 below, `retryable:false` by construction.
+                if crate::tenant::is_sqlx_busy(e) {
+                    tracing::warn!(
+                        detail = %e,
+                        "tenant store busy — a statement waited out the busy_timeout (503 retryable; the write-time face)"
+                    );
+                    return tenant_store_busy_response(&request_id, None);
+                }
                 tracing::error!("SQLx error: {}", e);
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -338,17 +392,7 @@ impl IntoResponse for ApiError {
                     detail,
                     "tenant store busy — the lazy open waited out the busy_timeout (503 retryable)"
                 );
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    [(header::RETRY_AFTER, "1")],
-                    Json(serde_json::json!({
-                        "error": "tenant_store_busy",
-                        "retryable": true,
-                        "instance": instance,
-                        "request_id": request_id,
-                    })),
-                )
-                    .into_response();
+                return tenant_store_busy_response(&request_id, Some(instance));
             }
             ApiError::AncestorStoreUnopenable { ancestor } => {
                 // THE ANCESTOR-UNOPENABLE FACE (ADD603): the decision is NOT

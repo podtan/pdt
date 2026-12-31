@@ -45,6 +45,11 @@ use pep::oidc_resource_server::ResourceServerClient;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tower::ServiceExt;
 
+#[path = "common/log_capture.rs"]
+mod log_capture;
+
+use log_capture::{capture_logs, captured_text};
+
 /// A unique scratch instances-dir under the OS temp root — removed at the
 /// end of each test (no stray state, ever; the 0182ee44 teardown law).
 struct ScratchDir(std::path::PathBuf);
@@ -180,6 +185,51 @@ async fn leg_a_the_nil_uuid_is_refused_and_creates_nothing() {
         0,
         "nothing is created on disk for a refused id"
     );
+}
+
+/// LEG A-log — THE CLIENT's 400 IS A WARN, NEVER AN ERROR (pdt v0.3.105:
+/// the WARN-vs-ERROR call's first member — rahnama s309's queue; the #692
+/// call). The provision route's 400 class (the nil — the CLIENT's input) is
+/// the document's answer by construction: the handler's census line reads
+/// WARN; no ERROR line is written for it (the 500 class keeps ERROR). The
+/// mutation: the level pinned back to `error!` → this leg ALONE red.
+#[tokio::test]
+async fn leg_a_log_the_client_400_logs_at_warn_never_at_error() {
+    let temp = ScratchDir::new("nillog");
+    let pool = TenantPoolManager::new(global_services().await, temp.to_path_buf(), vec![])
+        .with_instance_provisioners(vec!["dev-user-id".to_string()]);
+    let app = build_router(pool, dev_auth(), None);
+
+    // WARM-UP (the #698 scar's race form): a callsite FIRST hit on a
+    // parallel no-op thread AFTER the rebuild registers `Interest::never`
+    // and the capture reads empty — register it HERE first (a refusal writes
+    // nothing), THEN install the capture + rebuild.
+    let (warm_status, _) = provision(&app, "00000000-0000-0000-0000-000000000000").await;
+    assert_eq!(warm_status, StatusCode::BAD_REQUEST);
+    let (_guard, buffer) = capture_logs();
+    tracing::callsite::rebuild_interest_cache();
+    let (status, body) = provision(&app, "00000000-0000-0000-0000-000000000000").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let log = captured_text(&buffer);
+    drop(_guard);
+
+    // The level column and the target sit on OPPOSITE sides of the span
+    // context (`… WARN request{…}: pdt::handlers::instances: …`) — read the
+    // LINE, never a contiguous string.
+    let census = log
+        .lines()
+        .find(|l| l.contains("Provision refused (400)"))
+        .unwrap_or_else(|| panic!("the 400's census line is captured: {log}"));
+    assert!(
+        census.contains(" WARN ") && census.contains("pdt::handlers::instances"),
+        "the 400's census line is a WARN of the handler: {census}"
+    );
+    assert!(
+        !log.lines()
+            .any(|l| l.contains("ERROR") && l.contains("pdt::handlers::instances")),
+        "a client's invalid input is never logged at ERROR: {log}"
+    );
+    eprintln!("OBSERVED 400-at-WARN: {census}");
 }
 
 /// LEG B — THE SPELLING IS A TRANSPORT DETAIL, THE CANONICAL FORM IS THE

@@ -36,7 +36,7 @@ use axum::http::request::Parts;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::models::WorkspaceDefaultBand;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 /// THE WAL RETENTION BOUND (pdt v0.3.93 — nghr 59dff093's capacity half,
 /// datum (3); the PM's ruling (vi) ADD604: its own patch-class tag).
@@ -318,27 +318,58 @@ pub fn spawn_fts_rebuild(pool: sqlx::SqlitePool, instance_id: &str) {
     });
 }
 
+/// THE BUSY TEST on a SQLite result code's PRIMARY byte — ONE definition for
+/// every tier (pdt v0.3.105, RULING ADD619 arm (A)): sqlx carries the
+/// EXTENDED code, so the low byte is the test — BUSY (5) · BUSY_SNAPSHOT
+/// (517) · BUSY_RECOVERY (261) · BUSY_TIMEOUT (773) share the primary code
+/// and the same retryable meaning: a writer held the store past the
+/// busy_timeout. The constraint class (19 · 1555 · 2067) is NOT widened —
+/// `retryable:false` by construction.
+pub const fn is_busy_code(code: i32) -> bool {
+    code & 0xff == 5
+}
+
+/// The busy test on a sqlx error — the TYPED tier (the `ApiError::Sqlx`
+/// arm reads it; the anyhow form below walks the same predicate).
+pub fn is_sqlx_busy(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db) => db
+            .code()
+            .as_deref()
+            .and_then(|c| c.parse::<i32>().ok())
+            .is_some_and(is_busy_code),
+        _ => false,
+    }
+}
+
+/// The busy test on a `GenericDatabase` message — the STRING tier: the
+/// repository's `map_err(|e| ApiError::GenericDatabase(e.to_string()))`
+/// sites carry a sqlx error's Display (`error returned from database:
+/// (code: 5) database is locked`), so the SAME code test reads the one
+/// `(code: N)` group. A message with no such group is never busy (an
+/// honest false, never a guess).
+pub fn generic_database_is_busy(msg: &str) -> bool {
+    msg.rmatch_indices("(code: ")
+        .next()
+        .and_then(|(at, _)| msg[at + "(code: ".len()..].split(')').next())
+        .and_then(|digits| digits.trim().parse::<i32>().ok())
+        .is_some_and(is_busy_code)
+}
+
 /// THE BUSY CLASS in an anyhow chain (pdt v0.3.94 — design 07d0724d piece
 /// (3)): a sqlx database error whose SQLite PRIMARY result code is
-/// SQLITE_BUSY (5). sqlx carries the EXTENDED code, so the low byte is
-/// the test — BUSY (5) · BUSY_SNAPSHOT (517) · BUSY_RECOVERY (261) ·
-/// BUSY_TIMEOUT (773) share the primary code and the same retryable
-/// meaning: a writer held the store past the busy_timeout. The
+/// SQLITE_BUSY (5) — the predicate above, applied to every cause. The
 /// tenant-resolution arm splits on this — busy → 503 retryable (the
 /// cold-start class's own-store face); every other resolution error stays
 /// 500. The chain is walked because the sqlx error sits under the
 /// context layers (`Failed to run SQLite migration 002_groups: … (code: 5)
 /// database is locked`).
 pub fn is_sqlite_busy(err: &anyhow::Error) -> bool {
-    err.chain()
-        .any(|cause| match cause.downcast_ref::<sqlx::Error>() {
-            Some(sqlx::Error::Database(db)) => db
-                .code()
-                .as_deref()
-                .and_then(|c| c.parse::<i32>().ok())
-                .is_some_and(|code| code & 0xff == 5),
-            _ => false,
-        })
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .is_some_and(is_sqlx_busy)
+    })
 }
 
 use crate::repository::{
@@ -790,7 +821,12 @@ impl TenantPoolManager {
                 instance_id.to_string(),
             ))),
             many => {
-                error!(
+                // A DESIGNED refusal (the tree is inconsistent — this WARN names
+                // it for the census) at WARN, not ERROR: the trace layer's own
+                // line already carries the 500, and the per-request ERROR pair
+                // polluted the operator's `-p err` census (rahnama s309's queue,
+                // ridden at v0.3.105 — the WARN-vs-ERROR call).
+                warn!(
                     "Instance {} resolves to {} stores — refusing to pick (ccbced13): {:?}",
                     instance_id,
                     many.len(),
@@ -997,7 +1033,7 @@ impl TenantPoolManager {
             // Already twinned — never "already provisioned" about an
             // ambiguous id, never a third store.
             many => {
-                error!(
+                warn!(
                     "Instance {} resolves to {} stores — refusing to provision (ccbced13): {:?}",
                     instance_id,
                     many.len(),
@@ -1172,7 +1208,7 @@ impl TenantPoolManager {
             [only] => only.clone(),
             many => {
                 let paths: Vec<String> = many.iter().map(|p| p.display().to_string()).collect();
-                error!(
+                warn!(
                     "Instance {} resolves to {} positions — refusing to delete (ccbced13): {:?}",
                     instance_id,
                     paths.len(),
@@ -1390,6 +1426,51 @@ pub struct StoreSizeRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RULING ADD619 arm (A), pdt v0.3.105 — THE BUSY PREDICATE IN BOTH
+    /// TIERS (L148: the unit tier owns the pure match; the wire tier owns
+    /// the wiring — `tests/cold_set_it.rs` leg 4). The primary-code test
+    /// reads every BUSY face (5 · 517 · 261 · 773) and NO constraint face
+    /// (19 · 1555 · 2067 — `retryable:false` by construction, never
+    /// widened) nor any other class; the string tier (the GenericDatabase
+    /// sites carry a sqlx Display) reads the SAME code through its one
+    /// `(code: N)` group and answers an honest false where there is none.
+    #[test]
+    fn the_busy_predicate_reads_the_primary_code_in_both_tiers() {
+        for busy in [5, 517, 261, 773] {
+            assert!(is_busy_code(busy), "{busy} is a BUSY face");
+        }
+        for not_busy in [0, 1, 8, 11, 14, 19, 1811, 1555, 2067] {
+            assert!(!is_busy_code(not_busy), "{not_busy} is not the busy class");
+        }
+        for busy in [
+            "error returned from database: (code: 5) database is locked",
+            "error returned from database: (code: 517) database is locked",
+            "error returned from database: (code: 773) database is locked",
+            "Failed to run SQLite migration 002_groups: error returned from database: (code: 5) database is locked",
+        ] {
+            assert!(generic_database_is_busy(busy), "{busy}");
+        }
+        for not_busy in [
+            "error returned from database: (code: 19) constraint failed",
+            "error returned from database: (code: 1555) UNIQUE constraint failed: assets.id",
+            "error returned from database: (code: 2067) UNIQUE constraint failed",
+            "error returned from database: (code: 1) SQL logic error",
+            "pool timed out while waiting for an open connection",
+            "",
+        ] {
+            assert!(!generic_database_is_busy(not_busy), "{not_busy}");
+        }
+        // The typed tier on a NON-database sqlx error is never busy — the
+        // constraint class stays 500 through the same arm.
+        assert!(
+            !is_sqlx_busy(&sqlx::Error::PoolClosed),
+            "PoolClosed is not the busy class"
+        );
+        assert!(!is_sqlite_busy(&anyhow::Error::new(
+            sqlx::Error::PoolClosed
+        )));
+    }
 
     #[test]
     fn validate_uuid_rejects_traversal() {

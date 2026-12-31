@@ -144,7 +144,20 @@ pub async fn provision_instance(
             } else {
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR
             };
-            tracing::error!("Failed to provision instance {}: {}", instance_id, e);
+            if status == axum::http::StatusCode::BAD_REQUEST {
+                // A CLIENT's invalid input (the nil · a non-UUID spelling · an
+                // unprovisioned parent) at WARN — the answer is the document's
+                // 400 by construction, not a server defect (pdt v0.3.105: the
+                // client's 400-at-ERROR, called WARN at #692 — the WARN-vs-
+                // ERROR call's first member, rahnama s309's queue).
+                tracing::warn!(
+                    "Provision refused (400) for instance {}: {}",
+                    instance_id,
+                    e
+                );
+            } else {
+                tracing::error!("Failed to provision instance {}: {}", instance_id, e);
+            }
             (status, e.to_string()).into_response()
         })?;
 
