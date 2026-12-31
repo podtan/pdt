@@ -1,6 +1,6 @@
 [package]
 name = "pdt"
-version = "0.3.106"
+version = "0.3.107"
 edition = "2021"
 description = "Asset store API with relation graphs, tagging, full-text search, multi-instance SQLite tenancy, OIDC auth and Cedar authorization"
 license = "MIT OR Apache-2.0"
@@ -60,6 +60,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 dotenvy = "0.15"
 regex = "1"
+# Service-manager readiness (pdt v0.3.107 — paydar's Type=notify pair, ACK
+# block 512): `sd_notify(READY=1)` is sent AFTER the listener bind, because a
+# unit's After=/Wants= orders the fork, never the listener (the 02:07Z boot:
+# payam's sweep hit the 0.4-s gap). Pure Rust over the NOTIFY_SOCKET datagram
+# (libc only — no libsystemd link); INERT, by the crate's own code, when
+# NOTIFY_SOCKET is absent — every dev stack, IT and scratch boot. The unit's
+# Type=notify flip is the deploy half and lands in the SAME train, never first.
+sd-notify = "0.5.1"
 
 # Async utilities
 futures = "0.3"

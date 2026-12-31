@@ -242,6 +242,24 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("OpenAPI spec: http://{}/api-docs/openapi.json", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("Listener bound on {}", addr);
+    // THE READINESS CONTRACT (v0.3.107 — paydar's Type=notify pair, ACK block
+    // 512 on the #704 thread): a dependent's readiness is the BIND, never the
+    // fork. READY is sent HERE — after the bind — and only under a service
+    // manager: without NOTIFY_SOCKET (every dev stack, IT and scratch boot)
+    // sd_notify returns before any socket is opened (inert). A notify that
+    // cannot be delivered is a WARN, never a boot failure. Pinned on the real
+    // binary by tests/notify_it.rs (RED-first on v0.3.106).
+    if std::env::var_os("NOTIFY_SOCKET").is_some() {
+        match sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
+            Ok(()) => tracing::info!(
+                "Service manager notified READY=1 (sd_notify; after the listener bind)"
+            ),
+            Err(e) => tracing::warn!(
+                "sd_notify(READY=1) not delivered ({e}); continuing — a Type=notify unit would wait on this"
+            ),
+        }
+    }
     axum::serve(listener, app).await?;
 
     Ok(())

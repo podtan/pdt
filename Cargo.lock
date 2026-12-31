@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "pdt"
-version = "0.3.106"
+version = "0.3.107"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2204,6 +2204,7 @@ dependencies = [
  "pep",
  "regex",
  "reqwest",
+ "sd-notify",
  "serde",
  "serde_json",
  "sqlx",
@@ -2908,6 +2909,15 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sd-notify"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae03f082d1a9918a0a28d0bd75295c5e0a875dc96dea7ed77e5a81ebc69a260e"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "semver"
